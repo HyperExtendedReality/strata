@@ -607,12 +607,22 @@ impl LookupTable {
         Ok(())
     }
 
-    /// Enters `key` with the image entry `old` reads, if it reads one.
+    /// Enters `key` with the image entry `old` reads, if it reads one. Its range
+    /// is that of its own levels at its own address. With the old one's, the
+    /// title giving back what the texture moved from, or the levels it dropped,
+    /// took the new entry for one of memory given back too: no image of its own
+    /// was made, and what went there next was drawn into the one it showed (run
+    /// G324: skin and clothes in squares of other textures).
     fn stand_in(&mut self, runner: &ComputeRunner, old: u32, key: Key) {
         let Some(h) = &self.held[old as usize] else {
             return;
         };
-        let (slot, range) = (h.slot, h.range);
+        let slot = h.slot;
+        let base = ImageDescriptor::decode(key.1).base_address;
+        let len = TextureCache::model(&key.1, None)
+            .and_then(|m| m.footprint())
+            .map_or(0x1_0000, |n| n as u64);
+        let range = (base, base.saturating_add(len.max(1)));
         let dim = IMAGE_DIMS[key.0 as usize];
         if self.by_key.len() >= MAX_ENTRIES
             || h.waiting
@@ -1019,7 +1029,13 @@ impl TextureCache {
                     } else {
                         super::heaps::entered(true);
                         t.stand_in(runner, old, key);
-                        t.soon.push_back(key);
+                        // One that moved goes first: the image it shows is
+                        // the next texture's once its old memory has one.
+                        if c.was[0] == c.is[0] {
+                            t.soon.push_back(key);
+                        } else {
+                            t.soon.push_front(key);
+                        }
                     }
                 }
             }
@@ -1095,8 +1111,17 @@ impl TextureCache {
             match t.by_key.get(&key).copied() {
                 Some(i) => {
                     let h = t.held[i as usize].as_ref();
-                    if h.is_some_and(|h| h.stand_in && !h.freed) {
-                        self.check_entry(runner, read, t, i)?;
+                    match h.filter(|h| h.stand_in).map(|h| h.freed) {
+                        Some(false) => self.check_entry(runner, read, t, i)?,
+                        // Given back before its image was made: a shader that
+                        // still reads it asks, and it is looked at then.
+                        Some(true) => {
+                            if let Some(h) = &mut t.held[i as usize] {
+                                h.stale = true;
+                            }
+                            t.retire(runner, i)?;
+                        }
+                        None => {}
                     }
                 }
                 None => {
@@ -2117,6 +2142,10 @@ mod tests {
         let slot = |t: &LookupTable, w| t.held[t.by_key[&(0, w)] as usize].as_ref().unwrap().slot;
         assert_eq!(slot(&t, small), slot(&t, large));
         assert_ne!(slot(&t, small), NULL_SLOT);
+        // Not over the levels it has no more: their memory is another's soon.
+        let range = |w| t.held[t.by_key[&(0, w)] as usize].as_ref().unwrap().range;
+        assert_eq!(range(small).0, range(large).0);
+        assert!(range(small).1 < range(large).1);
         cache.lookup = Some(t);
         // The title moves it: known at the next draw, with no look, and its
         // image is there from then on. Told of another texture, none is.
@@ -2127,9 +2156,27 @@ mod tests {
             m
         });
         assert_eq!(there, large);
+        let held_slot = |cache: &TextureCache, w| {
+            let t = cache.lookup.as_ref().unwrap();
+            t.held[t.by_key[&(0, w)] as usize].as_ref().unwrap().slot
+        };
         super::super::heaps::note_same(large, elsewhere);
         cache.lookup_begin(&runner, &read).unwrap();
         assert_eq!(state(&cache, elsewhere), "image");
+        // Its old memory goes to another: it reads its own image, as before.
+        let there = held_slot(&cache, large);
+        cache.lookup_freed.push((0x20_0000, 0x1_0000));
+        cache.touch(0x20_0000, 0x1_0000);
+        let mut t = cache.lookup.take().unwrap();
+        cache.catch_up(&runner, &read, &mut t, &[]).unwrap();
+        cache.lookup = Some(t);
+        for _ in 0..3 {
+            look(&mut cache);
+        }
+        let t = cache.lookup.as_ref().unwrap();
+        let h = t.held[t.by_key[&(0, elsewhere)] as usize].as_ref().unwrap();
+        assert!(h.own && !h.stand_in && !h.freed, "its own image");
+        assert_ne!(h.slot, there);
         super::super::heaps::note_same(elsewhere, new);
         assert!(super::super::heaps::told().iter().all(|n| !n.same));
         super::super::heaps::note_heap(heap_at, 0);
