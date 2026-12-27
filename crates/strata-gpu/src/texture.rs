@@ -36,7 +36,7 @@ use table::LookupTable;
 pub use table::{LookupRef, lookup_counts, lookup_losses};
 #[path = "texture_heaps.rs"]
 mod heaps;
-pub use heaps::{heap_counts, note_heap};
+pub use heaps::{heap_counts, note_heap, note_same};
 
 #[derive(Debug, Error)]
 pub enum TextureError {

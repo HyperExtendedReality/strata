@@ -621,16 +621,25 @@ unimplemented = "zero"
 
     #[test]
     fn rejects_paths_inside_repo_root() {
-        let repo = PathBuf::from(r"C:\dev\strata");
+        let repo = PathBuf::from(if cfg!(windows) {
+            r"C:\dev\strata"
+        } else {
+            "/dev/strata"
+        });
+        let ext = PathBuf::from(if cfg!(windows) {
+            r"D:\external"
+        } else {
+            "/external"
+        });
         let mut cfg = StrataConfig {
-            game_dir: Some(PathBuf::from(r"C:\dev\strata\game")),
-            cache_dir: PathBuf::from(r"D:\external\cache"),
-            data_dir: PathBuf::from(r"D:\external\data"),
+            game_dir: Some(repo.join("game")),
+            cache_dir: ext.join("cache"),
+            data_dir: ext.join("data"),
             ..Default::default()
         };
         assert!(cfg.validate_paths_outside(&repo).is_err());
 
-        cfg.game_dir = Some(PathBuf::from(r"D:\external\game"));
+        cfg.game_dir = Some(ext.join("game"));
         assert!(cfg.validate_paths_outside(&repo).is_ok());
     }
 }

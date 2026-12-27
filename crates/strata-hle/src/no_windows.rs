@@ -129,15 +129,124 @@ impl OsStrExt for OsStr {
 
 // Asked for by name where they are used, so found by the linker.
 
-/// Nothing is known of the memory at `_at`.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Mbi {
+    base: usize,
+    alloc_base: usize,
+    alloc_protect: u32,
+    partition: u16,
+    region_size: usize,
+    state: u32,
+    protect: u32,
+    kind: u32,
+}
+
+#[cfg(target_os = "linux")]
+const _: () = assert!(std::mem::size_of::<Mbi>() == 48);
+
+#[cfg(target_os = "linux")]
+fn parse_proc_maps_query(maps: &str, addr: usize) -> Option<Mbi> {
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_PRIVATE: u32 = 0x20000;
+    const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_READONLY: u32 = 0x02;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE: u32 = 0x10;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+
+    for line in maps.lines() {
+        let mut fields = line.split_whitespace();
+        let range = fields.next()?;
+        let perms = fields.next()?;
+        let (start_s, end_s) = range.split_once('-')?;
+        let start = usize::from_str_radix(start_s, 16).ok()?;
+        let end = usize::from_str_radix(end_s, 16).ok()?;
+        if addr >= start && addr < end {
+            let r = perms.contains('r');
+            let w = perms.contains('w');
+            let x = perms.contains('x');
+            let protect = match (r, w, x) {
+                (false, false, false) => PAGE_NOACCESS,
+                (true, false, false) => PAGE_READONLY,
+                (_, true, false) => PAGE_READWRITE,
+                (false, false, true) => PAGE_EXECUTE,
+                (true, false, true) => PAGE_EXECUTE_READ,
+                (_, true, true) => PAGE_EXECUTE_READWRITE,
+            };
+            let page_base = addr & !4095;
+            let region_size = end.saturating_sub(page_base);
+            return Some(Mbi {
+                base: page_base,
+                alloc_base: start,
+                alloc_protect: protect,
+                partition: 0,
+                region_size,
+                state: MEM_COMMIT,
+                protect,
+                kind: MEM_PRIVATE,
+            });
+        }
+    }
+    None
+}
+
+/// Queries memory mapping information at `at` (via `/proc/self/maps` on Linux).
 // SAFETY: no other `VirtualQuery` exists where this is built.
 #[unsafe(no_mangle)]
-unsafe extern "system" fn VirtualQuery(
-    _at: *const c_void,
-    _info: *mut c_void,
-    _len: usize,
-) -> usize {
-    failed(0)
+unsafe extern "system" fn VirtualQuery(at: *const c_void, info: *mut c_void, len: usize) -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        let need = std::mem::size_of::<Mbi>();
+        if info.is_null() || len < need {
+            return failed(0);
+        }
+        let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+            return failed(0);
+        };
+        if let Some(mbi) = parse_proc_maps_query(&maps, at as usize) {
+            // SAFETY: caller provided a buffer of at least `size_of::<Mbi>()` bytes.
+            unsafe { (info as *mut Mbi).write_unaligned(mbi) };
+            return need;
+        }
+        failed(0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (at, info, len);
+        failed(0)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proc_maps_query_maps_permissions_and_bounds() {
+        let sample = "\
+558a53b4e000-558a53b50000 rw-p 00000000 00:00 0                          [heap]
+7f0000000000-7f0000002000 r-xp 00000000 08:01 123                        /usr/lib/foo.so
+7f0000002000-7f0000003000 ---p 00002000 08:01 123                        /usr/lib/foo.so
+";
+        let rw = parse_proc_maps_query(sample, 0x558a_53b4_e1d0).expect("rw mapping");
+        assert_eq!(rw.base, 0x558a_53b4_e000);
+        assert_eq!(rw.region_size, 0x2000);
+        assert_eq!(rw.state, 0x1000);
+        assert_eq!(rw.protect, 0x04);
+
+        let rx = parse_proc_maps_query(sample, 0x7f00_0000_1234).expect("rx mapping");
+        assert_eq!(rx.base, 0x7f00_0000_1000);
+        assert_eq!(rx.region_size, 0x1000);
+        assert_eq!(rx.protect, 0x20);
+
+        let na = parse_proc_maps_query(sample, 0x7f00_0000_2000).expect("noaccess mapping");
+        assert_eq!(na.protect, 0x01);
+
+        assert!(parse_proc_maps_query(sample, 0x1000).is_none());
+    }
 }
 
 /// Strata only ever ends itself, and then at once: no locks, no clean-up.

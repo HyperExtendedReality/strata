@@ -490,7 +490,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_GPU_TIMES`: `1` logs every 15 s where the GPU's time went: timestamps where batched work changes shader (card times), summed by draw/dispatch shader hash, heaviest forty. Needs host query reset.
 - `STRATA_DRAW_STATS`: `1` samples one draw per pixel shader (at most 80) with occlusion and pipeline-statistics queries and logs "draw stats: ..." with samples written; for emulated mesh draws it also logs the clamped indirect arguments, the source record and the first indices and vertices. Diagnostic: slows replay.
 - `STRATA_DRAW_CAPTURE`: Folder to save the title's final composite draw to, 30, 90 and 180 s after the first one: its user data, tables, buffers, images and target, to run the pass again offline.
-- `STRATA_PROGRAM_CAPTURE`: Folder to save draws of the programs in `STRATA_CAPTURE_PROGRAMS` to, with their textures (six of each at most, 12 s apart).
+- `STRATA_PROGRAM_CAPTURE`: Folder to save draws of the programs in `STRATA_CAPTURE_PROGRAMS` to, with their textures (six of each at most, 12 s apart; F9 saves the next 14 in a row, four times at most).
 - `STRATA_CAPTURE_PROGRAMS`: The programs `STRATA_PROGRAM_CAPTURE` saves, each named by the first eight bytes of the shader container's checksum in hex, separated by commas.
 - `STRATA_DRAW_STATS_AFTER`: seconds after start before `STRATA_DRAW_STATS` samples (default 120).
 - `STRATA_MESH_EMU_OPEN`: Debug: `1` draws emulated mesh output with culling, depth test and depth bounds off (to tell vertex problems from state problems).
@@ -504,6 +504,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_SHADER_DISK_CACHE`: Enable (`1`, default) or disable (`0`) persistent on-disk shader translation caching.
 - `STRATA_SHADER_DUMP`: Comma-separated 16-digit hex shader hashes whose title blobs are dumped to `%LOCALAPPDATA%\strata`.
 - `STRATA_STREAM_BUDGET_MB`: Override the streaming memory pool budget in MiB.
+- `STRATA_MIP_FIT`: `0` gives a large streamed texture the memory of all its levels at once instead of only of those loaded.
 - `STRATA_STREAM_FOLLOW`: `0` keeps the streaming budget fixed instead of lowering it while GPU-usable system memory is short.
 - `STRATA_TEST_DRIVER_CACHE`: Override the Vulkan driver pipeline cache path in tests.
 - `STRATA_TRACE_DYN`: Trace dynamic descriptor lookup requests and bindings.

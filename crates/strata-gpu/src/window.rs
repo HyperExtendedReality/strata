@@ -410,6 +410,115 @@ pub struct Win32Window {
     pub fullscreen: bool,
     #[cfg(windows)]
     ui_thread: Option<std::thread::JoinHandle<()>>,
+    #[cfg(target_os = "linux")]
+    x11_wm_delete: u64,
+    #[cfg(target_os = "linux")]
+    x11_closed: bool,
+}
+
+#[cfg(target_os = "linux")]
+mod x11 {
+    use std::ffi::{CStr, c_char, c_int, c_uint, c_ulong, c_void};
+    use std::sync::OnceLock;
+
+    const RTLD_NOW: c_int = 2;
+
+    unsafe extern "C" {
+        fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+
+    pub type XOpenDisplayFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    pub type XDefaultScreenFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    pub type XRootWindowFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_ulong;
+    pub type XCreateSimpleWindowFn = unsafe extern "C" fn(
+        *mut c_void,
+        c_ulong,
+        c_int,
+        c_int,
+        c_uint,
+        c_uint,
+        c_uint,
+        c_ulong,
+        c_ulong,
+    ) -> c_ulong;
+    pub type XStoreNameFn = unsafe extern "C" fn(*mut c_void, c_ulong, *const c_char) -> c_int;
+    pub type XInternAtomFn = unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_ulong;
+    pub type XSetWMProtocolsFn =
+        unsafe extern "C" fn(*mut c_void, c_ulong, *mut c_ulong, c_int) -> c_int;
+    pub type XSelectInputFn = unsafe extern "C" fn(*mut c_void, c_ulong, isize) -> c_int;
+    pub type XMapWindowFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+    pub type XFlushFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    pub type XPendingFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+    pub type XNextEventFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+    pub type XGetGeometryFn = unsafe extern "C" fn(
+        *mut c_void,
+        c_ulong,
+        *mut c_ulong,
+        *mut c_int,
+        *mut c_int,
+        *mut c_uint,
+        *mut c_uint,
+        *mut c_uint,
+        *mut c_uint,
+    ) -> c_int;
+    pub type XDestroyWindowFn = unsafe extern "C" fn(*mut c_void, c_ulong) -> c_int;
+    pub type XCloseDisplayFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+    #[derive(Clone, Copy)]
+    pub struct Api {
+        pub open_display: XOpenDisplayFn,
+        pub default_screen: XDefaultScreenFn,
+        pub root_window: XRootWindowFn,
+        pub create_simple_window: XCreateSimpleWindowFn,
+        pub store_name: XStoreNameFn,
+        pub intern_atom: XInternAtomFn,
+        pub set_wm_protocols: XSetWMProtocolsFn,
+        pub select_input: XSelectInputFn,
+        pub map_window: XMapWindowFn,
+        pub flush: XFlushFn,
+        pub pending: XPendingFn,
+        pub next_event: XNextEventFn,
+        pub get_geometry: XGetGeometryFn,
+        pub destroy_window: XDestroyWindowFn,
+        pub close_display: XCloseDisplayFn,
+    }
+
+    // SAFETY: function pointers loaded from libX11.so.6 are immutable process-wide.
+    unsafe impl Send for Api {}
+    unsafe impl Sync for Api {}
+
+    pub fn api() -> Option<&'static Api> {
+        static API: OnceLock<Option<Api>> = OnceLock::new();
+        API.get_or_init(|| unsafe {
+            let handle = dlopen(c"libX11.so.6".as_ptr(), RTLD_NOW);
+            if handle.is_null() {
+                return None;
+            }
+            let sym = |name: &CStr| -> Option<*mut c_void> {
+                let p = dlsym(handle, name.as_ptr());
+                (!p.is_null()).then_some(p)
+            };
+            Some(Api {
+                open_display: std::mem::transmute(sym(c"XOpenDisplay")?),
+                default_screen: std::mem::transmute(sym(c"XDefaultScreen")?),
+                root_window: std::mem::transmute(sym(c"XRootWindow")?),
+                create_simple_window: std::mem::transmute(sym(c"XCreateSimpleWindow")?),
+                store_name: std::mem::transmute(sym(c"XStoreName")?),
+                intern_atom: std::mem::transmute(sym(c"XInternAtom")?),
+                set_wm_protocols: std::mem::transmute(sym(c"XSetWMProtocols")?),
+                select_input: std::mem::transmute(sym(c"XSelectInput")?),
+                map_window: std::mem::transmute(sym(c"XMapWindow")?),
+                flush: std::mem::transmute(sym(c"XFlush")?),
+                pending: std::mem::transmute(sym(c"XPending")?),
+                next_event: std::mem::transmute(sym(c"XNextEvent")?),
+                get_geometry: std::mem::transmute(sym(c"XGetGeometry")?),
+                destroy_window: std::mem::transmute(sym(c"XDestroyWindow")?),
+                close_display: std::mem::transmute(sym(c"XCloseDisplay")?),
+            })
+        })
+        .as_ref()
+    }
 }
 
 impl Win32Window {
@@ -544,9 +653,68 @@ impl Win32Window {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    pub fn create(title: &str, width: u32, height: u32) -> Option<Self> {
+        let api = x11::api()?;
+        let w = width.max(1);
+        let h = height.max(1);
+        unsafe {
+            let dpy = (api.open_display)(std::ptr::null());
+            if dpy.is_null() {
+                return None;
+            }
+            let screen = (api.default_screen)(dpy);
+            let root = (api.root_window)(dpy, screen);
+            let win = (api.create_simple_window)(dpy, root, 0, 0, w, h, 0, 0, 0);
+            if win == 0 {
+                (api.close_display)(dpy);
+                return None;
+            }
+            let clean_title: String = title.chars().filter(|&c| c != '\0').collect();
+            if let Ok(c_title) = std::ffi::CString::new(clean_title) {
+                (api.store_name)(dpy, win, c_title.as_ptr());
+            }
+            let mut wm_delete = (api.intern_atom)(dpy, c"WM_DELETE_WINDOW".as_ptr(), 0);
+            if wm_delete != 0 {
+                (api.set_wm_protocols)(dpy, win, &mut wm_delete, 1);
+            }
+            // StructureNotifyMask (1 << 17)
+            (api.select_input)(dpy, win, 1 << 17);
+            (api.map_window)(dpy, win);
+            (api.flush)(dpy);
+            Some(Self {
+                hinstance: dpy,
+                hwnd: win as usize as *mut c_void,
+                width: w,
+                height: h,
+                fullscreen: false,
+                x11_wm_delete: wm_delete as u64,
+                x11_closed: false,
+            })
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
     pub fn create(_title: &str, _width: u32, _height: u32) -> Option<Self> {
         None
+    }
+
+    /// Returns the platform Vulkan surface handle for this window.
+    pub fn surface_handle(&self) -> crate::swapchain::SurfaceHandle {
+        #[cfg(target_os = "linux")]
+        {
+            crate::swapchain::SurfaceHandle::Xlib {
+                dpy: self.hinstance,
+                window: self.hwnd as usize as u64,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            crate::swapchain::SurfaceHandle::Win32 {
+                hinstance: self.hinstance,
+                hwnd: self.hwnd,
+            }
+        }
     }
 
     /// Handles pending messages (and Alt+Enter). `false` once the window
@@ -556,10 +724,38 @@ impl Win32Window {
         {
             self.fullscreen = UI_FULLSCREEN.load(Ordering::Acquire);
         }
+        #[cfg(target_os = "linux")]
+        if !self.hinstance.is_null()
+            && let Some(api) = x11::api()
+        {
+            const DESTROY_NOTIFY: i32 = 17;
+            const CLIENT_MESSAGE: i32 = 33;
+            let mut ev = [0u64; 24];
+            unsafe {
+                while (api.pending)(self.hinstance) > 0 {
+                    (api.next_event)(self.hinstance, ev.as_mut_ptr().cast());
+                    let ty = ev[0] as i32;
+                    if ty == DESTROY_NOTIFY
+                        || (ty == CLIENT_MESSAGE
+                            && self.x11_wm_delete != 0
+                            && ev[7] == self.x11_wm_delete)
+                    {
+                        self.x11_closed = true;
+                    }
+                }
+            }
+        }
         let (w, h) = self.client_size();
         self.width = w;
         self.height = h;
-        !CLOSED.load(Ordering::Acquire)
+        #[cfg(target_os = "linux")]
+        {
+            !self.x11_closed
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            !CLOSED.load(Ordering::Acquire)
+        }
     }
 
     /// The client area in pixels.
@@ -574,6 +770,31 @@ impl Win32Window {
             }
             if ok {
                 return ((r[2] - r[0]).max(0) as u32, (r[3] - r[1]).max(0) as u32);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if !self.hinstance.is_null()
+            && !self.hwnd.is_null()
+            && let Some(api) = x11::api()
+        {
+            let mut root = 0;
+            let (mut x, mut y) = (0, 0);
+            let (mut w, mut h, mut border, mut depth) = (0, 0, 0, 0);
+            let ok = unsafe {
+                (api.get_geometry)(
+                    self.hinstance,
+                    self.hwnd as usize as std::ffi::c_ulong,
+                    &mut root,
+                    &mut x,
+                    &mut y,
+                    &mut w,
+                    &mut h,
+                    &mut border,
+                    &mut depth,
+                )
+            };
+            if ok != 0 && w > 0 && h > 0 {
+                return (w, h);
             }
         }
         (self.width, self.height)
@@ -636,6 +857,17 @@ impl Drop for Win32Window {
         #[cfg(windows)]
         if let Some(handle) = self.ui_thread.take() {
             let _ = handle.join();
+        }
+        #[cfg(target_os = "linux")]
+        if !self.hinstance.is_null()
+            && let Some(api) = x11::api()
+        {
+            unsafe {
+                if !self.hwnd.is_null() {
+                    (api.destroy_window)(self.hinstance, self.hwnd as usize as std::ffi::c_ulong);
+                }
+                (api.close_display)(self.hinstance);
+            }
         }
     }
 }

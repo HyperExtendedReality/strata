@@ -588,7 +588,16 @@ pub fn settle_for_exit(timeout: std::time::Duration) -> bool {
     true
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SAVE_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 fn base_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(d) = TEST_SAVE_DIR.with(|slot| slot.borrow().clone()) {
+        return d;
+    }
     if let Some(d) = crate::envx::var_os("STRATA_SAVE_DIR") {
         return PathBuf::from(d);
     }
@@ -2354,9 +2363,16 @@ mod tests {
 
     #[test]
     fn updates_commit_atomically_and_read_back() {
-        let dir = std::env::temp_dir().join("strata_gamesave_test");
+        struct SaveDirGuard;
+        impl Drop for SaveDirGuard {
+            fn drop(&mut self) {
+                TEST_SAVE_DIR.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("strata_gamesave_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        unsafe { std::env::set_var("STRATA_SAVE_DIR", &dir) };
+        TEST_SAVE_DIR.with(|slot| *slot.borrow_mut() = Some(dir.clone()));
+        let _guard = SaveDirGuard;
         unsafe {
             let mut prov = std::ptr::null_mut();
             let cfg = c"cfg";

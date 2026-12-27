@@ -467,10 +467,7 @@ impl Window {
         let window = strata_gpu::window::Win32Window::create("Strata smoke", 160, 90)
             .ok_or("cannot open the smoke window")?;
         let (width, height) = window.client_size();
-        let handle = strata_gpu::swapchain::SurfaceHandle::Win32 {
-            hinstance: window.hinstance,
-            hwnd: window.hwnd,
-        };
+        let handle = window.surface_handle();
         let display = strata_gpu::display::Display::new(runner, handle, width, height)
             .map_err(|e| e.to_string())?;
         Ok(Self { window, display })

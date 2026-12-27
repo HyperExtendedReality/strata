@@ -19,6 +19,36 @@ fn run(runner: &ComputeRunner, prog: &[u32]) -> Vec<u32> {
     got
 }
 
+fn wave_width(runner: &ComputeRunner) -> usize {
+    if runner
+        .native_wave64_stages
+        .contains(ash::vk::ShaderStageFlags::COMPUTE)
+    {
+        64
+    } else {
+        (runner.subgroup_size as usize).clamp(1, 64)
+    }
+}
+
+fn run_wave64(runner: &ComputeRunner, prog: &[u32]) -> Vec<u32> {
+    let compiled = compile_rdna2_to_spirv(prog, [64, 1, 1]).expect("compile");
+    let mut out = runner.alloc_bda_buffer(64 * 4).unwrap();
+    unsafe { out.as_mut_slice::<u32>(64).fill(0xDEAD_BEEF) };
+    let mut push = [0u8; 128];
+    push[0..8].copy_from_slice(&out.bda.to_le_bytes());
+    let req = (runner
+        .native_wave64_stages
+        .contains(ash::vk::ShaderStageFlags::COMPUTE)
+        && runner.subgroup_size != 64)
+        .then_some(64);
+    runner
+        .dispatch_spirv_with_subgroup_size(&compiled.spirv, &push, [1, 1, 1], req)
+        .expect("dispatch");
+    let got = unsafe { out.as_slice::<u32>(64).to_vec() };
+    runner.free_bda_buffer(out);
+    got
+}
+
 #[test]
 fn loop_kernels_compute_the_right_values_on_the_gpu() {
     let Ok(runner) = ComputeRunner::new() else {
@@ -258,10 +288,18 @@ fn a_mask_operation_says_in_scc_whether_a_lane_is_left() {
         ];
         program.extend(global_store_dword(1, 2, 0, 0));
         program.push(s_endpgm());
-        run(&runner, &program)
+        run_wave64(&runner, &program)
     };
-    assert_eq!(stored(32), vec![7; 64]);
-    assert_eq!(stored(64), vec![0; 64]);
+    let wave = wave_width(&runner);
+    if wave == 64 {
+        assert_eq!(stored(32), vec![7; 64]);
+        assert_eq!(stored(64), vec![0; 64]);
+    } else {
+        let half = (wave / 2) as u8;
+        assert_eq!(stored(half)[..wave], vec![7; wave]);
+        assert_eq!(stored(wave as u8)[..wave], vec![0; wave]);
+        assert_eq!(stored(64), vec![0; 64]);
+    }
 }
 
 #[test]
@@ -659,10 +697,12 @@ fn a_mask_from_a_scalar_select_follows_scc() {
             program.push(v_lshlrev_b32_imm(5, 2, 0));
             program.extend(global_store_dword(5, 4, 0, 0));
             program.push(s_endpgm());
+            let wave = wave_width(&runner);
             let want = vec![if on { 2 } else { 1 }; 64];
+            let got = run_wave64(&runner, &program);
             assert_eq!(
-                run(&runner, &program),
-                want,
+                &got[..wave],
+                &want[..wave],
                 "scc {scc} {src0} {src1} {through_exec}"
             );
         }
@@ -681,8 +721,19 @@ fn lanes_turned_on_behind_an_exec_branch_take_part() {
     use strata_shader::rdna2::encode::*;
     const VCC: u8 = 106;
     const MINUS_ONE: u32 = 193;
-    for on in [0u8, 5, 37, 63] {
-        for from in [0u32, 32, 63] {
+    let wave = wave_width(&runner);
+    let ons: Vec<u8> = if wave == 64 {
+        vec![0, 5, 37, 63]
+    } else {
+        vec![0, 5, (wave - 1) as u8]
+    };
+    let froms: Vec<u32> = if wave == 64 {
+        vec![0, 32, 63]
+    } else {
+        vec![0, (wave / 2) as u32, (wave - 1) as u32]
+    };
+    for on in ons {
+        for &from in &froms {
             let body = [
                 0xbe86_2500 | MINUS_ONE, // s_or_saveexec_b64 s[6:7], -1
                 v_add_nc_u32_imm(2, 60, 0),
@@ -704,7 +755,11 @@ fn lanes_turned_on_behind_an_exec_branch_take_part() {
             program.push(s_endpgm());
             let mut want = vec![7; 64];
             want[usize::from(on)] = 60 + from;
-            assert_eq!(run(&runner, &program), want, "lane {on} reads lane {from}");
+            assert_eq!(
+                run_wave64(&runner, &program),
+                want,
+                "lane {on} reads lane {from}"
+            );
         }
     }
 }

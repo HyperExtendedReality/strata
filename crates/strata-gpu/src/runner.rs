@@ -691,12 +691,17 @@ impl ComputeRunner {
             #[cfg(windows)]
             let wsi_inst =
                 has_inst(ash::khr::surface::NAME) && has_inst(ash::khr::win32_surface::NAME);
-            #[cfg(not(windows))]
+            #[cfg(target_os = "linux")]
+            let wsi_inst =
+                has_inst(ash::khr::surface::NAME) && has_inst(ash::khr::xlib_surface::NAME);
+            #[cfg(not(any(windows, target_os = "linux")))]
             let wsi_inst = false;
             if wsi_inst {
                 inst_exts.push(ash::khr::surface::NAME.as_ptr());
                 #[cfg(windows)]
                 inst_exts.push(ash::khr::win32_surface::NAME.as_ptr());
+                #[cfg(target_os = "linux")]
+                inst_exts.push(ash::khr::xlib_surface::NAME.as_ptr());
             }
             let hdr_colorspaces = wsi_inst && has_inst(ash::ext::swapchain_colorspace::NAME);
             if hdr_colorspaces {

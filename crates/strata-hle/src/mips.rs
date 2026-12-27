@@ -16,11 +16,19 @@
 //! **What differs.** Strata's card reads title memory itself, so here a range is title memory from
 //! the arena (`pager::mip_range`), placed where the title placed it (an in-place texture at its
 //! range plus the class's base, +48): the title's own view writers, readers and texture functions
-//! see addresses as before, and are not replaced. A read goes to the range's address; a level-set
-//! change maps nothing (the arena's pages stay committed); a range is given back to the arena,
-//! where it rests while a storage read still writes it; "reads pending" is the storage queue's own
-//! index (`dstorage::destination_in_flight`), the title's question of whether the pages were
-//! I/O-pinned.
+//! see addresses as before, and are not replaced. A read goes to the range's address; a range is given back to the arena, where it
+//! rests while a storage read still writes it; "reads pending" is the storage queue's own index
+//! (`dstorage::destination_in_flight`), the title's question of whether the pages were I/O-pinned.
+//!
+//! **In place, to size.** The title maps an in-place texture's pages level by level and gives its
+//! range the full layout. Here a range is real memory in whole import chunks, so the levels not
+//! there cost as much as those that are: in run G323 some 900 textures with only their coarsest 64
+//! KiB held 2.2 GB, the streaming budget was cut for it, and the run ended with the PC's memory
+//! full. The levels lie coarsest first, so a range holds the levels wanted and no more
+//! ([`bytes_for`]). One that grows past its range moves ([`grown`]): every level is read into a new
+//! range, which the texture takes at the swap-in, as the title does from a whole set to an in-place
+//! one; the old range goes through the title's releasing list ([`leaving`]). One that drops levels
+//! gives the end of its range back. Only single-slice textures: the others' levels lie per slice.
 //!
 //! Notation: `cur` the levels an entry holds now (qword 0 bits 0-2), `w` the
 //! levels it wants (bits 61-63), `n` the class's count of levels that
@@ -199,19 +207,52 @@ fn release_ref(texture: u64) {
     // SAFETY: `tex_release_ref(texture)`.
     unsafe { call1(RELEASE_REF, texture) };
 }
+/// The T# in the view of `texture`, which the title keeps in its descriptor
+/// heap (the texture's view at +0x28, its descriptor's address at +0x18 there).
+fn view_words(texture: u64) -> Option<[u32; 8]> {
+    if texture == 0 {
+        return None;
+    }
+    // SAFETY: the title's texture, view and descriptor, which its functions
+    // that write the view follow the same way without a check.
+    unsafe {
+        let view = get::<usize>(texture as usize + 0x28);
+        if view == 0 {
+            return None;
+        }
+        let at = get::<usize>(view + 0x18);
+        (at != 0).then(|| get::<[u32; 8]>(at))
+    }
+}
+
+/// Runs `write`, which has the title write the view of `texture`, and says
+/// what became of its T#: the texture's image stands in until its own is made
+/// (`strata_gpu::texture::note_same`).
+fn view_written(texture: u64, write: impl FnOnce()) {
+    let was = view_words(texture);
+    write();
+    if let (Some(was), Some(is)) = (was, view_words(texture)) {
+        strata_gpu::texture::note_same(was, is);
+    }
+}
+
 fn set_min_mip(texture: u64, first: u32) {
-    // SAFETY: `desc_texture_srv_set_min_mip(texture, 2, first)`.
-    unsafe { call3(SET_MIN_MIP, texture, 2, u64::from(first)) };
+    view_written(texture, || {
+        // SAFETY: `desc_texture_srv_set_min_mip(texture, 2, first)`.
+        unsafe { call3(SET_MIN_MIP, texture, 2, u64::from(first)) };
+    });
 }
 fn slot_set_min_mip(texinfo: usize, first: u32) {
-    // SAFETY: `tex_mip_slot_srv_set_min_mip(slot index, first)`.
-    unsafe {
-        call2(
-            SLOT_SET_MIN_MIP,
-            u64::from(get::<u16>(texinfo + 6)),
-            u64::from(first),
-        )
-    };
+    view_written(slot_of(texinfo).texture(), || {
+        // SAFETY: `tex_mip_slot_srv_set_min_mip(slot index, first)`.
+        unsafe {
+            call2(
+                SLOT_SET_MIN_MIP,
+                u64::from(get::<u16>(texinfo + 6)),
+                u64::from(first),
+            )
+        };
+    });
 }
 
 /// A 16-byte aligned, zeroed block handed to title code by address.
@@ -432,6 +473,7 @@ fn warn(kind: usize, what: impl FnOnce() -> String) {
 const NOT_HANDLE: usize = 0;
 const SMALL_COUNT: usize = 1;
 const COMMIT: usize = 2;
+const LEFT: usize = 3;
 
 /// A branch of the title's function that is not transcribed: said, then the
 /// process stops.
@@ -555,10 +597,140 @@ fn hand_out_whole(size: u32, counter: &mut i32) -> u64 {
     hand_out(u64::from(size), 0, counted, false)
 }
 
-/// An in-place handle for the class: a range of the full texture's size,
-/// the handle at its base (+48), as the title placed it.
-fn hand_out_in_place(class: Class) -> u64 {
-    hand_out(u64::from(class.size()), u64::from(class.base()), None, true)
+/// An in-place handle for the class with `levels` levels: a range for those,
+/// the handle at the class's base (+48), as the title placed it.
+fn hand_out_in_place(class: Class, levels: u32) -> u64 {
+    hand_out(
+        in_place_bytes(class, levels),
+        u64::from(class.base()),
+        None,
+        true,
+    )
+}
+
+/// The bytes of an in-place range with `levels` levels.
+fn in_place_bytes(class: Class, levels: u32) -> u64 {
+    // `STRATA_MIP_FIT=0`: always the full layout, as the title's own ranges.
+    static FIT: LazyLock<bool> =
+        LazyLock::new(|| !crate::envx::var("STRATA_MIP_FIT").is_ok_and(|v| v.trim() == "0"));
+    if !*FIT {
+        return u64::from(class.size());
+    }
+    let last = class.first(levels);
+    bytes_for(
+        class.size(),
+        class.base(),
+        class.slices(),
+        class.offset(last),
+        class.pages(last),
+    )
+}
+
+/// The bytes an in-place range needs up to the end of its finest level, at
+/// `offset` for `pages` (4 KiB units) past the class's `base`: the whole
+/// layout, `size`, where the levels lie per slice.
+fn bytes_for(size: u32, base: u16, slices: u16, offset: u16, pages: u16) -> u64 {
+    if slices != 1 {
+        return u64::from(size);
+    }
+    let end = u64::from(base) + ((u64::from(offset) + u64::from(pages)) << 12);
+    end.next_multiple_of(crate::pager::PAGE as u64)
+        .min(u64::from(size))
+}
+
+/// In-place textures whose levels are being read into a new range.
+#[derive(Default)]
+struct Moves {
+    /// By texture: the handle its last growth reads into, until the swap-in.
+    to: HashMap<u64, u64>,
+    /// By token (what the title's releasing job holds): the handle left.
+    leaving: HashMap<u64, u64>,
+    tokens: u64,
+}
+
+/// No address of the title's has it: marks a [`Moves::leaving`] token.
+const TOKEN: u64 = 1 << 63;
+
+impl Moves {
+    /// Where the texture with its memory at `now` has its next level read.
+    fn target(&self, texture: u64, now: u64) -> u64 {
+        self.to.get(&texture).copied().unwrap_or(now)
+    }
+
+    /// The move to `handle` is over (a later one of its texture may run). By
+    /// the handle: the slot may have another texture by now, and one never
+    /// taken out would hold up the title's streaming for good ([`drop_ready`]).
+    fn over(&mut self, handle: u64) {
+        self.to.retain(|_, h| *h != handle);
+    }
+
+    /// The token under which `handle` waits for the title's release. Never the
+    /// address: the title asks about a job again after its first entries were
+    /// given back, and the address may have a new owner by then.
+    fn leave(&mut self, handle: u64) -> u64 {
+        self.tokens += 1;
+        let token = TOKEN | self.tokens;
+        self.leaving.insert(token, handle);
+        token
+    }
+}
+
+static MOVES: LazyLock<Mutex<Moves>> = LazyLock::new(Mutex::default);
+
+fn moves() -> std::sync::MutexGuard<'static, Moves> {
+    MOVES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether a growth of `texture` is still being read into a new range.
+fn moving(texture: u64) -> bool {
+    moves().to.contains_key(&texture)
+}
+
+/// In place -> in place: the new range the levels up to `w` are read into, or
+/// 0 where the one it has (or is moving to) holds them.
+fn grown(texture: u64, class: Class, w: u32) -> u64 {
+    let now = moves().target(texture, memory(texture));
+    let need = in_place_bytes(class, w);
+    if held().get(&now).is_none_or(|h| h.bytes >= need) {
+        return 0;
+    }
+    let handle = hand_out_in_place(class, w);
+    moves().to.insert(texture, handle);
+    handle
+}
+
+/// Whether a job's memory is a [`Moves::leaving`] token.
+fn leaving(memory: u64) -> bool {
+    memory & TOKEN != 0
+}
+
+/// Gives back the range under `token`, unless reads into it are still to
+/// land: false then.
+fn left(token: u64) -> bool {
+    let Some(handle) = moves().leaving.get(&token).copied() else {
+        return true;
+    };
+    if reads_pending(handle) {
+        return false;
+    }
+    moves().leaving.remove(&token);
+    release_in_place(handle);
+    true
+}
+
+/// An in-place texture dropped to `w` levels: the end of its range past them
+/// goes back. The title waited for the frames that read those levels.
+fn shrink(texture: u64, class: Class, w: u32) {
+    let handle = memory(texture);
+    let need = in_place_bytes(class, w);
+    let mut held = held();
+    let Some(h) = held.get_mut(&handle) else {
+        return;
+    };
+    if need < h.bytes && crate::pager::mip_range_shrink(h.range, h.bytes, need) {
+        FLOW[3].fetch_add((h.bytes - need) as usize, Ordering::Relaxed);
+        h.bytes = need;
+    }
 }
 
 fn give_back(handle: u64) -> Option<Held> {
@@ -702,7 +874,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
                         } else {
                             // 0x140122F52: the first residency, in place: the
                             // texture at its range plus class+48.
-                            let handle = hand_out_in_place(class);
+                            let handle = hand_out_in_place(class, w);
                             let view =
                                 u64::from(class.size().wrapping_sub(u32::from(class.base())));
                             // 0x140122FF3
@@ -719,10 +891,14 @@ extern "system" fn residency_update(job: u64) -> u64 {
                         entry.set_memory(handle);
                     } else if n >= cur {
                         // 0x140122E62: whole -> in place.
-                        let handle = hand_out_in_place(class);
+                        let handle = hand_out_in_place(class, w);
                         entry.set_memory(handle);
+                    } else {
+                        // In place -> in place: the title leaves the memory as
+                        // it is, for the range had room for every level.
+                        entry.set_memory(grown(slot_of(texinfo).texture(), class, w));
                     }
-                    // 0x14012306D (in place -> in place: the memory as it is).
+                    // 0x14012306D
                     commit_levels(entry.texinfo(), entry);
                 }
                 i += 1;
@@ -822,8 +998,15 @@ fn commit_levels(texinfo: usize, entry: Entry) {
         slot_takes(slot, entry.memory());
         (self::memory(slot.texture()), 0)
     } else if n < cur {
-        // 0x1443C4945: in place -> in place, the slot texture's levels grow.
-        (self::memory(slot.texture()), cur)
+        // 0x1443C4945: in place -> in place, the slot texture's levels grow,
+        // or all of them are read into the range it moves to.
+        match entry.memory() {
+            0 => {
+                let texture = slot.texture();
+                (moves().target(texture, self::memory(texture)), cur)
+            }
+            to => (to, 0),
+        }
     } else {
         // 0x1443C48C1: whole -> in place, every level into the new range.
         (entry.memory(), 0)
@@ -916,6 +1099,7 @@ fn drop_levels(texinfo: usize, entry: Entry, counter: &mut i32) {
         if u32::from(slot.resident()) > w {
             slot.set_resident(w);
         }
+        shrink(slot.texture(), class, w);
         return;
     };
     if keep {
@@ -953,6 +1137,16 @@ extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
     let slot = slot_of(texinfo);
     let class = class_of(texinfo);
     let n = class.n();
+    if leaving(entry.memory()) {
+        // The range an in-place texture moved from (not in the title, whose
+        // in-place textures never move). Kept if a read still lands in it.
+        if !left(entry.memory()) {
+            warn(LEFT, || {
+                "a range a texture moved from was still read into at its release".into()
+            });
+        }
+        return 0;
+    }
     if n >= cur {
         // 0x140121D40: the old whole range.
         slot.set_requested(w);
@@ -1001,6 +1195,11 @@ extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
 /// still to land.
 extern "system" fn release_ready(key: u64, levels: u64, old: u64) -> u64 {
     let cur = (levels & 7) as u32;
+    if leaving(old) {
+        // Given back here: the title calls its release only for jobs with a
+        // whole set in them.
+        return u64::from(left(old));
+    }
     if cur == 0 {
         return 1;
     }
@@ -1026,6 +1225,10 @@ extern "system" fn drop_ready(texinfo: u64, levels: u64) -> u64 {
     let (cur, w) = ((levels & 7) as u32, (levels >> 61) as u32);
     if cur == 0 && w == 0 {
         return 1;
+    }
+    // Its levels are still being read into another range.
+    if moving(slot_of(texinfo).texture()) {
+        return 0;
     }
     let class = class_of(texinfo);
     if class.n() < cur {
@@ -1057,12 +1260,33 @@ extern "system" fn swap_in(texinfo: u64, entry: u64) -> u64 {
     let (texinfo, entry) = (texinfo as usize, Entry(entry as usize));
     let slot = slot_of(texinfo);
     let texture = slot.texture();
-    if texture == 0 {
-        return 0;
-    }
     let (cur, w) = (entry.cur(), entry.wanted());
     let class = class_of(texinfo);
     let n = class.n();
+    if cur > n && w > cur && entry.memory() != 0 {
+        // In place -> in place in a new range: the texture takes it, with
+        // every level the view shows in both, and the job keeps the old one
+        // for the title's releasing list.
+        let to = entry.memory();
+        let old = if texture != 0 { memory(texture) } else { 0 };
+        moves().over(to);
+        if old == 0 {
+            // The texture went meanwhile: nothing takes the new range.
+            entry.set_memory(moves().leave(to));
+            return 0;
+        }
+        set_memory(texture, to);
+        if slot.pending().load(Ordering::SeqCst) == 0 {
+            slot.set_resident(w);
+        }
+        slot.set_requested(w);
+        set_min_mip(texture, slot.shown(class));
+        entry.set_memory(moves().leave(old));
+        return 0;
+    }
+    if texture == 0 {
+        return 0;
+    }
     if cur != 0 && (n >= cur || n >= w) {
         let old = memory(texture);
         let pitch = if n >= cur {
@@ -1110,6 +1334,7 @@ extern "system" fn slot_free_memory(texinfo: u64, at_texture: u64) -> u64 {
     let texinfo = texinfo as usize;
     // SAFETY: the title's slot field.
     let texture = unsafe { get::<u64>(at_texture as usize) };
+    moves().to.remove(&texture);
     if memory(texture) != 0 {
         let class = class_of(texinfo);
         // SAFETY: the title's texinfo.
@@ -1183,6 +1408,45 @@ mod tests {
         assert!(small(0x1_8000));
         assert!(!small(0x1_0000));
         assert!(!small(0x20_0000));
+    }
+
+    #[test]
+    fn an_in_place_range_holds_its_levels_and_no_more() {
+        // 1024x1024 BC7: levels of 16, 16, 64 and 256 pages, coarsest first.
+        let size = 1408 << 10;
+        assert_eq!(bytes_for(size, 0, 1, 0, 16), 64 << 10);
+        assert_eq!(bytes_for(size, 0, 1, 16, 16), 128 << 10);
+        assert_eq!(bytes_for(size, 0, 1, 32, 64), 384 << 10);
+        assert_eq!(bytes_for(size, 0, 1, 96, 256), u64::from(size));
+        // The class's base comes first.
+        assert_eq!(bytes_for(704 << 10, 32768, 1, 8, 32), 192 << 10);
+        assert_eq!(bytes_for(704 << 10, 32768, 1, 40, 128), 704 << 10);
+        // Levels per slice: the whole layout.
+        assert_eq!(bytes_for(4 << 20, 0, 32, 0, 16), 4 << 20);
+        assert_eq!(bytes_for(4 << 20, 0, 0, 0, 16), 4 << 20);
+    }
+
+    #[test]
+    fn a_later_growth_goes_on_from_the_range_the_first_moves_to() {
+        let mut m = Moves::default();
+        assert_eq!(m.target(1, 0x1000), 0x1000);
+        m.to.insert(1, 0x2000);
+        assert_eq!(m.target(1, 0x1000), 0x2000);
+        m.to.insert(1, 0x3000); // grows again before the first swap-in
+        m.over(0x2000);
+        assert_eq!(m.target(1, 0x2000), 0x3000);
+        m.over(0x3000);
+        assert!(m.to.is_empty());
+    }
+
+    #[test]
+    fn a_range_left_is_known_by_its_own_token() {
+        let mut m = Moves::default();
+        let (a, b) = (m.leave(0x48_0000_0000), m.leave(0x48_0000_0000));
+        assert_ne!(a, b);
+        assert!(leaving(a) && leaving(b) && !leaving(0x48_0000_0000));
+        assert_eq!(m.leaving.remove(&a), Some(0x48_0000_0000));
+        assert!(m.leaving.contains_key(&b));
     }
 
     #[test]

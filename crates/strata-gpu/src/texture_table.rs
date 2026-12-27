@@ -566,22 +566,22 @@ impl LookupTable {
             return false;
         };
         h.refills = 0;
-        h.freed = false;
+        let was_freed = std::mem::replace(&mut h.freed, false);
+        let was_stale = std::mem::replace(&mut h.stale, false);
         h.again = false;
         if h.retired.take().is_none() {
-            return false;
+            return was_freed || was_stale;
         }
         KEPT.fetch_add(1, Relaxed);
         // The last to be tried again.
         h.returned = true;
         self.age += 1;
         h.seen = self.age;
-        let stale = std::mem::take(&mut h.stale);
         if let Some(at) = h.cell {
             let slot = h.slot;
             self.put(at + 4 * CELLS, slot);
         }
-        stale
+        was_freed || was_stale
     }
 
     /// Drops the entries on their way out nobody asked for.
@@ -607,12 +607,25 @@ impl LookupTable {
         Ok(())
     }
 
-    /// Enters `key` with the image entry `old` reads, if it reads one.
+    /// Enters `key` with the image entry `old` reads, if it reads one. Its range
+    /// is that of its own levels at its own address. With the old one's, the
+    /// title giving back what the texture moved from, or the levels it dropped,
+    /// took the new entry for one of memory given back too: no image of its own
+    /// was made, and what went there next was drawn into the one it showed (run
+    /// G324: skin and clothes in squares of other textures).
     fn stand_in(&mut self, runner: &ComputeRunner, old: u32, key: Key) {
         let Some(h) = &self.held[old as usize] else {
             return;
         };
-        let (slot, range) = (h.slot, h.range);
+        if h.stale || h.retired.is_some() {
+            return;
+        }
+        let slot = h.slot;
+        let base = ImageDescriptor::decode(key.1).base_address;
+        let len = TextureCache::model(&key.1, None)
+            .and_then(|m| m.footprint())
+            .map_or(0x1_0000, |n| n as u64);
+        let range = (base, base.saturating_add(len.max(1)));
         let dim = IMAGE_DIMS[key.0 as usize];
         if self.by_key.len() >= MAX_ENTRIES
             || h.waiting
@@ -948,6 +961,19 @@ impl TextureCache {
         note_touched(&mut self.touched, base, len);
     }
 
+    /// Drains `self.lookup_freed` and marks overlapping table entries as freed.
+    fn apply_lookup_freed(&mut self, t: &mut LookupTable) {
+        let mut gone: Vec<u32> = Vec::new();
+        for (base, len) in std::mem::take(&mut self.lookup_freed) {
+            t.over(base, len, &mut gone);
+        }
+        for i in gone {
+            if let Some(h) = &mut t.held[i as usize] {
+                h.freed = true;
+            }
+        }
+    }
+
     /// Takes what shaders asked for since the last draw. Called before a
     /// draw or dispatch that looks T#s up, and [`Self::lookup_ref`] after its
     /// other images are bound.
@@ -963,6 +989,9 @@ impl TextureCache {
                 Box::new(LookupTable::new(runner, self.heap_read.clone())?)
             }
         };
+        // Apply pending frees before `enter_written` so a recycled address's
+        // old free notification cannot poison a newly entered stand-in.
+        self.apply_lookup_freed(&mut t);
         let mut done = Ok(());
         for key in t.take() {
             if !t.by_key.contains_key(&key)
@@ -992,9 +1021,17 @@ impl TextureCache {
         read: ReadFn<'_>,
         t: &mut LookupTable,
     ) -> Result<(), GpuError> {
-        for (c, new) in t.heaps.due(read) {
+        // Told first: a look that finds the same ones finds them entered.
+        let mut news = super::heaps::told();
+        news.extend(t.heaps.due(read));
+        for super::heaps::News {
+            change: c,
+            new,
+            same,
+        } in news
+        {
             let mut replaced = false;
-            if super::heaps::same_but_levels(&c.was, &c.is) {
+            if same {
                 for bank in (0..BANKS).filter(|&b| b != STORAGE) {
                     let Some(&old) = t.by_key.get(&(bank, c.was)) else {
                         continue;
@@ -1011,7 +1048,13 @@ impl TextureCache {
                     } else {
                         super::heaps::entered(true);
                         t.stand_in(runner, old, key);
-                        t.soon.push_back(key);
+                        // One that moved goes first: the image it shows is
+                        // the next texture's once its old memory has one.
+                        if c.was[0] == c.is[0] {
+                            t.soon.push_back(key);
+                        } else {
+                            t.soon.push_front(key);
+                        }
                     }
                 }
             }
@@ -1087,8 +1130,17 @@ impl TextureCache {
             match t.by_key.get(&key).copied() {
                 Some(i) => {
                     let h = t.held[i as usize].as_ref();
-                    if h.is_some_and(|h| h.stand_in && !h.freed) {
-                        self.check_entry(runner, read, t, i)?;
+                    match h.filter(|h| h.stand_in).map(|h| h.freed) {
+                        Some(false) => self.check_entry(runner, read, t, i)?,
+                        // Given back before its image was made: a shader that
+                        // still reads it asks, and it is looked at then.
+                        Some(true) => {
+                            if let Some(h) = &mut t.held[i as usize] {
+                                h.stale = true;
+                            }
+                            t.retire(runner, i)?;
+                        }
+                        None => {}
                     }
                 }
                 None => {
@@ -1479,15 +1531,7 @@ impl TextureCache {
             t.retire_least(runner, 32)?;
         }
         t.compact();
-        let mut gone: Vec<u32> = Vec::new();
-        for (base, len) in std::mem::take(&mut self.lookup_freed) {
-            t.over(base, len, &mut gone);
-        }
-        for i in gone {
-            if let Some(h) = &mut t.held[i as usize] {
-                h.freed = true;
-            }
-        }
+        self.apply_lookup_freed(t);
         let mut bases = [0u64; 16];
         let bases = {
             let n = targets.len().min(bases.len());
@@ -2109,8 +2153,89 @@ mod tests {
         let slot = |t: &LookupTable, w| t.held[t.by_key[&(0, w)] as usize].as_ref().unwrap().slot;
         assert_eq!(slot(&t, small), slot(&t, large));
         assert_ne!(slot(&t, small), NULL_SLOT);
+        // Not over the levels it has no more: their memory is another's soon.
+        let range = |w| t.held[t.by_key[&(0, w)] as usize].as_ref().unwrap().range;
+        assert_eq!(range(small).0, range(large).0);
+        assert!(range(small).1 < range(large).1);
         cache.lookup = Some(t);
+        // The title moves it: known at the next draw, with no look, and its
+        // image is there from then on. Told of another texture, none is.
+        let [there, elsewhere] = [0x20_0000u64, 0x30_0000].map(|va| {
+            let mut m = chain(&d);
+            let at = ImageDescriptor::decode(texture(va, 128, 109)).encode();
+            (m[0], m[1]) = (at[0], m[1] & !0xff | at[1] & 0xff);
+            m
+        });
+        assert_eq!(there, large);
+        let held_slot = |cache: &TextureCache, w| {
+            let t = cache.lookup.as_ref().unwrap();
+            t.held[t.by_key[&(0, w)] as usize].as_ref().unwrap().slot
+        };
+        // A stale free queued for the destination before the move must not
+        // poison the new stand-in entry.
+        cache.lookup_freed.push((0x30_0000, 0x1_0000));
+        super::super::heaps::note_same(large, elsewhere);
+        cache.lookup_begin(&runner, &read).unwrap();
+        assert_eq!(state(&cache, elsewhere), "image");
+        {
+            let t = cache.lookup.as_ref().unwrap();
+            let h = t.held[t.by_key[&(0, elsewhere)] as usize].as_ref().unwrap();
+            assert!(
+                !h.freed,
+                "stale free before move must not mark stand-in freed"
+            );
+        }
+        // Its old memory goes to another: it reads its own image, as before.
+        let there = held_slot(&cache, large);
+        cache.lookup_freed.push((0x20_0000, 0x1_0000));
+        cache.touch(0x20_0000, 0x1_0000);
+        let mut t = cache.lookup.take().unwrap();
+        cache.catch_up(&runner, &read, &mut t, &[]).unwrap();
+        cache.lookup = Some(t);
+        for _ in 0..3 {
+            look(&mut cache);
+        }
+        let t = cache.lookup.as_ref().unwrap();
+        let h = t.held[t.by_key[&(0, elsewhere)] as usize].as_ref().unwrap();
+        assert!(h.own && !h.stand_in && !h.freed, "its own image");
+        assert_ne!(h.slot, there);
+        super::super::heaps::note_same(elsewhere, new);
+        assert!(super::super::heaps::told().iter().all(|n| !n.same));
         super::super::heaps::note_heap(heap_at, 0);
         cache.destroy(&runner);
+    }
+
+    #[test]
+    fn keep_rechecks_freed_unretired_entry() {
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        let mut t = LookupTable::new(&runner, None).unwrap();
+        let key: Key = (0, [1, 2, 3, 4, 5, 6, 7, 8]);
+        t.held.push(Some(Held {
+            key,
+            cell: None,
+            slot: 0,
+            range: (0x10_0000, 0x11_0000),
+            own: true,
+            waiting: false,
+            refills: 2,
+            freed: true,
+            returned: false,
+            stand_in: false,
+            retired: None,
+            stale: false,
+            again: false,
+            age: 1,
+            seen: 1,
+        }));
+        assert!(
+            t.keep(0),
+            "a freed-but-unretired entry must be re-checked when reused"
+        );
+        let h = t.held[0].as_ref().unwrap();
+        assert!(!h.freed && !h.stale && h.refills == 0);
+        assert!(!t.keep(0), "a clean active entry does not need re-checking");
+        t.free_buffers(&runner);
     }
 }

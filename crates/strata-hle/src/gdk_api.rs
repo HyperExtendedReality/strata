@@ -662,7 +662,15 @@ struct Pc {
     init_ex2: Option<usize>,
 }
 
+#[cfg(test)]
+static NO_PC_GDK_FOR_TEST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 fn pc() -> Option<&'static Pc> {
+    #[cfg(test)]
+    if NO_PC_GDK_FOR_TEST.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
     static PC: OnceLock<Option<Pc>> = OnceLock::new();
     PC.get_or_init(|| {
         if crate::envx::var_os("STRATA_NO_PC_GDK").is_some() {
@@ -818,7 +826,7 @@ mod tests {
     fn objects_dispatch_and_unimplemented_slots_return_notimpl() {
         // SAFETY: exercising the exported entry with valid pointers.
         unsafe {
-            std::env::set_var("STRATA_NO_PC_GDK", "1");
+            NO_PC_GDK_FOR_TEST.store(true, std::sync::atomic::Ordering::Release);
             let main_iid = guid(0x1861cf2e_e18b_4834_a9f5_b4a4e6efb4cf);
             let mut out = std::ptr::null_mut();
             assert_eq!(query_api_impl(&XSYSTEM, &main_iid, &mut out), S_OK);
