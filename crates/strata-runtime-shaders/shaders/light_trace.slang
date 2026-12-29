@@ -318,28 +318,42 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
         float faces = saturate(-dot(store[e + 1u].xyz, d) * away);
         got.add(c.w * 2.0 * faces * rcp(dd + r2), d * away, store[e + 2u].xyz);
     }
-    sh_a[gi] = float4(got.red, got.light.x);
-    sh_b[gi] = float4(got.green, got.light.y);
-    sh_c[gi] = float4(got.blue, got.light.z);
-    sh_d[gi] = float4(got.toward, got.whole);
-    GroupMemoryBarrierWithGroupSync();
-    for (uint half_ = 32u; half_ > 0u; half_ >>= 1u) {
-        if (gi < half_) {
-            sh_a[gi] += sh_a[gi + half_];
-            sh_b[gi] += sh_b[gi + half_];
-            sh_c[gi] += sh_c[gi + half_];
-            sh_d[gi] += sh_d[gi + half_];
+    uint lanes = WaveGetLaneCount();
+    float4 sum_a = WaveActiveSum(float4(got.red, got.light.x));
+    float4 sum_b = WaveActiveSum(float4(got.green, got.light.y));
+    float4 sum_c = WaveActiveSum(float4(got.blue, got.light.z));
+    float4 sum_d = WaveActiveSum(float4(got.toward, got.whole));
+    if (lanes < 64u) {
+        if (WaveIsFirstLane()) {
+            uint w = gi / lanes;
+            sh_a[w] = sum_a;
+            sh_b[w] = sum_b;
+            sh_c[w] = sum_c;
+            sh_d[w] = sum_d;
         }
         GroupMemoryBarrierWithGroupSync();
-    }
-    if (gi != 0u || i.y >= FY) {
+        if (gi != 0u || i.y >= FY) {
+            return;
+        }
+        sum_a = float4(0.0, 0.0, 0.0, 0.0);
+        sum_b = float4(0.0, 0.0, 0.0, 0.0);
+        sum_c = float4(0.0, 0.0, 0.0, 0.0);
+        sum_d = float4(0.0, 0.0, 0.0, 0.0);
+        uint waves = 64u / lanes;
+        for (uint w = 0u; w < waves; ++w) {
+            sum_a += sh_a[w];
+            sum_b += sh_b[w];
+            sum_c += sh_c[w];
+            sum_d += sh_d[w];
+        }
+    } else if (gi != 0u || i.y >= FY) {
         return;
     }
-    float by = rcp(max(sh_d[0].w, 1e-6));
-    float4 r = sh_a[0] * by;
-    float4 g = sh_b[0] * by;
-    float4 b = sh_c[0] * by;
-    float3 toward = sh_d[0].xyz * by;
+    float by = rcp(max(sum_d.w, 1e-6));
+    float4 r = sum_a * by;
+    float4 g = sum_b * by;
+    float4 b = sum_c * by;
+    float3 toward = sum_d.xyz * by;
     uint o = FAR_AT + group.x * 3u;
     kept()[o] = float4(r.xyz - r.w * toward, r.w);
     kept()[o + 1u] = float4(g.xyz - g.w * toward, g.w);
@@ -396,11 +410,19 @@ void main(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #if LIGHT_PASS == 2
+groupshared float sh_near[324];
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void main(uint3 at : SV_DispatchThreadID) {
+void main(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
     uint l = pc.depth_slices;
     uint2 size = level_size(l);
+    int2 tile0 = int2(gid.xy * 16u) - int2(1, 1);
+    for (uint idx = gi; idx < 324u; idx += 64u) {
+        int2 q = tile0 + int2(int(idx % 18u), int(idx / 18u));
+        sh_near[idx] = texel(l - 1u, q).nearest;
+    }
+    GroupMemoryBarrierWithGroupSync();
     if (any(at.xy >= size)) {
         return;
     }
@@ -434,9 +456,12 @@ void main(uint3 at : SV_DispatchThreadID) {
     }
     // The nearest of all the texels a bundle on this one can touch.
     float nearest = 1.0e9;
+    int base_y = int(gtid.y * 2u) + 1;
+    int base_x = int(gtid.x * 2u) + 1;
     for (int y = -1; y <= 2; ++y) {
+        uint row = uint(base_y + y) * 18u;
         for (int x = -1; x <= 2; ++x) {
-            nearest = min(nearest, texel(l - 1u, int2(at.xy) * 2 + int2(x, y)).nearest);
+            nearest = min(nearest, sh_near[row + uint(base_x + x)]);
         }
     }
     float z = p.z > SKY ? p.z : plane_depth(p, puv, place_at(uv, p.z));
@@ -523,7 +548,8 @@ void main(uint3 at : SV_DispatchThreadID) {
         return;
     }
     // Two points' distance on the surface is what the first stretch is long.
-    float unit = p.at.z * 2.0 * slopes().y / float(PY) * 2.0;
+    float2 sl = slopes();
+    float unit = p.at.z * 2.0 * sl.y / float(PY) * 2.0;
     float t0 = c == 0u ? 0.0 : unit * float(1u << (2u * (c - 1u)));
     float t1 = unit * float(1u << (2u * c));
     if (c + 1u == CASCADES) {
@@ -533,9 +559,12 @@ void main(uint3 at : SV_DispatchThreadID) {
     float3 light = float3(0.0, 0.0, 0.0);
     float open = 1.0;
     float before = from.z + d.z * t0;
+    float step_mul = (c + 1u == CASCADES) ? 1.41421356 : 1.25992105;
+    float t_exp = t0 * step_mul;
     for (uint k = 0u; k < STEPS; ++k) {
         float x = (float(k) + 1.0) / float(STEPS);
-        float t = c == 0u ? t1 * x * x : t0 * pow(t1 / t0, x);
+        float t = c == 0u ? t1 * x * x : t_exp;
+        t_exp *= step_mul;
         float3 v = from + d * t;
         float2 uv = seen_at(v);
         if (v.z < 0.05 || any(uv < 0.0) || any(uv >= 1.0)) {
@@ -562,11 +591,12 @@ void main(uint3 at : SV_DispatchThreadID) {
             int2 f0 = int2(floor(f));
             f -= float2(f0);
             float sum = 0.0;
+            float inv_off_scale = rcp(max(0.03 * p.at.z, 0.02));
             for (int k = 0; k < 4; ++k) {
                 int2 q = clamp(f0 + int2(k & 1, k >> 1), int2(0, 0), int2(ng) - 1);
                 Point n = node_of(c + 1u, uint2(q));
                 float w = ((k & 1) != 0 ? f.x : 1.0 - f.x) * ((k >> 1) != 0 ? f.y : 1.0 - f.y) + 1e-3;
-                float off = abs(dot(n.at - p.at, p.faces)) / max(0.03 * p.at.z, 0.02);
+                float off = abs(dot(n.at - p.at, p.faces)) * inv_off_scale;
                 w *= rcp(1.0 + off * off) * (n.sky ? 1e-4 : 1.0);
                 // What it looks at through its own surface it does not see.
                 w *= saturate(dot(n.faces, d) * 4.0 + 0.5) + 1e-3;
@@ -587,6 +617,25 @@ void main(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #if LIGHT_PASS == 4
+static const float3 WAY4[16] = {
+    float3(-0.46770717, -0.46770717, -0.75000000),
+    float3(-0.38268344, -0.92387953, 0.00000000),
+    float3(0.38268344, -0.92387953, 0.00000000),
+    float3(0.46770717, -0.46770717, -0.75000000),
+    float3(-0.92387953, -0.38268343, 0.00000000),
+    float3(-0.46770717, -0.46770717, 0.75000000),
+    float3(0.46770717, -0.46770717, 0.75000000),
+    float3(0.92387953, -0.38268343, 0.00000000),
+    float3(-0.92387953, 0.38268343, 0.00000000),
+    float3(-0.46770717, 0.46770717, 0.75000000),
+    float3(0.46770717, 0.46770717, 0.75000000),
+    float3(0.92387953, 0.38268343, 0.00000000),
+    float3(-0.46770717, 0.46770717, -0.75000000),
+    float3(-0.38268344, 0.92387953, 0.00000000),
+    float3(0.38268344, 0.92387953, 0.00000000),
+    float3(0.46770717, 0.46770717, -0.75000000)
+};
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void main(uint3 at : SV_DispatchThreadID) {
@@ -599,9 +648,10 @@ void main(uint3 at : SV_DispatchThreadID) {
         // The light around as this point has it, not as the farthest cascade's
         // few points do.
         FarLight far = around(p);
+        [unroll]
         for (uint k = 0u; k < 16u; ++k) {
             uint2 di = uint2(k & 3u, k >> 2);
-            float3 d = way_of(di, 4u);
+            float3 d = WAY4[k];
             // The part of the direction's width above the surface.
             float w = saturate(dot(d, p.faces) * 1.6 + 0.5);
             if (w > 0.0) {
@@ -656,17 +706,23 @@ void main(uint3 at : SV_DispatchThreadID) {
     // Neighbouring points turn their bundles; SMOOTH joins them.
     float turn = (float(at.x & 1u) + 2.0 * float((at.x ^ at.y) & 1u) + 0.5) * 0.25;
     // Steps reach across the picture's height, each longer than the one before by the same factor.
-    float reach = 1.6 * p.at.z * slopes().y;
+    float sl_y = slopes().y;
+    float across_scale = float(LY) * rcp(2.0 * sl_y);
+    float reach = 1.6 * p.at.z * sl_y;
     float first = reach / 160.0;
-    float grows = pow(reach / first, rcp(float(STEPS - 1u)));
+    const float grows = 1.88597277;
     // A bundle's sine to its edge: sixteen fill the half sphere.
     const float wide = 0.35;
+    float a0 = turn * 2.39996323;
+    float2 rot = float2(cos(a0), sin(a0));
+    const float CG = -0.73736888;
+    const float SG = 0.67549029;
     for (uint b = 0u; b < BEAMS; ++b) {
         // Equal parts of the half sphere, on a spiral.
         float up = (float(b) + 0.5) / float(BEAMS);
-        float a = (float(b) + turn) * 2.39996323;
         float r = sqrt(max(1.0 - up * up, 0.0));
-        float3 d = p.faces * up + side * (r * cos(a)) + over * (r * sin(a));
+        float3 d = p.faces * up + side * (r * rot.x) + over * (r * rot.y);
+        rot = float2(rot.x * CG - rot.y * SG, rot.x * SG + rot.y * CG);
         float3 u = normalize(cross(d, abs(d.x) < 0.7 ? float3(1.0, 0.0, 0.0) : float3(0.0, 1.0, 0.0)));
         float3 w = cross(d, u);
         uint open = 0xffu;
@@ -680,7 +736,7 @@ void main(uint3 at : SV_DispatchThreadID) {
                 break;
             }
             // Texels as wide as half the bundle.
-            float across = width / (2.0 * v.z * slopes().y) * float(LY);
+            float across = width * rcp(v.z) * across_scale;
             uint l = uint(clamp(log2(max(across, 1.0)), 0.0, float(LEVELS - 2u)));
             // All of it before everything it could touch: no ray needs a look of its own.
             if (v.z + width >= texel_uv(l + 1u, uv).nearest) {

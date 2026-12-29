@@ -54,15 +54,16 @@ void main(uint3 dtid : SV_DispatchThreadID) {
             uint q_idx = uint(q.y) * pc.in_w + uint(q.x);
             float3 sample_c = scrub(color[q_idx].xyz);
             float2 dxy = float2(q) - in_pos;
-            float w = exp(-dot(dxy, dxy) * 1.25);
+            float neg_e = dot(dxy, dxy) * 1.25;
             if (pc.depth_addr != 0ul) {
                 float qd = ((float *)pc.depth_addr)[q_idx];
-                w *= exp(-abs(qd - c_depth) * 32.0);
+                neg_e += abs(qd - c_depth) * 32.0;
             }
             if (pc.albedo_addr != 0ul) {
                 float3 qa = ((float4 *)pc.albedo_addr)[q_idx].xyz - c_albedo;
-                w *= exp(-dot(qa, qa) * 16.0);
+                neg_e += dot(qa, qa) * 16.0;
             }
+            float w = exp2(-neg_e * 1.44269504);
             sum += sample_c * w;
             wsum += w;
             m1 += sample_c;

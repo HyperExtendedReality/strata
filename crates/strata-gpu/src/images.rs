@@ -2601,17 +2601,7 @@ impl ComputeRunner {
         self.one_shot(|dev, cmd| unsafe {
             // Full clears replace every subresource; partial depth-only or
             // stencil-only clears must preserve the untouched aspect.
-            barrier_image(
-                dev,
-                cmd,
-                img,
-                if partial {
-                    vk::ImageLayout::GENERAL
-                } else {
-                    vk::ImageLayout::UNDEFINED
-                },
-                vk::ImageLayout::GENERAL,
-            );
+            barrier_image_before_clear(dev, cmd, img, partial);
             if clear_aspect == vk::ImageAspectFlags::COLOR {
                 dev.cmd_clear_color_image(
                     cmd,
@@ -2629,13 +2619,7 @@ impl ComputeRunner {
                     &[range],
                 );
             }
-            barrier_image(
-                dev,
-                cmd,
-                img,
-                vk::ImageLayout::GENERAL,
-                vk::ImageLayout::GENERAL,
-            );
+            barrier_image_after_clear(dev, cmd, img);
         })
     }
 
@@ -4249,6 +4233,71 @@ pub(crate) unsafe fn barrier_image(
                 .level_count(vk::REMAINING_MIP_LEVELS)
                 .layer_count(vk::REMAINING_ARRAY_LAYERS),
         )
+    }
+}
+
+/// GPU-only clear barrier before `cmd_clear_*_image` (omits `HOST` stage/access).
+pub(crate) unsafe fn barrier_image_before_clear(
+    dev: &ash::Device,
+    cmd: vk::CommandBuffer,
+    img: &GpuImage,
+    partial: bool,
+) {
+    let b = [vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .src_access_mask(if partial {
+            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE
+        } else {
+            vk::AccessFlags2::MEMORY_WRITE
+        })
+        .dst_stage_mask(vk::PipelineStageFlags2::CLEAR)
+        .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        .old_layout(if partial {
+            vk::ImageLayout::GENERAL
+        } else {
+            vk::ImageLayout::UNDEFINED
+        })
+        .new_layout(vk::ImageLayout::GENERAL)
+        .image(img.image)
+        .subresource_range(
+            vk::ImageSubresourceRange::default()
+                .aspect_mask(aspect_of(img.format))
+                .level_count(vk::REMAINING_MIP_LEVELS)
+                .layer_count(vk::REMAINING_ARRAY_LAYERS),
+        )];
+    unsafe {
+        dev.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().image_memory_barriers(&b),
+        );
+    }
+}
+
+/// GPU-only clear barrier after `cmd_clear_*_image` (omits `HOST` stage/access).
+pub(crate) unsafe fn barrier_image_after_clear(
+    dev: &ash::Device,
+    cmd: vk::CommandBuffer,
+    img: &GpuImage,
+) {
+    let b = [vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::CLEAR)
+        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+        .old_layout(vk::ImageLayout::GENERAL)
+        .new_layout(vk::ImageLayout::GENERAL)
+        .image(img.image)
+        .subresource_range(
+            vk::ImageSubresourceRange::default()
+                .aspect_mask(aspect_of(img.format))
+                .level_count(vk::REMAINING_MIP_LEVELS)
+                .layer_count(vk::REMAINING_ARRAY_LAYERS),
+        )];
+    unsafe {
+        dev.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().image_memory_barriers(&b),
+        );
     }
 }
 

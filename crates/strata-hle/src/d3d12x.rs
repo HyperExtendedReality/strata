@@ -4998,6 +4998,16 @@ pub(crate) fn separate_geometry_stage_words(
         }
     }
     // Rewrite the programs, then record where each stage's values go.
+    let validate_stage = |out: &[u32], what: &str| -> Result<(), &'static str> {
+        if let Err(errs) = strata_shader::spirv_check::validate(out) {
+            crate::crash::log_line(&format!(
+                "PSO {:016x}: {what} failed SPIR-V validation: {errs:?}",
+                e.spirv_hash
+            ));
+            return Err("rewritten stage failed SPIR-V validation");
+        }
+        Ok(())
+    };
     let mut rewritten: Vec<(ProgramSlot, Vec<u32>)> = Vec::new();
     if let Some(buf) = &ps_buffer {
         let slots: Vec<(u32, u32)> = buf
@@ -5012,6 +5022,7 @@ pub(crate) fn separate_geometry_stage_words(
             (u32::from(buf.ptr[0]), u32::from(buf.ptr[1])),
         )
         .ok_or("the pixel shader could not read from its buffer")?;
+        validate_stage(&ps, "pixel shader buffer rewrite")?;
         rewritten.push((ProgramSlot::Pixel, ps));
     }
     let mut moved = 0;
@@ -5038,6 +5049,7 @@ pub(crate) fn separate_geometry_stage_words(
                 }
             }
             .ok_or("a geometry program could not be rewritten")?;
+            validate_stage(&out, "geometry program push rewrite")?;
             rewritten.push((slot, out));
         }
         moved += match place {

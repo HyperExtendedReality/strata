@@ -5358,6 +5358,13 @@ impl ComputeRunner {
                 available: self.image_slots,
             });
         }
+        if let Some(push_words) = strata_shader::push_scan::push_array_words(words)
+            && push_words.saturating_mul(4) > crate::layout::push_bytes()
+        {
+            return Err(GpuError::Unsupported(
+                "shader push constant block exceeds pipeline layout",
+            ));
+        }
         Ok(())
     }
 

@@ -87,12 +87,12 @@ pub fn relocate_push_words(words: &[u32], map: impl Fn(u32) -> u32) -> Option<Ve
     if words.len() < 5 || words[0] != 0x0723_0203 {
         return None;
     }
-    let mut consts: Vec<(u32, u32, u32)> = Vec::new(); // (type, id, value)
+    let mut consts: Vec<(u32, u32, u32, usize)> = Vec::new(); // (type, id, value, word offset)
     let mut push_vars = crate::fast_hash::HashSet::default();
     let mut push_ptr_types = crate::fast_hash::HashSet::default();
     let mut pointee = crate::fast_hash::HashMap::default();
     let mut struct_first = crate::fast_hash::HashMap::default();
-    let mut arrays = crate::fast_hash::HashMap::default(); // id -> (elem, len id)
+    let mut arrays = crate::fast_hash::HashMap::default(); // id -> (elem, len id, word offset)
     let mut u32_type = None;
     let mut first_fn = None;
     let mut at = 5usize;
@@ -104,7 +104,7 @@ pub fn relocate_push_words(words: &[u32], map: impl Fn(u32) -> u32) -> Option<Ve
         }
         let ops = &words[at + 1..at + count];
         match head & 0xffff {
-            OP_CONSTANT if ops.len() >= 3 => consts.push((ops[0], ops[1], ops[2])),
+            OP_CONSTANT if ops.len() >= 3 => consts.push((ops[0], ops[1], ops[2], at)),
             OP_TYPE_INT if ops.len() >= 3 && ops[1] == 32 && ops[2] == 0 => {
                 u32_type.get_or_insert(ops[0]);
             }
@@ -118,7 +118,7 @@ pub fn relocate_push_words(words: &[u32], map: impl Fn(u32) -> u32) -> Option<Ve
                 struct_first.insert(ops[0], ops[1]);
             }
             OP_TYPE_ARRAY if ops.len() >= 3 => {
-                arrays.insert(ops[0], (ops[1], ops[2]));
+                arrays.insert(ops[0], (ops[1], ops[2], at));
             }
             OP_VARIABLE if ops.len() >= 3 && ops[2] == SC_PUSH_CONSTANT => {
                 push_vars.insert(ops[1]);
@@ -133,8 +133,13 @@ pub fn relocate_push_words(words: &[u32], map: impl Fn(u32) -> u32) -> Option<Ve
     let value_of = |id: u32| consts.iter().find(|c| c.1 == id).map(|c| c.2);
     let mut bound = words[3];
     let mut added: Vec<(u32, u32)> = Vec::new(); // (id, value)
-    let const_for = |v: u32, added: &mut Vec<(u32, u32)>, bound: &mut u32| -> u32 {
-        if let Some(c) = consts.iter().find(|c| c.0 == u32_type && c.2 == v) {
+    // Only reuse an existing OpConstant declared strictly before `before` so
+    // an OpTypeArray length can never forward-reference a later OpConstant.
+    let const_for = |v: u32, before: usize, added: &mut Vec<(u32, u32)>, bound: &mut u32| -> u32 {
+        if let Some(c) = consts
+            .iter()
+            .find(|c| c.0 == u32_type && c.2 == v && c.3 < before)
+        {
             return c.1;
         }
         if let Some(a) = added.iter().find(|a| a.1 == v) {
@@ -161,7 +166,7 @@ pub fn relocate_push_words(words: &[u32], map: impl Fn(u32) -> u32) -> Option<Ve
             let to = map(index);
             highest = highest.max(to);
             if to != index {
-                out[at + 5] = const_for(to, &mut added, &mut bound);
+                out[at + 5] = const_for(to, first_fn, &mut added, &mut bound);
             }
         } else if (op == OP_ACCESS_CHAIN || op == OP_IN_BOUNDS_ACCESS_CHAIN)
             && count == 4
@@ -182,6 +187,7 @@ pub fn relocate_push_words(words: &[u32], map: impl Fn(u32) -> u32) -> Option<Ve
     } else {
         return None;
     };
+    let mut min_arr_pos = first_fn;
     {
         let block = push_ptr_types
             .iter()
@@ -189,17 +195,18 @@ pub fn relocate_push_words(words: &[u32], map: impl Fn(u32) -> u32) -> Option<Ve
             .find(|t| struct_first.contains_key(t));
         if let Some(st) = block
             && let Some(&arr) = struct_first.get(&st)
-            && let Some(&(_, len_id)) = arrays.get(&arr)
+            && let Some(&(_, len_id, arr_pos)) = arrays.get(&arr)
             && value_of(len_id).is_some_and(|n| n != target)
         {
-            let c32 = const_for(target, &mut added, &mut bound);
+            min_arr_pos = min_arr_pos.min(arr_pos);
+            let c_len = const_for(target, arr_pos, &mut added, &mut bound);
             let mut at = 5usize;
             while at < words.len() {
                 let head = words[at];
                 let count = (head >> 16) as usize;
                 let op = head & 0xffff;
                 if op == OP_TYPE_ARRAY && words[at + 1] == arr {
-                    out[at + 3] = c32;
+                    out[at + 3] = c_len;
                 }
                 if op == OP_MEMBER_DECORATE
                     && count >= 5
@@ -227,7 +234,10 @@ pub fn relocate_push_words(words: &[u32], map: impl Fn(u32) -> u32) -> Option<Ve
             }
             at += count;
         }
-        let pos = after_int.unwrap_or(first_fn);
+        let pos = after_int?;
+        if pos > min_arr_pos {
+            return None;
+        }
         let mut ins = Vec::with_capacity(added.len() * 4);
         for (id, v) in &added {
             ins.extend([(4 << 16) | OP_CONSTANT, u32_type, *id, *v]);
@@ -731,6 +741,38 @@ mod tests {
         assert_eq!(push_array_words(&grown), Some(40));
         assert_ne!(push_sgprs_read(&grown) & (1 << 36), 0);
         assert!(relocate_push_words(&shrunk, |n| if n == 20 { 40 } else { n }).is_none());
+    }
+
+    #[test]
+    fn grow_and_shrink_push_array_do_not_forward_reference_late_constants() {
+        use crate::ssa::{ExportTarget, SsaModule, SsaOp, Ty};
+        let mut m = SsaModule::new([64, 1, 1]);
+        m.stage = crate::ssa::Stage::Vertex;
+        let s31 = m.emit(0, Ty::U32, SsaOp::PushConstSgpr(31));
+        let c40 = m.emit(0, Ty::U32, SsaOp::ConstU32(40));
+        let sum = m.emit(0, Ty::U32, SsaOp::AddU32(s31, c40));
+        let pos = m.emit(0, Ty::F32, SsaOp::BitcastU32ToF32(sum));
+        m.emit(
+            0,
+            Ty::U32,
+            SsaOp::Export {
+                target: ExportTarget::Position,
+                values: [pos, pos, pos, pos],
+            },
+        );
+        let spv = crate::spirv::emit_spirv(&m);
+        assert_eq!(push_array_words(&spv), Some(32));
+        let moved = relocate_push_words(&spv, |n| if n == 31 { 32 } else { n }).expect("grows");
+        assert_eq!(push_array_words(&moved), Some(40));
+        crate::spirv_check::validate(&moved).expect("grown SPIR-V must have no forward ref");
+        spirv_val(&moved, "vertex_late_40_grown");
+
+        // Shrink 40 -> 32 when an OpConstant 32 also appears after OpTypeArray.
+        let shrunk =
+            relocate_push_words(&moved, |n| if n == 32 { 31 } else { n }).expect("shrinks");
+        assert_eq!(push_array_words(&shrunk), Some(32));
+        crate::spirv_check::validate(&shrunk).expect("shrunk SPIR-V must have no forward ref");
+        spirv_val(&shrunk, "vertex_late_32_shrunk");
     }
 
     #[test]

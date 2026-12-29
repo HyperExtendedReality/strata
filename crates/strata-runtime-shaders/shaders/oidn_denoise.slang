@@ -23,6 +23,7 @@ ConstantBuffer<OidnDenoisePush> pc;
 
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 groupshared float2 exp_sums[64];
+groupshared float3 sh_col[100];
 
 float3 scrub(float3 c) {
     return float3(
@@ -46,26 +47,27 @@ float3 from_linear(float3 c, uint flags) {
     return c;
 }
 
-float guide_weight(uint idx_a, uint idx_b) {
+float guide_weight_preloaded(float3 aa, float3 na, uint idx_b) {
     float w = 1.0;
     if (pc.albedo_addr != 0ul) {
-        float3 aa = ((float4 *)pc.albedo_addr)[idx_a].xyz;
         float3 ab = ((float4 *)pc.albedo_addr)[idx_b].xyz;
         float3 d = aa - ab;
-        w *= exp(-dot(d, d) * 18.0);
+        w *= exp2(-dot(d, d) * 25.968511);
     }
     if (pc.normal_addr != 0ul) {
-        float3 na = ((float4 *)pc.normal_addr)[idx_a].xyz;
         float3 nb = ((float4 *)pc.normal_addr)[idx_b].xyz;
         float nd = max(dot(na, nb), 0.0);
-        w *= pow(nd, 16.0);
+        float nd2 = nd * nd;
+        float nd4 = nd2 * nd2;
+        float nd8 = nd4 * nd4;
+        w *= nd8 * nd8;
     }
     return w;
 }
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+void main(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
     if (pc.color_addr == 0ul || pc.scratch_addr == 0ul || pc.width == 0u || pc.height == 0u) {
         return;
     }
@@ -86,18 +88,25 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 count += 1.0;
             }
         }
-        exp_sums[gi] = float2(sum_log, count);
-        GroupMemoryBarrierWithGroupSync();
-        for (uint s = 32u; s > 0u; s >>= 1u) {
-            if (gi < s) {
-                exp_sums[gi] += exp_sums[gi + s];
+        uint lanes = WaveGetLaneCount();
+        float2 wsum_v = WaveActiveSum(float2(sum_log, count));
+        if (lanes < 64u) {
+            if (WaveIsFirstLane()) {
+                exp_sums[gi / lanes] = wsum_v;
             }
             GroupMemoryBarrierWithGroupSync();
+            if (gi == 0u) {
+                wsum_v = float2(0.0, 0.0);
+                uint waves = 64u / lanes;
+                for (uint w = 0u; w < waves; ++w) {
+                    wsum_v += exp_sums[w];
+                }
+            }
         }
         if (gi == 0u) {
-            float avg = exp_sums[0].y > 0.0 ? exp2(exp_sums[0].x / exp_sums[0].y) : 0.18;
+            float avg = wsum_v.y > 0.0 ? exp2(wsum_v.x / wsum_v.y) : 0.18;
             float scale = ((pc.flags & 4u) != 0u) ? clamp(0.18 / max(avg, 1e-4), 0.01, 100.0) : max(pc.exposure, 1e-4);
-            scratch[0] = float4(scale, 1.0 / scale, avg, exp_sums[0].y);
+            scratch[0] = float4(scale, 1.0 / scale, avg, wsum_v.y);
         }
         return;
     }
@@ -114,6 +123,8 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         int2 base = int2(dtid.xy) * 2;
         uint c_idx = uint(min(base.y, int(pc.height) - 1)) * pc.width + uint(min(base.x, int(pc.width) - 1));
+        float3 c_albedo = (pc.albedo_addr != 0ul) ? ((float4 *)pc.albedo_addr)[c_idx].xyz : float3(0.0, 0.0, 0.0);
+        float3 c_normal = (pc.normal_addr != 0ul) ? ((float4 *)pc.normal_addr)[c_idx].xyz : float3(0.0, 0.0, 1.0);
         float3 acc = float3(0.0, 0.0, 0.0);
         float wsum = 0.0;
         for (int dy = -1; dy <= 2; ++dy) {
@@ -121,7 +132,7 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 int2 q = clamp(base + int2(dx, dy), int2(0, 0), int2(int(pc.width) - 1, int(pc.height) - 1));
                 uint q_idx = uint(q.y) * pc.width + uint(q.x);
                 float3 c = to_linear(scrub(color[q_idx].xyz), pc.flags) * exp_scale;
-                float gw = guide_weight(c_idx, q_idx);
+                float gw = guide_weight_preloaded(c_albedo, c_normal, q_idx);
                 float sw = (dx >= 0 && dx <= 1 && dy >= 0 && dy <= 1) ? 1.0 : 0.5;
                 float w = gw * sw;
                 acc += max(c, float3(0.0, 0.0, 0.0)) * w;
@@ -133,22 +144,34 @@ void main(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
 
     // Mode 2: FUSED_DECODE — sub-pixel upsample + skip concat + bilateral residual.
-    if (dtid.x >= pc.width || dtid.y >= pc.height || pc.output_addr == 0ul) {
+    if (pc.output_addr == 0ul) {
+        return;
+    }
+    int2 tile0 = int2(gid.xy * 8u) - int2(1, 1);
+    for (uint t = gi; t < 100u; t += 64u) {
+        int2 q = clamp(tile0 + int2(int(t % 10u), int(t / 10u)), int2(0, 0), int2(int(pc.width) - 1, int(pc.height) - 1));
+        uint q_idx = uint(q.y) * pc.width + uint(q.x);
+        sh_col[t] = to_linear(scrub(color[q_idx].xyz), pc.flags) * exp_scale;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (dtid.x >= pc.width || dtid.y >= pc.height) {
         return;
     }
     uint idx = dtid.y * pc.width + dtid.x;
     float4 src = color[idx];
-    float3 center = to_linear(scrub(src.xyz), pc.flags) * exp_scale;
+    float3 c_albedo = (pc.albedo_addr != 0ul) ? ((float4 *)pc.albedo_addr)[idx].xyz : float3(0.0, 0.0, 0.0);
+    float3 c_normal = (pc.normal_addr != 0ul) ? ((float4 *)pc.normal_addr)[idx].xyz : float3(0.0, 0.0, 1.0);
 
     // Skip-connection local 3x3 guide-weighted filter.
     float3 fine = float3(0.0, 0.0, 0.0);
     float fw = 0.0;
     for (int dy = -1; dy <= 1; ++dy) {
+        uint row = uint(int(gtid.y) + 1 + dy) * 10u;
         for (int dx = -1; dx <= 1; ++dx) {
             int2 q = clamp(int2(dtid.xy) + int2(dx, dy), int2(0, 0), int2(int(pc.width) - 1, int(pc.height) - 1));
             uint q_idx = uint(q.y) * pc.width + uint(q.x);
-            float3 c = to_linear(scrub(color[q_idx].xyz), pc.flags) * exp_scale;
-            float w = guide_weight(idx, q_idx) * ((dx == 0 && dy == 0) ? 2.0 : 1.0);
+            float3 c = sh_col[row + uint(int(gtid.x) + 1 + dx)];
+            float w = guide_weight_preloaded(c_albedo, c_normal, q_idx) * ((dx == 0 && dy == 0) ? 2.0 : 1.0);
             fine += c * w;
             fw += w;
         }

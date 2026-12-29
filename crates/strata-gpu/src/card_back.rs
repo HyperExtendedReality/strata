@@ -43,6 +43,15 @@ type Entry = [u64; 4];
 /// Blocks one pick can hold; more are compared without one (512 MiB).
 const MOST_PICKED: usize = 1 << 13;
 
+/// Whether a block on the card has deferred (`card_only`) writes not yet in
+/// title memory, and whether that memory is still live or was given back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OweState {
+    None,
+    Live,
+    Dead,
+}
+
 /// The blocks on the card that shaders write, by title address.
 #[derive(Default)]
 pub struct CardBack {
@@ -542,9 +551,26 @@ impl ComputeRunner {
         (o.quiet.len(), o.owed.len(), o.loud.len())
     }
 
+    /// Refreshes `owing` against any `card_only::gone()` ranges freed since
+    /// the last batch closed.
+    pub(crate) fn refresh_owing(&self) {
+        let owned = self.owned();
+        drop(self.owing_now(&owned));
+    }
+
+    /// Whether title memory may be behind the copy at `card`, and whether that
+    /// `card_only` range is still live or was already given back.
+    pub(crate) fn owe_state(&self, card: u64) -> OweState {
+        match self.owing().owed.get(&card) {
+            None => OweState::None,
+            Some(o) if o.dead => OweState::Dead,
+            Some(_) => OweState::Live,
+        }
+    }
+
     /// Whether title memory may be behind the copy at `card` for now.
     pub(crate) fn owes(&self, card: u64) -> bool {
-        self.owing().owed.contains_key(&card)
+        !matches!(self.owe_state(card), OweState::None)
     }
 
     fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<usize, u16>> {

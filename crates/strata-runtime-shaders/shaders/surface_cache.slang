@@ -165,9 +165,10 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     // Mode 3 = RESOLVE: fine -> coarse cascade lookup.
     float3 out_rad = float3(0.0, 0.0, 0.0);
     float found = 0.0;
+    float inv_cell = rcp(max(pc.base_cell, 1e-4));
     for (uint c = 0u; c < max(pc.cascades, 1u); ++c) {
-        float cell_sz = pc.base_cell * exp2(float(c));
-        int3 cell = int3(floor(pos.xyz / max(cell_sz, 1e-4)));
+        int3 cell = int3(floor(pos.xyz * inv_cell));
+        inv_cell *= 0.5;
         uint2 key = hash_patch(cell, oct, c);
         uint slot = key.x & mask;
         for (uint probe = 0u; probe < 8u; ++probe) {

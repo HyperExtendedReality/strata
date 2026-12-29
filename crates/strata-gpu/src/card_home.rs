@@ -348,6 +348,8 @@ pub struct CardHome {
     /// Ranges named by [`Self::gpu_writes`] since the last look: their blocks
     /// are where shaders may write them.
     told: strata_shader::fast_hash::HashSet<(u64, u64)>,
+    /// Consecutive `check()` runs that found unseen card-vs-title diffs.
+    unseen_strikes: u32,
     /// Work wrote to the card's copies unseen: not used any more.
     off: bool,
 }
@@ -995,8 +997,29 @@ impl CardHome {
                 runner.free_bda_buffer(s);
             }
         }
-        // Blocks shaders write no more need no reference.
+        runner.refresh_owing();
+        let mut dead_owed = Vec::new();
+        let slabs = &self.slabs;
+        let slot_bda = |(slab, i): Slot| {
+            slabs[slab as usize]
+                .as_ref()
+                .map_or(0, |s| s.bda + u64::from(i) * BLOCK)
+        };
+        // Blocks shaders write no more need no reference, unless they still
+        // hold deferred `card_only` writes (`owes`): disowning a live owed
+        // block would drop its owed entry while `card != title`, causing
+        // `check()` to flag an unseen write and shut down `card_home`.
         for (&block, b) in &mut self.blocks {
+            if let At::Card(slot) = b.at {
+                match runner.owe_state(slot_bda(slot)) {
+                    crate::card_back::OweState::Dead => {
+                        dead_owed.push(block);
+                        continue;
+                    }
+                    crate::card_back::OweState::Live => continue,
+                    crate::card_back::OweState::None => {}
+                }
+            }
             if !b.written(now)
                 && let Some(reference) = b.reference.take()
             {
@@ -1019,6 +1042,11 @@ impl CardHome {
         } else {
             Vec::new()
         };
+        if !dead_owed.is_empty() {
+            back.extend(dead_owed);
+            back.sort_unstable();
+            back.dedup();
+        }
         if self.slabs.iter().any(Option::is_some)
             && runner
                 .texture_heap_budget()
@@ -1244,6 +1272,7 @@ impl CardHome {
                 self.checks = Some((buffer, blocks, mark, begun));
                 return;
             }
+            runner.refresh_owing();
             let quiet = !ANY_CHANGED.load(std::sync::atomic::Ordering::Acquire);
             let mut wrong = Vec::new();
             for (i, &block) in blocks.iter().enumerate() {
@@ -1270,15 +1299,34 @@ impl CardHome {
             }
             runner.free_readback_buffer(buffer);
             if !wrong.is_empty() {
-                eprintln!(
-                    "[strata-gpu] card home: {} of {} blocks differ from title memory ({:#x} first), written unseen; off",
-                    wrong.len(),
-                    blocks.len(),
-                    wrong[0]
-                );
-                self.off = true;
-                let all = self.on_card();
-                self.go_back(runner, &all, Why::GpuWrites, find);
+                self.unseen_strikes = self.unseen_strikes.saturating_add(1);
+                if self.unseen_strikes >= 4 {
+                    eprintln!(
+                        "[strata-gpu] card home: {} of {} blocks differ from title memory ({:#x} first), written unseen (strike {}); off",
+                        wrong.len(),
+                        blocks.len(),
+                        wrong[0],
+                        self.unseen_strikes,
+                    );
+                    self.off = true;
+                    let all = self.on_card();
+                    self.go_back(runner, &all, Why::GpuWrites, find);
+                } else {
+                    eprintln!(
+                        "[strata-gpu] card home: {} of {} blocks differ from title memory ({:#x} first), demoting affected blocks (strike {}/4)",
+                        wrong.len(),
+                        blocks.len(),
+                        wrong[0],
+                        self.unseen_strikes,
+                    );
+                    self.go_back(runner, &wrong, Why::GpuWrites, find);
+                    let hold = now + Duration::from_secs(3600);
+                    for &block in &wrong {
+                        if let Some(b) = self.blocks.get_mut(&block) {
+                            b.at = At::Title(hold);
+                        }
+                    }
+                }
             }
             return;
         }
@@ -1486,6 +1534,74 @@ impl ComputeRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A live `card_only` owed block must keep its reference and owed state
+    /// when `make_room` runs after `WRITTEN` expires; once `card_only::give_back`
+    /// marks it dead, `make_room` must evict it cleanly without writing stale
+    /// card bytes to title memory.
+    #[test]
+    fn make_room_preserves_live_owed_and_evicts_dead_owed() {
+        let _ranges = crate::card_only::ONE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        if !runner.can_send_back() {
+            return;
+        }
+        let va: u64 = 0x7100_0000_0000;
+        crate::card_only::take(va, BLOCK);
+
+        let mut home = CardHome::default();
+        let slot = home.slot(&runner).unwrap();
+        let reference = home.slot(&runner).unwrap();
+        let card_bda = home.slot_bda(slot);
+        let ref_bda = home.slot_bda(reference);
+        let title_bda = va;
+        let past = Instant::now() - WRITTEN - Duration::from_secs(5);
+        home.blocks.insert(
+            va,
+            Block {
+                at: At::Card(slot),
+                seen: 2,
+                seen_at: Instant::now(),
+                fails: 0,
+                changes: 0,
+                changed_at: past,
+                stay: Stay::New,
+                written_at: Some(past),
+                reference: Some(reference),
+                refused: 0,
+                twins: Vec::new(),
+            },
+        );
+        runner.own_block(va, [card_bda, ref_bda, title_bda]);
+        // Simulate a batch recording a write to `va` so `card_back` defers it into `owed`.
+        let batch = runner.open_batch_always();
+        runner.blocks_written(va..va + BLOCK);
+        drop(batch);
+        runner.flush_batch().unwrap();
+        assert_eq!(
+            runner.owe_state(card_bda),
+            crate::card_back::OweState::Live,
+            "live card_only block must be owed"
+        );
+
+        // `make_room` past `WRITTEN` must NOT strip `reference` or disown a live owed block.
+        home.make_room(&runner, Instant::now(), &|_| None);
+        assert!(home.blocks[&va].reference.is_some());
+        assert_eq!(runner.owe_state(card_bda), crate::card_back::OweState::Live);
+
+        // Once the title gives the buffer back, `make_room` must evict it cleanly.
+        crate::card_only::give_back(va);
+        home.make_room(&runner, Instant::now(), &|_| None);
+        assert!(home.blocks[&va].reference.is_none());
+        assert!(matches!(home.blocks[&va].at, At::Title(_)));
+        assert_eq!(runner.owe_state(card_bda), crate::card_back::OweState::None);
+
+        home.destroy(&runner);
+    }
 
     /// What a frame's constants cost where they lie: runs that each follow a
     /// table to a record to constants of their own (`STRATA_TEST_SPV`: the
