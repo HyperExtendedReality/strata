@@ -36,12 +36,12 @@ pub(crate) static LAST_DRAW_SRC: AtomicU32 = AtomicU32::new(0);
 #[repr(C)]
 pub struct ResourceVTable {
     pub query_interface:
-        unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32,
-    pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
-    pub release: unsafe extern "system" fn(*mut c_void) -> u32,
-    pub map: unsafe extern "system" fn(*mut c_void, u32, *const c_void, *mut *mut c_void) -> i32,
-    pub unmap: unsafe extern "system" fn(*mut c_void, u32, *const c_void),
-    pub get_gpu_virtual_address: unsafe extern "system" fn(*mut c_void) -> u64,
+        unsafe extern "win64" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32,
+    pub add_ref: unsafe extern "win64" fn(*mut c_void) -> u32,
+    pub release: unsafe extern "win64" fn(*mut c_void) -> u32,
+    pub map: unsafe extern "win64" fn(*mut c_void, u32, *const c_void, *mut *mut c_void) -> i32,
+    pub unmap: unsafe extern "win64" fn(*mut c_void, u32, *const c_void),
+    pub get_gpu_virtual_address: unsafe extern "win64" fn(*mut c_void) -> u64,
 }
 
 #[repr(C)]
@@ -79,7 +79,7 @@ impl D3D12ResourceX {
     }
 }
 
-unsafe extern "system" fn res_qi(
+unsafe extern "win64" fn res_qi(
     this: *mut c_void,
     _riid: *const c_void,
     out: *mut *mut c_void,
@@ -94,12 +94,12 @@ unsafe extern "system" fn res_qi(
     S_OK
 }
 
-unsafe extern "system" fn res_add_ref(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn res_add_ref(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const D3D12ResourceX) };
     obj.header.ref_count.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn res_release(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const D3D12ResourceX) };
     let prev = obj.header.ref_count.fetch_sub(1, Ordering::Release);
     if prev == 1 {
@@ -111,7 +111,7 @@ unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
     }
 }
 
-unsafe extern "system" fn res_map(
+unsafe extern "win64" fn res_map(
     this: *mut c_void,
     _subresource: u32,
     _read_range: *const c_void,
@@ -125,14 +125,14 @@ unsafe extern "system" fn res_map(
     S_OK
 }
 
-unsafe extern "system" fn res_unmap(
+unsafe extern "win64" fn res_unmap(
     _this: *mut c_void,
     _subresource: u32,
     _written_range: *const c_void,
 ) {
 }
 
-unsafe extern "system" fn res_get_gpu_va(this: *mut c_void) -> u64 {
+unsafe extern "win64" fn res_get_gpu_va(this: *mut c_void) -> u64 {
     let obj = unsafe { &*(this as *const D3D12ResourceX) };
     obj.gpu_va
 }
@@ -140,11 +140,11 @@ unsafe extern "system" fn res_get_gpu_va(this: *mut c_void) -> u64 {
 #[repr(C)]
 pub struct FenceVTable {
     pub query_interface:
-        unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32,
-    pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
-    pub release: unsafe extern "system" fn(*mut c_void) -> u32,
-    pub get_completed_value: unsafe extern "system" fn(*mut c_void) -> u64,
-    pub signal: unsafe extern "system" fn(*mut c_void, u64) -> i32,
+        unsafe extern "win64" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32,
+    pub add_ref: unsafe extern "win64" fn(*mut c_void) -> u32,
+    pub release: unsafe extern "win64" fn(*mut c_void) -> u32,
+    pub get_completed_value: unsafe extern "win64" fn(*mut c_void) -> u64,
+    pub signal: unsafe extern "win64" fn(*mut c_void, u64) -> i32,
 }
 
 #[repr(C)]
@@ -173,7 +173,7 @@ impl D3D12FenceX {
     }
 }
 
-unsafe extern "system" fn fence_qi(
+unsafe extern "win64" fn fence_qi(
     this: *mut c_void,
     _riid: *const c_void,
     out: *mut *mut c_void,
@@ -188,12 +188,12 @@ unsafe extern "system" fn fence_qi(
     S_OK
 }
 
-unsafe extern "system" fn fence_add_ref(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn fence_add_ref(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const D3D12FenceX) };
     obj.header.ref_count.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-unsafe extern "system" fn fence_release(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn fence_release(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const D3D12FenceX) };
     let prev = obj.header.ref_count.fetch_sub(1, Ordering::Release);
     if prev == 1 {
@@ -205,12 +205,12 @@ unsafe extern "system" fn fence_release(this: *mut c_void) -> u32 {
     }
 }
 
-unsafe extern "system" fn fence_get_completed(this: *mut c_void) -> u64 {
+unsafe extern "win64" fn fence_get_completed(this: *mut c_void) -> u64 {
     let obj = unsafe { &*(this as *const D3D12FenceX) };
     obj.value.load(Ordering::Acquire)
 }
 
-unsafe extern "system" fn fence_signal(this: *mut c_void, value: u64) -> i32 {
+unsafe extern "win64" fn fence_signal(this: *mut c_void, value: u64) -> i32 {
     let obj = unsafe { &*(this as *const D3D12FenceX) };
     obj.value.store(value, Ordering::Release);
     S_OK
@@ -230,22 +230,22 @@ pub struct ComHeader<V: 'static> {
 #[repr(C)]
 pub struct CommandListVTable {
     pub query_interface:
-        unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32,
-    pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
-    pub release: unsafe extern "system" fn(*mut c_void) -> u32,
-    pub close: unsafe extern "system" fn(*mut c_void) -> i32,
-    pub reset: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32,
-    pub set_pipeline_state: unsafe extern "system" fn(*mut c_void, u64),
+        unsafe extern "win64" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32,
+    pub add_ref: unsafe extern "win64" fn(*mut c_void) -> u32,
+    pub release: unsafe extern "win64" fn(*mut c_void) -> u32,
+    pub close: unsafe extern "win64" fn(*mut c_void) -> i32,
+    pub reset: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void) -> i32,
+    pub set_pipeline_state: unsafe extern "win64" fn(*mut c_void, u64),
     pub set_compute_root_32bit_constants:
-        unsafe extern "system" fn(*mut c_void, u32, u32, *const u32, u32),
-    pub dispatch: unsafe extern "system" fn(*mut c_void, u32, u32, u32),
-    pub draw_instanced: unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32),
-    pub draw_indexed_instanced: unsafe extern "system" fn(*mut c_void, u32, u32, u32, i32, u32),
-    pub draw_indirect: unsafe extern "system" fn(*mut c_void, u64, u32, u32),
-    pub om_set_render_targets: unsafe extern "system" fn(*mut c_void, u32, *const RenderTargetDesc),
-    pub resource_barrier: unsafe extern "system" fn(*mut c_void, u64, u32, u32),
-    pub copy_buffer_region: unsafe extern "system" fn(*mut c_void, u64, u64, u64, u64, u64),
-    pub dispatch_indirect: unsafe extern "system" fn(*mut c_void, u64),
+        unsafe extern "win64" fn(*mut c_void, u32, u32, *const u32, u32),
+    pub dispatch: unsafe extern "win64" fn(*mut c_void, u32, u32, u32),
+    pub draw_instanced: unsafe extern "win64" fn(*mut c_void, u32, u32, u32, u32),
+    pub draw_indexed_instanced: unsafe extern "win64" fn(*mut c_void, u32, u32, u32, i32, u32),
+    pub draw_indirect: unsafe extern "win64" fn(*mut c_void, u64, u32, u32),
+    pub om_set_render_targets: unsafe extern "win64" fn(*mut c_void, u32, *const RenderTargetDesc),
+    pub resource_barrier: unsafe extern "win64" fn(*mut c_void, u64, u32, u32),
+    pub copy_buffer_region: unsafe extern "win64" fn(*mut c_void, u64, u64, u64, u64, u64),
+    pub dispatch_indirect: unsafe extern "win64" fn(*mut c_void, u64),
 }
 
 #[repr(C)]
@@ -286,7 +286,7 @@ impl D3D12CommandListX {
     }
 }
 
-unsafe extern "system" fn list_qi(
+unsafe extern "win64" fn list_qi(
     this: *mut c_void,
     _riid: *const c_void,
     out: *mut *mut c_void,
@@ -301,12 +301,12 @@ unsafe extern "system" fn list_qi(
     S_OK
 }
 
-unsafe extern "system" fn list_add_ref(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn list_add_ref(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const D3D12CommandListX) };
     obj.header.ref_count.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-unsafe extern "system" fn list_release(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn list_release(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const D3D12CommandListX) };
     let prev = obj.header.ref_count.fetch_sub(1, Ordering::Release);
     if prev == 1 {
@@ -318,13 +318,13 @@ unsafe extern "system" fn list_release(this: *mut c_void) -> u32 {
     }
 }
 
-unsafe extern "system" fn list_close(this: *mut c_void) -> i32 {
+unsafe extern "win64" fn list_close(this: *mut c_void) -> i32 {
     let obj = unsafe { &*(this as *const D3D12CommandListX) };
     obj.closed.store(1, Ordering::Release);
     S_OK
 }
 
-unsafe extern "system" fn list_reset(
+unsafe extern "win64" fn list_reset(
     this: *mut c_void,
     _alloc: *mut c_void,
     _pso: *mut c_void,
@@ -335,12 +335,12 @@ unsafe extern "system" fn list_reset(
     S_OK
 }
 
-unsafe extern "system" fn list_set_pipeline_state(this: *mut c_void, pso_key: u64) {
+unsafe extern "win64" fn list_set_pipeline_state(this: *mut c_void, pso_key: u64) {
     let obj = unsafe { &*(this as *const D3D12CommandListX) };
     obj.list.lock().unwrap().bind_pipeline(PipelineKey(pso_key));
 }
 
-unsafe extern "system" fn list_set_compute_root_32bit_constants(
+unsafe extern "win64" fn list_set_compute_root_32bit_constants(
     this: *mut c_void,
     _root_idx: u32,
     num_32bit_values: u32,
@@ -358,7 +358,7 @@ unsafe extern "system" fn list_set_compute_root_32bit_constants(
         .push_sgprs(dest_offset_in_32bit_values as u8, vals);
 }
 
-unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
+unsafe extern "win64" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
     let obj = unsafe { &*(this as *const D3D12CommandListX) };
     obj.list
         .lock()
@@ -370,7 +370,7 @@ unsafe extern "system" fn list_dispatch(this: *mut c_void, x: u32, y: u32, z: u3
 /// instances) the indirect records of one command list may run.
 const CLAMP_BUDGET_PER_LIST: u32 = 1 << 27;
 
-unsafe extern "system" fn list_dispatch_indirect(this: *mut c_void, args_va: u64) {
+unsafe extern "win64" fn list_dispatch_indirect(this: *mut c_void, args_va: u64) {
     let obj = unsafe { &*(this as *const D3D12CommandListX) };
     obj.list.lock().unwrap().dispatch_indirect(args_va);
 }
@@ -578,7 +578,7 @@ impl RegionCache {
     }
 }
 
-unsafe extern "system" fn list_draw_instanced(
+unsafe extern "win64" fn list_draw_instanced(
     this: *mut c_void,
     vertex_count: u32,
     instance_count: u32,
@@ -594,7 +594,7 @@ unsafe extern "system" fn list_draw_instanced(
     );
 }
 
-unsafe extern "system" fn list_draw_indexed_instanced(
+unsafe extern "win64" fn list_draw_indexed_instanced(
     this: *mut c_void,
     index_count: u32,
     instance_count: u32,
@@ -612,7 +612,7 @@ unsafe extern "system" fn list_draw_indexed_instanced(
     );
 }
 
-unsafe extern "system" fn list_draw_indirect(
+unsafe extern "win64" fn list_draw_indirect(
     this: *mut c_void,
     args_bda: u64,
     max_verts: u32,
@@ -625,7 +625,7 @@ unsafe extern "system" fn list_draw_indirect(
         .draw_indirect(args_bda, max_verts, max_inst);
 }
 
-unsafe extern "system" fn list_om_set_render_targets(
+unsafe extern "win64" fn list_om_set_render_targets(
     this: *mut c_void,
     num_rts: u32,
     rts: *const RenderTargetDesc,
@@ -638,7 +638,7 @@ unsafe extern "system" fn list_om_set_render_targets(
     obj.list.lock().unwrap().set_render_targets(slice);
 }
 
-unsafe extern "system" fn list_resource_barrier(
+unsafe extern "win64" fn list_resource_barrier(
     this: *mut c_void,
     resource_va: u64,
     state_before: u32,
@@ -651,7 +651,7 @@ unsafe extern "system" fn list_resource_barrier(
         .resource_barrier(resource_va, state_before, state_after);
 }
 
-unsafe extern "system" fn list_copy_buffer_region(
+unsafe extern "win64" fn list_copy_buffer_region(
     this: *mut c_void,
     dst_va: u64,
     dst_offset: u64,
@@ -673,11 +673,11 @@ unsafe extern "system" fn list_copy_buffer_region(
 #[repr(C)]
 pub struct CommandQueueVTable {
     pub query_interface:
-        unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32,
-    pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
-    pub release: unsafe extern "system" fn(*mut c_void) -> u32,
-    pub execute_command_lists: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void),
-    pub present_x: unsafe extern "system" fn(*mut c_void, u32, *const c_void, *const c_void) -> i32,
+        unsafe extern "win64" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32,
+    pub add_ref: unsafe extern "win64" fn(*mut c_void) -> u32,
+    pub release: unsafe extern "win64" fn(*mut c_void) -> u32,
+    pub execute_command_lists: unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void),
+    pub present_x: unsafe extern "win64" fn(*mut c_void, u32, *const c_void, *const c_void) -> i32,
 }
 
 /// Graphics pipelines and textures, shared by every queue of a device.
@@ -1486,6 +1486,8 @@ pub struct D3D12CommandQueueX {
     /// Vulkan images for the T#s / S#s translated shaders use.
     pub textures: SharedTextures,
     late_wb_len: Arc<std::sync::atomic::AtomicUsize>,
+    late_wb_min: Arc<std::sync::atomic::AtomicU64>,
+    late_wb_max: Arc<std::sync::atomic::AtomicU64>,
     /// Serializes replay across queues sharing a device.
     pub(crate) replay_guard: Arc<Mutex<()>>,
     defer_image_write_back: bool,
@@ -1605,6 +1607,7 @@ impl D3D12CommandQueueX {
         strata_gpu::texture::set_gpu_wrote(batch_raw_writes::note_range);
         strata_gpu::texture::set_range_materializer(crate::thunks::ensure_xmem_reserved_committed);
         let late_wb_len = textures.lock().unwrap().late_wb_counter();
+        let (late_wb_min, late_wb_max) = textures.lock().unwrap().late_wb_bounds();
         let guest_bytes = crate::title_fixes::title_memory_bytes();
         textures.lock().unwrap().set_guest_bytes(guest_bytes);
         // With console memory attached, writes to shadowed (write-watched)
@@ -1713,6 +1716,8 @@ impl D3D12CommandQueueX {
             pipelines,
             textures,
             late_wb_len,
+            late_wb_min,
+            late_wb_max,
             replay_guard: Arc::new(Mutex::new(())),
             defer_image_write_back,
             render_targets: Mutex::default(),
@@ -1813,6 +1818,7 @@ impl D3D12CommandQueueX {
         if lists.is_empty() {
             return;
         }
+        let _draw_guard = crate::dstorage::DrawPhaseGuard::enter();
         let _replay = self.replay_guard.lock().unwrap_or_else(|e| e.into_inner());
         resolve_bound_pipelines(lists.iter().copied());
         // A new budget for the indirect clamps of this submission.
@@ -3459,6 +3465,11 @@ pub(crate) mod batch_raw_writes {
         batches: u64,
         open: Writes,
         sent: VecDeque<(u64, Writes)>,
+        /// Aggregate bounds and page filter across `sent` for O(1)
+        /// negative checks in `find(..., false)`.
+        sent_low: u64,
+        sent_high: u64,
+        sent_pages: strata_gpu::simd::PageBits,
         /// Those of the command being replayed. They are noted before it is
         /// recorded, and a full batch goes in between: its writes are then in
         /// the next one.
@@ -3535,6 +3546,26 @@ pub(crate) mod batch_raw_writes {
             }
         }
 
+        fn rebuild_sent_summary(&mut self) {
+            let mut low = u64::MAX;
+            let mut high = 0u64;
+            self.sent_pages.clear();
+            for (_, w) in &self.sent {
+                if let Some((l, h)) = w.ranges.bounds() {
+                    low = low.min(l);
+                    high = high.max(h);
+                    self.sent_pages.union_with(w.ranges.page_bits());
+                }
+                if let Some((l, h)) = w.shaders.bounds() {
+                    low = low.min(l);
+                    high = high.max(h);
+                    self.sent_pages.union_with(w.shaders.page_bits());
+                }
+            }
+            self.sent_low = low;
+            self.sent_high = high;
+        }
+
         /// `(batches, last)`: how many this thread sent, and the last's
         /// number ([`strata_gpu::batch::thread_sent`]).
         fn sync(&mut self, (batches, last): (u64, u64)) {
@@ -3548,18 +3579,34 @@ pub(crate) mod batch_raw_writes {
             let gone = std::mem::replace(&mut self.open, self.command.clone());
             if !gone.is_empty() {
                 self.sent.push_back((last, gone));
+                self.rebuild_sent_summary();
             }
         }
 
         fn finished(&mut self, below: u64) {
+            let mut popped = false;
             while self.sent.front().is_some_and(|s| s.0 < below) {
                 self.sent.pop_front();
+                popped = true;
+            }
+            if popped {
+                self.rebuild_sent_summary();
             }
         }
 
         fn find(&self, addr: u64, len: u64, untracked: bool) -> Option<Found> {
             if self.open.overlaps(addr, len, untracked) {
                 return Some(Found::Recorded);
+            }
+            if !untracked {
+                let end = addr.saturating_add(len.max(1));
+                if self.sent_high == 0
+                    || addr >= self.sent_high
+                    || end <= self.sent_low
+                    || !self.sent_pages.may_hold(addr, end)
+                {
+                    return None;
+                }
             }
             let hit = |s: &&(u64, Writes)| s.1.overlaps(addr, len, untracked);
             self.sent.iter().rev().find(hit).map(|s| Found::Sent(s.0))
@@ -3720,7 +3767,20 @@ pub(crate) mod batch_raw_writes {
         with(|s| {
             s.sent.clear();
             s.open = s.command.clone();
+            s.rebuild_sent_summary();
         });
+    }
+
+    /// Syncs finished submissions once per draw and returns whether any
+    /// tracked writes exist at all.
+    pub(crate) fn sync_tracked(runner: &ComputeRunner) -> bool {
+        with(|s| {
+            if s.looked != s.batches {
+                s.looked = s.batches;
+                s.finished(runner.finished_submissions());
+            }
+            s.sent_high != 0 || !s.open.ranges.is_empty() || !s.open.shaders.is_empty()
+        })
     }
 
     fn find(runner: Option<&ComputeRunner>, addr: u64, len: u64, untracked: bool) -> Option<Found> {
@@ -5817,9 +5877,17 @@ impl PipelineEntry {
             // take the variant that marks. Run G313 left those with images
             // out, five of the eight that name the most.)
             let marked = self.vertex.is_none()
-                && mem
-                    .runner
-                    .is_some_and(|r| r.marks_stores(self.spirv_hash, &self.spirv));
+                && mem.runner.is_some_and(|r| {
+                    thread_local! {
+                        static MARKS_CACHE: std::cell::RefCell<strata_shader::fast_hash::HashMap<u64, bool>> =
+                            std::cell::RefCell::new(strata_shader::fast_hash::HashMap::default());
+                    }
+                    MARKS_CACHE.with_borrow_mut(|cache| {
+                        *cache
+                            .entry(self.spirv_hash)
+                            .or_insert_with(|| r.marks_stores(self.spirv_hash, &self.spirv))
+                    })
+                });
             for &(base, len) in &ranges {
                 if marked {
                     strata_gpu::card_home::marked_stores_of(self.spirv_hash);
@@ -6383,14 +6451,10 @@ pub fn settle_card(uma: &Mutex<UmaManager>, runner: &ComputeRunner) {
         .card_plan(runner);
     let Some(plan) = plan else { return };
     // Not under the lock of title memory: watching takes the page tables'
-    // locks.
-    let watched = plan
-        .into_iter()
-        .map(|w| {
-            let twins = crate::tex_watch::watch_block(w.block);
-            (w, twins)
-        })
-        .collect();
+    // locks. Batch already-armed blocks under a single `tex_watch::STATE` lock.
+    let blocks: Vec<u64> = plan.iter().map(|w| w.block).collect();
+    let twins = crate::tex_watch::watch_blocks(&blocks);
+    let watched = plan.into_iter().zip(twins).collect();
     uma.lock()
         .unwrap_or_else(|e| e.into_inner())
         .card_apply(runner, watched);
@@ -7440,10 +7504,7 @@ fn bind_images_of_draw(
     let Some(asked) = asked else {
         return bind_images_staged(entry, sgprs, ms, targets, textures, runner, mem);
     };
-    let lookups = entry
-        .images
-        .iter()
-        .any(|(u, _)| u.looked_up() || u.table_looks_up());
+    let (_, _, lookups) = bind_meta(entry);
     let read = |a: u64, n: usize| mem.read(a, n);
     let failed = |e| format!("looked-up descriptor table: {e}");
     if lookups {
@@ -7519,42 +7580,75 @@ fn pick_materials(
     mem: &TitleMemory<'_>,
 ) -> Option<Vec<bool>> {
     let read = |a: u64, n: usize| mem.read(a, n);
-    let mut lines = crate::bind_lines::Lines::new();
-    let mut plain = |a: u64, d: &mut [u32]| {
-        let settled = |a: u64, len: usize| {
-            !(runner.batch_pending() || runner.has_in_flight())
-                || !batch_raw_writes::may_overlap_tracked(Some(runner), a, len as u64 * 4)
+    crate::bind_lines::Lines::with_reused(|lines| {
+        let mut plain = |a: u64, d: &mut [u32]| {
+            let settled = |a: u64, len: usize| {
+                !(runner.batch_pending() || runner.has_in_flight())
+                    || !batch_raw_writes::may_overlap_tracked(Some(runner), a, len as u64 * 4)
+            };
+            lines.read(a, d, |a, d| settled(a, d.len()) && mem.dwords_into(a, d))
+                || settled(a, d.len()) && mem.dwords_into(a, d)
         };
-        lines.read(a, d, |a, d| settled(a, d.len()) && mem.dwords_into(a, d))
-            || settled(a, d.len()) && mem.dwords_into(a, d)
-    };
-    let picked = &entry.bind_regs.get()?.picked;
-    let mut whole = Vec::with_capacity(picked.len());
-    for &i in picked {
-        let u = &entry.images[i].0;
-        let extra = entry.extra_stages.iter().zip(&geo.extra);
-        let (sgprs, hi) = match extra.clone().find(|(x, _)| x.images.contains(&i)) {
-            Some((_, (s, h))) => (s, h),
-            None if i < entry.ms_image_count => (&geo.sgprs, &geo.hi),
-            None => (sgprs, hi),
-        };
-        SGPR_HI.with(|c| c.set(*hi));
-        let (Origin::Table { base, offset }, true) = (&u.resource, u.in_shared_table()) else {
-            return None;
-        };
-        let at = TitleMemory::pair_address_into(base, sgprs, &mut plain)?
-            .wrapping_add(*offset as i64 as u64);
-        let at = at + u64::from(TitleMemory::number(u.picked.as_ref()?, sgprs, &mut plain)?);
-        let mut t = [0u32; 8];
-        if !plain(at, &mut t) {
-            return None;
+        let picked = &entry.bind_regs.get()?.picked;
+        let mut whole = Vec::with_capacity(picked.len());
+        for &i in picked {
+            let u = &entry.images[i].0;
+            let extra = entry.extra_stages.iter().zip(&geo.extra);
+            let (sgprs, hi) = match extra.clone().find(|(x, _)| x.images.contains(&i)) {
+                Some((_, (s, h))) => (s, h),
+                None if i < entry.ms_image_count => (&geo.sgprs, &geo.hi),
+                None => (sgprs, hi),
+            };
+            SGPR_HI.with(|c| c.set(*hi));
+            let (Origin::Table { base, offset }, true) = (&u.resource, u.in_shared_table()) else {
+                return None;
+            };
+            let at = TitleMemory::pair_address_into(base, sgprs, &mut plain)?
+                .wrapping_add(*offset as i64 as u64);
+            let at = at + u64::from(TitleMemory::number(u.picked.as_ref()?, sgprs, &mut plain)?);
+            let mut t = [0u32; 8];
+            if !plain(at, &mut t) {
+                return None;
+            }
+            textures.lookup_picked(runner, &read, u.dim, at, &t).ok()?;
+            whole.push(strata_gpu::texture::reads_integer_bits(
+                ((t[1] >> 20) & 0x1ff) as u16,
+            ));
         }
-        textures.lookup_picked(runner, &read, u.dim, at, &t).ok()?;
-        whole.push(strata_gpu::texture::reads_integer_bits(
-            ((t[1] >> 20) & 0x1ff) as u16,
-        ));
+        Some(whole)
+    })
+}
+
+fn bind_meta(entry: &PipelineEntry) -> (usize, usize, bool) {
+    thread_local! {
+        static BIND_META_CACHE: std::cell::RefCell<
+            strata_shader::fast_hash::HashMap<u64, (usize, usize, bool)>,
+        > = std::cell::RefCell::new(strata_shader::fast_hash::HashMap::default());
     }
-    Some(whole)
+    BIND_META_CACHE.with_borrow_mut(|cache| {
+        *cache.entry(entry.spirv_hash).or_insert_with(|| {
+            let (mut tex_top, mut stor_top) = (0usize, 0usize);
+            let mut has_lookups = false;
+            for (u, binding) in &entry.images {
+                match *binding {
+                    ImageBinding::Sampled(s) | ImageBinding::Fetched(s) => {
+                        tex_top = tex_top.max(s as usize + 1);
+                        if u.other_sampler().is_some() {
+                            tex_top = tex_top.max(u.arm_slot(s) as usize + 1);
+                        }
+                    }
+                    ImageBinding::Storage(s) => stor_top = stor_top.max(s as usize + 1),
+                }
+                if u.sampler_table().is_some() {
+                    tex_top = tex_top.max(strata_shader::resource::MAX_IMAGE_SLOTS as usize);
+                }
+                if u.looked_up() || u.table_looks_up() {
+                    has_lookups = true;
+                }
+            }
+            (tex_top, stor_top, has_lookups)
+        })
+    })
 }
 
 /// [`bind_images`] for a draw to `targets`, where the first `ms.0` images are a mesh program's,
@@ -7582,21 +7676,7 @@ fn bind_images_staged(
     crate::replay_profile::note_thread();
     IMAGE_READS.with_borrow_mut(Vec::clear);
     let mut b = ImageBindings::default();
-    let (mut textures_top, mut storage_top) = (0, 0);
-    for (u, binding) in &entry.images {
-        match *binding {
-            ImageBinding::Sampled(s) | ImageBinding::Fetched(s) => {
-                textures_top = textures_top.max(s as usize + 1);
-                if u.other_sampler().is_some() {
-                    textures_top = textures_top.max(u.arm_slot(s) as usize + 1);
-                }
-            }
-            ImageBinding::Storage(s) => storage_top = storage_top.max(s as usize + 1),
-        }
-        if u.sampler_table().is_some() {
-            textures_top = textures_top.max(strata_shader::resource::MAX_IMAGE_SLOTS as usize);
-        }
-    }
+    let (textures_top, storage_top, lookups) = bind_meta(entry);
     b.reserve(textures_top, storage_top);
     let mut writes = Vec::new();
     let read = |a: u64, n: usize| mem.read(a, n);
@@ -7609,10 +7689,6 @@ fn bind_images_staged(
     // are in the shared table, and their own slot holds their sampler;
     // written ones are bound past `DYN_BASE` once all uses are done.
     let mut looked_up_storage: Vec<strata_shader::resource::ImageDim> = Vec::new();
-    let lookups = entry
-        .images
-        .iter()
-        .any(|(u, _)| u.looked_up() || u.table_looks_up());
     if lookups {
         let t_dyn = strata_gpu::tick::Tick::now();
         textures
@@ -7626,41 +7702,44 @@ fn bind_images_staged(
     }
     // Whether the sampler table the shaders pick from is bound.
     let mut sampler_picks_bound = false;
-    let mut lines = crate::bind_lines::Lines::new();
-    // The tables entered for this draw, and word 1 of each one's first T#:
-    // a shader that picks ten textures from one table names it ten times.
-    let mut tables: [Option<(u64, strata_shader::resource::ImageDim, u32)>; 4] = [None; 4];
-    let mut tables_next = 0;
-    for (img_i, (u, binding)) in entry.images.iter().enumerate() {
-        let extra = ms.and_then(|(_, geo)| {
-            entry
-                .extra_stages
-                .iter()
-                .zip(&geo.extra)
-                .find(|(x, _)| x.images.contains(&img_i))
-                .map(|(_, s)| s)
-        });
-        let sgprs = match (ms, extra) {
-            (_, Some((sgprs, hi))) => {
-                SGPR_HI.with(|c| c.set(*hi));
-                sgprs
-            }
-            (Some((n, geo)), None) if img_i < n => {
-                SGPR_HI.with(|c| c.set(geo.hi));
-                &geo.sgprs
-            }
-            _ => {
-                SGPR_HI.with(|c| c.set(ps_hi));
-                stage_sgprs
-            }
-        };
-        if bind_trace_first(entry.spirv_hash) {
-            let t: Option<[u32; 8]> = TitleMemory::descriptor_fixed::<8>(
-                &u.resource,
-                sgprs,
-                &mut |a: u64, d: &mut [u32]| mem.dwords_into(a, d),
-            );
-            let tdesc = t.map(|t| {
+    let mut has_tracked_writes = !cfg!(test)
+        && (runner.batch_pending() || runner.has_in_flight())
+        && batch_raw_writes::sync_tracked(runner);
+    crate::bind_lines::Lines::with_reused(|lines| {
+        // The tables entered for this draw, and word 1 of each one's first T#:
+        // a shader that picks ten textures from one table names it ten times.
+        let mut tables: [Option<(u64, strata_shader::resource::ImageDim, u32)>; 4] = [None; 4];
+        let mut tables_next = 0;
+        for (img_i, (u, binding)) in entry.images.iter().enumerate() {
+            let extra = ms.and_then(|(_, geo)| {
+                entry
+                    .extra_stages
+                    .iter()
+                    .zip(&geo.extra)
+                    .find(|(x, _)| x.images.contains(&img_i))
+                    .map(|(_, s)| s)
+            });
+            let sgprs = match (ms, extra) {
+                (_, Some((sgprs, hi))) => {
+                    SGPR_HI.with(|c| c.set(*hi));
+                    sgprs
+                }
+                (Some((n, geo)), None) if img_i < n => {
+                    SGPR_HI.with(|c| c.set(geo.hi));
+                    &geo.sgprs
+                }
+                _ => {
+                    SGPR_HI.with(|c| c.set(ps_hi));
+                    stage_sgprs
+                }
+            };
+            if bind_trace_first(entry.spirv_hash) {
+                let t: Option<[u32; 8]> = TitleMemory::descriptor_fixed::<8>(
+                    &u.resource,
+                    sgprs,
+                    &mut |a: u64, d: &mut [u32]| mem.dwords_into(a, d),
+                );
+                let tdesc = t.map(|t| {
                 let d = strata_shader::descriptor::ImageDescriptor::decode(t);
                 format!(
                     "fmt {} {}x{} depth {} kind {:?} sw {} levels {}..{} array {} at {:#x} sel {:?}",
@@ -7668,304 +7747,309 @@ fn bind_images_staged(
                     d.last_level, d.base_array, d.base_address, d.select
                 )
             });
-            crate::crash::log_line(&format!(
-                "bind trace {}: pc {} {:?} {:?} from {} table {} looked-up {} -> {}",
-                crate::cull_first::name_of_spirv(entry.spirv_hash)
-                    .unwrap_or_else(|| format!("{:016x}", entry.spirv_hash)),
-                u.pc,
-                u.kind,
-                u.dim,
-                u.resource,
-                u.from_table(),
-                u.looked_up(),
-                tdesc.unwrap_or_else(|| "(not at a fixed place)".into())
-            ));
-        }
-        if atlas_dump_on()
-            && !u.from_table()
-            && let Some(t) = TitleMemory::descriptor_fixed::<8>(
-                &u.resource,
-                sgprs,
-                &mut |a: u64, d: &mut [u32]| mem.dwords_into(a, d),
-            )
-        {
-            atlas_dump(entry, t, textures, runner, mem);
-        }
-        if u.kind == ResourceKind::StorageImage
-            && (u.looked_up() || u.table_looks_up())
-            && !looked_up_storage.contains(&u.dim)
-        {
-            looked_up_storage.push(u.dim);
-        }
-        if u.looked_up() && !u.in_shared_table() {
-            continue;
-        }
-        if !u.contiguous && !u.in_shared_table() {
-            return Err(format!(
-                "pc {}: descriptor dwords from {}{}",
-                u.pc,
-                u.resource,
-                u.why.as_deref().unwrap_or("")
-            ));
-        }
-        // The title's sampler table, for the shaders that find their own S#
-        // among its first entries (one heap, so one block for all stages).
-        if !sampler_picks_bound && let Some(base) = u.sampler_table() {
-            let mut read_plain = |a: u64, d: &mut [u32]| mem.dwords_into(a, d);
-            if let Some(at) = TitleMemory::pair_address_into(base, sgprs, &mut read_plain) {
-                sampler_picks_bound = true;
-                bind_picked_samplers(&mut b, at, textures, runner, mem);
+                crate::crash::log_line(&format!(
+                    "bind trace {}: pc {} {:?} {:?} from {} table {} looked-up {} -> {}",
+                    crate::cull_first::name_of_spirv(entry.spirv_hash)
+                        .unwrap_or_else(|| format!("{:016x}", entry.spirv_hash)),
+                    u.pc,
+                    u.kind,
+                    u.dim,
+                    u.resource,
+                    u.from_table(),
+                    u.looked_up(),
+                    tdesc.unwrap_or_else(|| "(not at a fixed place)".into())
+                ));
             }
-        }
-        // The sampler another of the shader's paths built: it picks as it runs.
-        if let (ImageBinding::Sampled(slot), Some((_, sw))) = (*binding, u.other_sampler())
-            && let (Ok(sampler), Some(zero)) = (
-                textures.sampler_for(runner, sw, false),
-                runner
-                    .placeholder_image(strata_gpu::images::ImageShape::D2 { layers: 1 })
-                    .and_then(|i| i.view_for(strata_shader::resource::ImageDim::D2)),
-            )
-        {
-            b.set_texture(u.arm_slot(slot), zero, Some(sampler));
-        }
-        let mut read_table = |addr: u64, dst: &mut [u32]| -> bool {
-            let len = dst.len() as u64 * 4;
-            if !cfg!(test)
-                && lines.read(addr, dst, |a, d| {
-                    !((runner.batch_pending() || runner.has_in_flight())
-                        && batch_raw_writes::may_overlap_tracked(
-                            Some(runner),
-                            a,
-                            d.len() as u64 * 4,
-                        ))
-                        && mem.dwords_into(a, d)
-                })
+            if atlas_dump_on()
+                && !u.from_table()
+                && let Some(t) = TitleMemory::descriptor_fixed::<8>(
+                    &u.resource,
+                    sgprs,
+                    &mut |a: u64, d: &mut [u32]| mem.dwords_into(a, d),
+                )
             {
-                return true;
+                atlas_dump(entry, t, textures, runner, mem);
             }
-            let t0 = strata_gpu::tick::Tick::now();
-            if sync_tables && mem.sync_for_read_checked(runner, addr, len).is_err() {
-                list_timing::add_bind_desc(t0.elapsed().as_nanos() as u64);
-                return false;
-            }
-            // A table a copy or a tracked store earlier in the batch writes
-            // (the title builds some on the GPU: run G46's lighting pass read
-            // its output UAV and 60-odd textures from [s5+0x48] and
-            // [s5+0x2f0] as zeros, and the scene plane stayed black). Only
-            // tracked ranges flush, so the CPU-written heaps of run 269 do
-            // not.
-            if !cfg!(test)
-                && (runner.batch_pending() || runner.has_in_flight())
-                && batch_raw_writes::may_overlap_tracked(Some(runner), addr, len)
+            if u.kind == ResourceKind::StorageImage
+                && (u.looked_up() || u.table_looks_up())
+                && !looked_up_storage.contains(&u.dim)
             {
-                batch_raw_writes::check_unsure(runner, |a, d| mem.dwords_into(a, d));
-                let by = match batch_raw_writes::table_writers(addr, len) {
-                    Ok(by) => {
-                        let ok = mem.dwords_into(addr, dst);
-                        if ok {
-                            batch_raw_writes::note_unsure(addr, dst, by);
-                        }
-                        list_timing::add_bind_desc(t0.elapsed().as_nanos() as u64);
-                        return ok;
-                    }
-                    Err(by) => by,
-                };
-                let old = mem.dwords_into(addr, dst).then(|| dst.to_vec());
-                lines.forget();
-                match batch_raw_writes::wait_for(runner, addr, len, false) {
-                    Ok(waited) => {
-                        if waited {
-                            let new = mem.dwords_into(addr, dst).then_some(&*dst);
-                            let changed = old.as_deref() != new;
-                            batch_raw_writes::note_table_wait(addr, len, &by, changed);
-                        }
-                        TABLE_FLUSHES
-                            .fetch_add(u64::from(waited), std::sync::atomic::Ordering::Relaxed);
-                    }
-                    Err(_) => {
-                        list_timing::add_bind_desc(t0.elapsed().as_nanos() as u64);
-                        return false;
-                    }
+                looked_up_storage.push(u.dim);
+            }
+            if u.looked_up() && !u.in_shared_table() {
+                continue;
+            }
+            if !u.contiguous && !u.in_shared_table() {
+                return Err(format!(
+                    "pc {}: descriptor dwords from {}{}",
+                    u.pc,
+                    u.resource,
+                    u.why.as_deref().unwrap_or("")
+                ));
+            }
+            // The title's sampler table, for the shaders that find their own S#
+            // among its first entries (one heap, so one block for all stages).
+            if !sampler_picks_bound && let Some(base) = u.sampler_table() {
+                let mut read_plain = |a: u64, d: &mut [u32]| mem.dwords_into(a, d);
+                if let Some(at) = TitleMemory::pair_address_into(base, sgprs, &mut read_plain) {
+                    sampler_picks_bound = true;
+                    bind_picked_samplers(&mut b, at, textures, runner, mem);
                 }
             }
-            if cfg!(test) && mem.flush_image_alias(runner, textures, addr, len).is_err() {
-                list_timing::add_bind_desc(t0.elapsed().as_nanos() as u64);
-                return false;
-            }
-            let ok = mem.dwords_into(addr, dst);
-            list_timing::add_bind_desc(t0.elapsed().as_nanos() as u64);
-            ok
-        };
-        if u.in_shared_table() {
-            let t_dyn = strata_gpu::tick::Tick::now();
-            // Enter the table's first descriptors now: a shader that finds
-            // its T# missing reads zeros for a frame.
-            let mut table = None;
-            let mut first_word1 = None;
-            let at = match (&u.resource, u.from_table()) {
-                (Origin::Table { base, offset }, true) => {
-                    TitleMemory::pair_address_into(base, sgprs, &mut read_table)
-                        .map(|at| at.wrapping_add(*offset as i64 as u64))
-                }
-                _ => None,
-            };
-            // The very one it will pick, when that is read from a buffer.
-            let one = at.zip(u.picked.as_ref()).and_then(|(at, p)| {
-                let at = at + u64::from(TitleMemory::number(p, sgprs, &mut read_table)?);
-                let mut t = [0u32; 8];
-                read_table(at, &mut t).then_some((at, t))
-            });
-            if let Some((_, t)) = &one {
-                first_word1 = Some(t[1]);
-            } else if let Some(&(.., w1)) =
-                at.and_then(|at| tables.iter().flatten().find(|t| (t.0, t.1) == (at, u.dim)))
-            {
-                first_word1 = Some(w1);
-            } else if let Some(at) = at {
-                let mut words = [0u32; strata_shader::resource::TABLE_SLOTS as usize * 8];
-                if !read_table(at, &mut words) {
-                    // It ends before that many.
-                    for (k, w) in (0u64..).zip(words.chunks_exact_mut(8)) {
-                        if !read_table(at.wrapping_add(32 * k), w) {
-                            w.fill(0);
-                        }
-                    }
-                }
-                first_word1 = Some(words[1]);
-                tables[tables_next] = Some((at, u.dim, words[1]));
-                tables_next = (tables_next + 1) % tables.len();
-                table = Some((at, words));
-            }
-            // Its own slot holds its sampler: the default one where Strata
-            // cannot read it.
-            let mut sampler = None;
-            if let (ImageBinding::Sampled(slot), Some(o)) = (*binding, &u.sampler) {
-                let words = u.sampler_words.or_else(|| match o {
-                    Origin::Table { base, offset } => {
-                        let a = TitleMemory::pair_address_into(base, sgprs, &mut read_table)?;
-                        let mut sw = [0u32; 4];
-                        read_table(a.wrapping_add(*offset as i64 as u64), &mut sw).then_some(sw)
-                    }
-                    _ => TitleMemory::descriptor_fixed::<4>(o, sgprs, &mut read_table),
-                });
-                sampler = Some((slot, words.unwrap_or([0; 4])));
-            }
-            if let Some((at, t)) = &one {
-                textures
-                    .lookup_picked(runner, &read, u.dim, *at, t)
-                    .map_err(|e| format!("looked-up descriptor table: {e}"))?;
-            }
-            if let Some((at, words)) = &table {
-                textures
-                    .lookup_table(runner, &read, u.dim, *at, words)
-                    .map_err(|e| format!("looked-up descriptor table: {e}"))?;
-            }
-            if let Some((slot, mut sw)) = sampler {
-                if first_word1.is_some_and(|w| {
-                    strata_gpu::texture::reads_integer_bits(((w >> 20) & 0x1ff) as u16)
-                }) {
-                    sw = strata_gpu::texture::point_sampler(sw);
-                }
-                if let (Ok(sampler), Some(zero)) = (
-                    textures.sampler_for(runner, sw, u.compare),
+            // The sampler another of the shader's paths built: it picks as it runs.
+            if let (ImageBinding::Sampled(slot), Some((_, sw))) = (*binding, u.other_sampler())
+                && let (Ok(sampler), Some(zero)) = (
+                    textures.sampler_for(runner, sw, false),
                     runner
                         .placeholder_image(strata_gpu::images::ImageShape::D2 { layers: 1 })
                         .and_then(|i| i.view_for(strata_shader::resource::ImageDim::D2)),
-                ) {
-                    b.set_texture(slot, zero, Some(sampler));
-                }
+                )
+            {
+                b.set_texture(u.arm_slot(slot), zero, Some(sampler));
             }
-            list_timing::add_bind_dyn(t_dyn.elapsed().as_nanos() as u64);
-            continue;
-        }
-        if let (Origin::Table { base, offset }, true) = (&u.resource, u.from_table()) {
-            // The shader picks one of the table's first TABLE_SLOTS
-            // descriptors at run time (by comparing it with what it
-            // loaded): bind each into its slot. Ones that cannot be bound,
-            // and the slot after them, read the default (zero) image.
-            let table = TitleMemory::pair_address_into(base, sgprs, &mut read_table)
-                .ok_or_else(|| format!("pc {}: cannot read table at {}", u.pc, u.resource))?
-                .wrapping_add(*offset as i64 as u64);
-            let sampler_words: Option<[u32; 4]> = match (&u.sampler, u.kind) {
-                (Some(o), ResourceKind::SampledImage) => u.sampler_words.or_else(|| match o {
-                    Origin::Table { base, offset } => {
-                        let a = TitleMemory::pair_address_into(base, sgprs, &mut read_table)?;
-                        let mut sw = [0u32; 4];
-                        read_table(a.wrapping_add(*offset as i64 as u64), &mut sw).then_some(sw)
-                    }
-                    _ => TitleMemory::descriptor_fixed::<4>(o, sgprs, &mut read_table),
-                }),
-                _ => None,
-            };
-            // Past the table's end the dwords are not T#s: an image T#'s
-            // TYPE (word 3, bits 28-31) is 8 or more.
-            let mut bulk = [0u32; strata_shader::resource::TABLE_SLOTS as usize * 8];
-            let entries: Vec<(u32, [u32; 8])> = if read_table(table, &mut bulk) {
-                bulk.chunks_exact(8)
-                    .enumerate()
-                    .filter_map(|(k, chunk)| {
-                        let t: [u32; 8] = chunk.try_into().ok()?;
-                        (t[3] >> 28 >= 8 && ((t[1] >> 20) & 0x1ff) != 0).then_some((k as u32, t))
+            let mut read_table = |addr: u64, dst: &mut [u32]| -> bool {
+                let len = dst.len() as u64 * 4;
+                if !cfg!(test)
+                    && lines.read(addr, dst, |a, d| {
+                        !(has_tracked_writes
+                            && batch_raw_writes::may_overlap_tracked(
+                                Some(runner),
+                                a,
+                                d.len() as u64 * 4,
+                            ))
+                            && mem.dwords_into(a, d)
                     })
-                    .collect()
-            } else {
-                (0..strata_shader::resource::TABLE_SLOTS)
-                    .filter_map(|k| {
-                        let mut t = [0u32; 8];
-                        read_table(table.wrapping_add(32 * u64::from(k)), &mut t)
-                            .then_some(t)
-                            .filter(|t| t[3] >> 28 >= 8 && ((t[1] >> 20) & 0x1ff) != 0)
-                            .map(|t| (k, t))
-                    })
-                    .collect()
-            };
-            let sampler =
-                sampler_words.and_then(|sw| textures.sampler_for(runner, sw, u.compare).ok());
-            let first = match *binding {
-                ImageBinding::Sampled(s) | ImageBinding::Fetched(s) | ImageBinding::Storage(s) => s,
-            };
-            for (k, t) in entries {
-                let slot = first + k;
-                match *binding {
-                    ImageBinding::Sampled(_) | ImageBinding::Fetched(_) => {
-                        let t_tx = strata_gpu::tick::Tick::now();
-                        let made = textures.texture_dim(runner, t, false, u.dim, &read);
-                        note_image_read(&t);
-                        list_timing::add_bind_tex(t_tx.elapsed().as_nanos() as u64);
-                        if track_reads {
-                            let d = strata_shader::descriptor::ImageDescriptor::decode(t);
-                            present_target::READS.with(|r| {
-                                r.borrow_mut().push((
-                                    d.base_address,
-                                    d.format,
-                                    d.width,
-                                    d.height,
-                                    made.is_ok(),
-                                ))
-                            });
+                {
+                    return true;
+                }
+                let t0 = strata_gpu::tick::Tick::now();
+                if sync_tables && mem.sync_for_read_checked(runner, addr, len).is_err() {
+                    list_timing::add_bind_desc(t0.elapsed().as_nanos() as u64);
+                    return false;
+                }
+                // A table a copy or a tracked store earlier in the batch writes
+                // (the title builds some on the GPU: run G46's lighting pass read
+                // its output UAV and 60-odd textures from [s5+0x48] and
+                // [s5+0x2f0] as zeros, and the scene plane stayed black). Only
+                // tracked ranges flush, so the CPU-written heaps of run 269 do
+                // not.
+                if has_tracked_writes
+                    && batch_raw_writes::may_overlap_tracked(Some(runner), addr, len)
+                {
+                    batch_raw_writes::check_unsure(runner, |a, d| mem.dwords_into(a, d));
+                    let by = match batch_raw_writes::table_writers(addr, len) {
+                        Ok(by) => {
+                            let ok = mem.dwords_into(addr, dst);
+                            if ok {
+                                batch_raw_writes::note_unsure(addr, dst, by);
+                            }
+                            list_timing::add_bind_desc(t0.elapsed().as_nanos() as u64);
+                            return ok;
                         }
-                        if let Ok(view) = made {
-                            b.set_texture_dim(slot, view, sampler, u.dim);
+                        Err(by) => by,
+                    };
+                    let old = mem.dwords_into(addr, dst).then(|| dst.to_vec());
+                    lines.forget();
+                    match batch_raw_writes::wait_for(runner, addr, len, false) {
+                        Ok(waited) => {
+                            if waited {
+                                let new = mem.dwords_into(addr, dst).then_some(&*dst);
+                                let changed = old.as_deref() != new;
+                                batch_raw_writes::note_table_wait(addr, len, &by, changed);
+                                has_tracked_writes = (runner.batch_pending()
+                                    || runner.has_in_flight())
+                                    && batch_raw_writes::sync_tracked(runner);
+                            }
+                            TABLE_FLUSHES
+                                .fetch_add(u64::from(waited), std::sync::atomic::Ordering::Relaxed);
                         }
-                    }
-                    ImageBinding::Storage(_) => {
-                        if let Ok(view) = storage_view(textures, runner, t, u, &read) {
-                            b.set_storage_dim(slot, view, u.dim);
-                            writes.push(t);
+                        Err(_) => {
+                            list_timing::add_bind_desc(t0.elapsed().as_nanos() as u64);
+                            return false;
                         }
                     }
                 }
+                if cfg!(test) && mem.flush_image_alias(runner, textures, addr, len).is_err() {
+                    list_timing::add_bind_desc(t0.elapsed().as_nanos() as u64);
+                    return false;
+                }
+                let ok = mem.dwords_into(addr, dst);
+                list_timing::add_bind_desc(t0.elapsed().as_nanos() as u64);
+                ok
+            };
+            if u.in_shared_table() {
+                let t_dyn = strata_gpu::tick::Tick::now();
+                // Enter the table's first descriptors now: a shader that finds
+                // its T# missing reads zeros for a frame.
+                let mut table = None;
+                let mut first_word1 = None;
+                let at = match (&u.resource, u.from_table()) {
+                    (Origin::Table { base, offset }, true) => {
+                        TitleMemory::pair_address_into(base, sgprs, &mut read_table)
+                            .map(|at| at.wrapping_add(*offset as i64 as u64))
+                    }
+                    _ => None,
+                };
+                // The very one it will pick, when that is read from a buffer.
+                let one = at.zip(u.picked.as_ref()).and_then(|(at, p)| {
+                    let at = at + u64::from(TitleMemory::number(p, sgprs, &mut read_table)?);
+                    let mut t = [0u32; 8];
+                    read_table(at, &mut t).then_some((at, t))
+                });
+                if let Some((_, t)) = &one {
+                    first_word1 = Some(t[1]);
+                } else if let Some(&(.., w1)) =
+                    at.and_then(|at| tables.iter().flatten().find(|t| (t.0, t.1) == (at, u.dim)))
+                {
+                    first_word1 = Some(w1);
+                } else if let Some(at) = at {
+                    let mut words = [0u32; strata_shader::resource::TABLE_SLOTS as usize * 8];
+                    if !read_table(at, &mut words) {
+                        // It ends before that many.
+                        for (k, w) in (0u64..).zip(words.chunks_exact_mut(8)) {
+                            if !read_table(at.wrapping_add(32 * k), w) {
+                                w.fill(0);
+                            }
+                        }
+                    }
+                    first_word1 = Some(words[1]);
+                    tables[tables_next] = Some((at, u.dim, words[1]));
+                    tables_next = (tables_next + 1) % tables.len();
+                    table = Some((at, words));
+                }
+                // Its own slot holds its sampler: the default one where Strata
+                // cannot read it.
+                let mut sampler = None;
+                if let (ImageBinding::Sampled(slot), Some(o)) = (*binding, &u.sampler) {
+                    let words = u.sampler_words.or_else(|| match o {
+                        Origin::Table { base, offset } => {
+                            let a = TitleMemory::pair_address_into(base, sgprs, &mut read_table)?;
+                            let mut sw = [0u32; 4];
+                            read_table(a.wrapping_add(*offset as i64 as u64), &mut sw).then_some(sw)
+                        }
+                        _ => TitleMemory::descriptor_fixed::<4>(o, sgprs, &mut read_table),
+                    });
+                    sampler = Some((slot, words.unwrap_or([0; 4])));
+                }
+                if let Some((at, t)) = &one {
+                    textures
+                        .lookup_picked(runner, &read, u.dim, *at, t)
+                        .map_err(|e| format!("looked-up descriptor table: {e}"))?;
+                }
+                if let Some((at, words)) = &table {
+                    textures
+                        .lookup_table(runner, &read, u.dim, *at, words)
+                        .map_err(|e| format!("looked-up descriptor table: {e}"))?;
+                }
+                if let Some((slot, mut sw)) = sampler {
+                    if first_word1.is_some_and(|w| {
+                        strata_gpu::texture::reads_integer_bits(((w >> 20) & 0x1ff) as u16)
+                    }) {
+                        sw = strata_gpu::texture::point_sampler(sw);
+                    }
+                    if let (Ok(sampler), Some(zero)) = (
+                        textures.sampler_for(runner, sw, u.compare),
+                        runner
+                            .placeholder_image(strata_gpu::images::ImageShape::D2 { layers: 1 })
+                            .and_then(|i| i.view_for(strata_shader::resource::ImageDim::D2)),
+                    ) {
+                        b.set_texture(slot, zero, Some(sampler));
+                    }
+                }
+                list_timing::add_bind_dyn(t_dyn.elapsed().as_nanos() as u64);
+                continue;
             }
-            continue;
-        }
-        let Some(t) = TitleMemory::descriptor_fixed::<8>(&u.resource, sgprs, &mut read_table)
-        else {
-            static LOGGED_T_FAIL: std::sync::atomic::AtomicU32 =
-                std::sync::atomic::AtomicU32::new(0);
-            if LOGGED_T_FAIL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
-                let addr = match &u.resource {
-                    Origin::Load { base, offset } => {
-                        let inner = match base.as_ref() {
+            if let (Origin::Table { base, offset }, true) = (&u.resource, u.from_table()) {
+                // The shader picks one of the table's first TABLE_SLOTS
+                // descriptors at run time (by comparing it with what it
+                // loaded): bind each into its slot. Ones that cannot be bound,
+                // and the slot after them, read the default (zero) image.
+                let table = TitleMemory::pair_address_into(base, sgprs, &mut read_table)
+                    .ok_or_else(|| format!("pc {}: cannot read table at {}", u.pc, u.resource))?
+                    .wrapping_add(*offset as i64 as u64);
+                let sampler_words: Option<[u32; 4]> = match (&u.sampler, u.kind) {
+                    (Some(o), ResourceKind::SampledImage) => u.sampler_words.or_else(|| match o {
+                        Origin::Table { base, offset } => {
+                            let a = TitleMemory::pair_address_into(base, sgprs, &mut read_table)?;
+                            let mut sw = [0u32; 4];
+                            read_table(a.wrapping_add(*offset as i64 as u64), &mut sw).then_some(sw)
+                        }
+                        _ => TitleMemory::descriptor_fixed::<4>(o, sgprs, &mut read_table),
+                    }),
+                    _ => None,
+                };
+                // Past the table's end the dwords are not T#s: an image T#'s
+                // TYPE (word 3, bits 28-31) is 8 or more.
+                let mut bulk = [0u32; strata_shader::resource::TABLE_SLOTS as usize * 8];
+                let entries: Vec<(u32, [u32; 8])> = if read_table(table, &mut bulk) {
+                    bulk.chunks_exact(8)
+                        .enumerate()
+                        .filter_map(|(k, chunk)| {
+                            let t: [u32; 8] = chunk.try_into().ok()?;
+                            (t[3] >> 28 >= 8 && ((t[1] >> 20) & 0x1ff) != 0)
+                                .then_some((k as u32, t))
+                        })
+                        .collect()
+                } else {
+                    (0..strata_shader::resource::TABLE_SLOTS)
+                        .filter_map(|k| {
+                            let mut t = [0u32; 8];
+                            read_table(table.wrapping_add(32 * u64::from(k)), &mut t)
+                                .then_some(t)
+                                .filter(|t| t[3] >> 28 >= 8 && ((t[1] >> 20) & 0x1ff) != 0)
+                                .map(|t| (k, t))
+                        })
+                        .collect()
+                };
+                let sampler =
+                    sampler_words.and_then(|sw| textures.sampler_for(runner, sw, u.compare).ok());
+                let first = match *binding {
+                    ImageBinding::Sampled(s)
+                    | ImageBinding::Fetched(s)
+                    | ImageBinding::Storage(s) => s,
+                };
+                for (k, t) in entries {
+                    let slot = first + k;
+                    match *binding {
+                        ImageBinding::Sampled(_) | ImageBinding::Fetched(_) => {
+                            let t_tx = strata_gpu::tick::Tick::now();
+                            let made = textures.texture_dim(runner, t, false, u.dim, &read);
+                            note_image_read(&t);
+                            list_timing::add_bind_tex(t_tx.elapsed().as_nanos() as u64);
+                            if track_reads {
+                                let d = strata_shader::descriptor::ImageDescriptor::decode(t);
+                                present_target::READS.with(|r| {
+                                    r.borrow_mut().push((
+                                        d.base_address,
+                                        d.format,
+                                        d.width,
+                                        d.height,
+                                        made.is_ok(),
+                                    ))
+                                });
+                            }
+                            if let Ok(view) = made {
+                                b.set_texture_dim(slot, view, sampler, u.dim);
+                            }
+                        }
+                        ImageBinding::Storage(_) => {
+                            if let Ok(view) = storage_view(textures, runner, t, u, &read) {
+                                b.set_storage_dim(slot, view, u.dim);
+                                writes.push(t);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let Some(t) = TitleMemory::descriptor_fixed::<8>(&u.resource, sgprs, &mut read_table)
+            else {
+                static LOGGED_T_FAIL: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                if LOGGED_T_FAIL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+                    let addr = match &u.resource {
+                        Origin::Load { base, offset } => {
+                            let inner = match base.as_ref() {
                             Origin::Load { base: b2, offset: o2 } => {
                                 TitleMemory::pair_address_into(b2, sgprs, &mut read_table).map(|a| {
                                     let mut head = [0u32; 8];
@@ -7986,21 +8070,24 @@ fn bind_images_staged(
                             }
                             _ => None,
                         };
-                        TitleMemory::pair_address_into(base, sgprs, &mut read_table)
-                            .map(|a| {
-                                format!("0x{:x} ({inner:?})", a.wrapping_add(*offset as i64 as u64))
-                            })
-                            .or(inner.map(|i| format!("base unreadable, {i}")))
-                    }
-                    _ => None,
-                };
-                if LOGGED_T_FAIL.load(std::sync::atomic::Ordering::Relaxed) == 1 {
-                    let remap_desc: Vec<String> = entry
-                        .user_data_remap
-                        .iter()
-                        .map(|r| format!("s{}<-{:?}", r.dst_sgpr, r.source))
-                        .collect();
-                    let extra = match &u.resource {
+                            TitleMemory::pair_address_into(base, sgprs, &mut read_table)
+                                .map(|a| {
+                                    format!(
+                                        "0x{:x} ({inner:?})",
+                                        a.wrapping_add(*offset as i64 as u64)
+                                    )
+                                })
+                                .or(inner.map(|i| format!("base unreadable, {i}")))
+                        }
+                        _ => None,
+                    };
+                    if LOGGED_T_FAIL.load(std::sync::atomic::Ordering::Relaxed) == 1 {
+                        let remap_desc: Vec<String> = entry
+                            .user_data_remap
+                            .iter()
+                            .map(|r| format!("s{}<-{:?}", r.dst_sgpr, r.source))
+                            .collect();
+                        let extra = match &u.resource {
                         Origin::Load { base, offset: _ } => match base.as_ref() {
                             Origin::Load { base: b2, offset: o2 } => {
                                 TitleMemory::pair_address_into(b2, sgprs, &mut read_table).map(
@@ -8037,157 +8124,158 @@ fn bind_images_staged(
                         },
                         _ => None,
                     };
-                    if let Some(extra) = extra {
-                        crate::crash::log_line(&format!("T# read fail detail: {extra}"));
-                    }
-                }
-                crate::crash::log_line(&format!(
-                    "T# read fail: pc={} kind={:?} binding={:?} resource={} addr={:?} remap_len={} sgprs[0..16]={:08x?} s31={:08x} hi_map={:x?}",
-                    u.pc,
-                    u.kind,
-                    binding,
-                    u.resource,
-                    addr,
-                    entry.user_data_remap.len(),
-                    &sgprs[..16],
-                    sgprs[31],
-                    SGPR_HI.with(|c| c.get())
-                ));
-            }
-            // As a null view: the slot keeps the default image and the draw
-            // runs, where leaving it out took whole passes off the screen.
-            null_view_note(&format!("pc {}: cannot read T# at {}", u.pc, u.resource));
-            continue;
-        };
-        match *binding {
-            // A null SRV (format 0) or non-image descriptor (e.g. a V# buffer
-            // descriptor with TYPE < 8) reads zeros on the console; the slot
-            // already holds the default zero image.
-            ImageBinding::Sampled(_) | ImageBinding::Fetched(_)
-                if ((t[1] >> 20) & 0x1ff) == 0
-                    || ((t[1] >> 20) & 0x1ff) >= 256
-                    || (t[3] >> 28) < 8
-                    || (t[1] & 0xff) >= 0x80 => {}
-            ImageBinding::Sampled(slot) | ImageBinding::Fetched(slot) => {
-                let sampler = match (&u.sampler, u.kind) {
-                    (Some(o), ResourceKind::SampledImage) => {
-                        let mut sw: [u32; 4] = if let Some(words) = u.sampler_words {
-                            words
-                        } else if let Origin::Table { base, offset } = o {
-                            // Picked from a sampler table at run time: the
-                            // table's first sampler stands in for it.
-                            TitleMemory::pair_address_into(base, sgprs, &mut read_table)
-                                .and_then(|a| {
-                                    let mut w = [0u32; 4];
-                                    read_table(a.wrapping_add(*offset as i64 as u64), &mut w)
-                                        .then_some(w)
-                                })
-                                .unwrap_or([0; 4])
-                        } else if let Some(w) =
-                            TitleMemory::descriptor_fixed::<4>(o, sgprs, &mut read_table)
-                        {
-                            w
-                        } else {
-                            // An S# that cannot be read samples with the default
-                            // sampler: the draw runs, where leaving it out took
-                            // whole passes off the screen.
-                            null_view_note(&format!(
-                                "pc {}: sampler fallback to default at {o}",
-                                u.pc
-                            ));
-                            [0; 4]
-                        };
-                        let format = ((t[1] >> 20) & 0x1ff) as u16;
-                        if strata_gpu::texture::reads_integer_bits(format) {
-                            sw = strata_gpu::texture::point_sampler(sw);
+                        if let Some(extra) = extra {
+                            crate::crash::log_line(&format!("T# read fail detail: {extra}"));
                         }
-                        let t_s = strata_gpu::tick::Tick::now();
-                        let s = textures
-                            .sampler_for(runner, sw, u.compare)
-                            .map_err(|e| e.to_string())?;
-                        list_timing::add_bind_samp(t_s.elapsed().as_nanos() as u64);
-                        Some(s)
                     }
-                    _ => None,
-                };
-                // A null T# (format 0) reads zeros on the console; one Strata
-                // cannot make a view of reads the default image the same way.
-                let t_tx = strata_gpu::tick::Tick::now();
-                let hits = strata_gpu::texture::bind_stats::clean_count();
-                let made = textures.texture_dim(runner, t, false, u.dim, &read);
-                note_image_read(&t);
-                list_timing::add_bind_tex_kind(
-                    if strata_gpu::texture::bind_stats::clean_count() != hits {
-                        1
-                    } else {
-                        2
-                    },
-                    t_tx.elapsed().as_nanos() as u64,
-                );
-                if track_reads {
-                    let d = strata_shader::descriptor::ImageDescriptor::decode(t);
-                    present_target::READS.with(|r| {
-                        r.borrow_mut().push((
-                            d.base_address,
-                            d.format,
-                            d.width,
-                            d.height,
-                            made.is_ok(),
-                        ))
-                    });
+                    crate::crash::log_line(&format!(
+                        "T# read fail: pc={} kind={:?} binding={:?} resource={} addr={:?} remap_len={} sgprs[0..16]={:08x?} s31={:08x} hi_map={:x?}",
+                        u.pc,
+                        u.kind,
+                        binding,
+                        u.resource,
+                        addr,
+                        entry.user_data_remap.len(),
+                        &sgprs[..16],
+                        sgprs[31],
+                        SGPR_HI.with(|c| c.get())
+                    ));
                 }
-                match made {
-                    Ok(view) => b.set_texture_dim(slot, view, sampler, u.dim),
-                    Err(e) => null_view_note(&format!("pc {}: {e}", u.pc)),
-                }
-            }
-            // A null UAV (format 0) or non-image descriptor (TYPE < 8): D3D12
-            // drops its writes and reads zero. The slot keeps the default
-            // storage image, and nothing is written back.
-            ImageBinding::Storage(_)
-                if ((t[1] >> 20) & 0x1ff) == 0
-                    || ((t[1] >> 20) & 0x1ff) >= 256
-                    || (t[3] >> 28) < 8
-                    || (t[1] & 0xff) >= 0x80 => {}
-            ImageBinding::Storage(_)
-                if let Some(why) = strata_gpu::texture::implausible_storage_t(&t) =>
-            {
-                null_view_note(&format!("pc {}: implausible UAV T# ({why})", u.pc));
-            }
-            ImageBinding::Storage(slot) => {
-                let t_tx = strata_gpu::tick::Tick::now();
-                let made = storage_view(textures, runner, t, u, &read);
-                list_timing::add_bind_tex_kind(0, t_tx.elapsed().as_nanos() as u64);
-                match made {
-                    Ok(view) => {
-                        b.set_storage_dim(slot, view, u.dim);
-                        present_target::note('c', &t);
-                        writes.push(t);
+                // As a null view: the slot keeps the default image and the draw
+                // runs, where leaving it out took whole passes off the screen.
+                null_view_note(&format!("pc {}: cannot read T# at {}", u.pc, u.resource));
+                continue;
+            };
+            match *binding {
+                // A null SRV (format 0) or non-image descriptor (e.g. a V# buffer
+                // descriptor with TYPE < 8) reads zeros on the console; the slot
+                // already holds the default zero image.
+                ImageBinding::Sampled(_) | ImageBinding::Fetched(_)
+                    if ((t[1] >> 20) & 0x1ff) == 0
+                        || ((t[1] >> 20) & 0x1ff) >= 256
+                        || (t[3] >> 28) < 8
+                        || (t[1] & 0xff) >= 0x80 => {}
+                ImageBinding::Sampled(slot) | ImageBinding::Fetched(slot) => {
+                    let sampler = match (&u.sampler, u.kind) {
+                        (Some(o), ResourceKind::SampledImage) => {
+                            let mut sw: [u32; 4] = if let Some(words) = u.sampler_words {
+                                words
+                            } else if let Origin::Table { base, offset } = o {
+                                // Picked from a sampler table at run time: the
+                                // table's first sampler stands in for it.
+                                TitleMemory::pair_address_into(base, sgprs, &mut read_table)
+                                    .and_then(|a| {
+                                        let mut w = [0u32; 4];
+                                        read_table(a.wrapping_add(*offset as i64 as u64), &mut w)
+                                            .then_some(w)
+                                    })
+                                    .unwrap_or([0; 4])
+                            } else if let Some(w) =
+                                TitleMemory::descriptor_fixed::<4>(o, sgprs, &mut read_table)
+                            {
+                                w
+                            } else {
+                                // An S# that cannot be read samples with the default
+                                // sampler: the draw runs, where leaving it out took
+                                // whole passes off the screen.
+                                null_view_note(&format!(
+                                    "pc {}: sampler fallback to default at {o}",
+                                    u.pc
+                                ));
+                                [0; 4]
+                            };
+                            let format = ((t[1] >> 20) & 0x1ff) as u16;
+                            if strata_gpu::texture::reads_integer_bits(format) {
+                                sw = strata_gpu::texture::point_sampler(sw);
+                            }
+                            let t_s = strata_gpu::tick::Tick::now();
+                            let s = textures
+                                .sampler_for(runner, sw, u.compare)
+                                .map_err(|e| e.to_string())?;
+                            list_timing::add_bind_samp(t_s.elapsed().as_nanos() as u64);
+                            Some(s)
+                        }
+                        _ => None,
+                    };
+                    // A null T# (format 0) reads zeros on the console; one Strata
+                    // cannot make a view of reads the default image the same way.
+                    let t_tx = strata_gpu::tick::Tick::now();
+                    let hits = strata_gpu::texture::bind_stats::clean_count();
+                    let made = textures.texture_dim(runner, t, false, u.dim, &read);
+                    note_image_read(&t);
+                    list_timing::add_bind_tex_kind(
+                        if strata_gpu::texture::bind_stats::clean_count() != hits {
+                            1
+                        } else {
+                            2
+                        },
+                        t_tx.elapsed().as_nanos() as u64,
+                    );
+                    if track_reads {
+                        let d = strata_shader::descriptor::ImageDescriptor::decode(t);
+                        present_target::READS.with(|r| {
+                            r.borrow_mut().push((
+                                d.base_address,
+                                d.format,
+                                d.width,
+                                d.height,
+                                made.is_ok(),
+                            ))
+                        });
                     }
-                    // Writes to the default storage image are dropped.
-                    Err(e) => null_view_note(&format!("pc {}: {e}", u.pc)),
+                    match made {
+                        Ok(view) => b.set_texture_dim(slot, view, sampler, u.dim),
+                        Err(e) => null_view_note(&format!("pc {}: {e}", u.pc)),
+                    }
+                }
+                // A null UAV (format 0) or non-image descriptor (TYPE < 8): D3D12
+                // drops its writes and reads zero. The slot keeps the default
+                // storage image, and nothing is written back.
+                ImageBinding::Storage(_)
+                    if ((t[1] >> 20) & 0x1ff) == 0
+                        || ((t[1] >> 20) & 0x1ff) >= 256
+                        || (t[3] >> 28) < 8
+                        || (t[1] & 0xff) >= 0x80 => {}
+                ImageBinding::Storage(_)
+                    if let Some(why) = strata_gpu::texture::implausible_storage_t(&t) =>
+                {
+                    null_view_note(&format!("pc {}: implausible UAV T# ({why})", u.pc));
+                }
+                ImageBinding::Storage(slot) => {
+                    let t_tx = strata_gpu::tick::Tick::now();
+                    let made = storage_view(textures, runner, t, u, &read);
+                    list_timing::add_bind_tex_kind(0, t_tx.elapsed().as_nanos() as u64);
+                    match made {
+                        Ok(view) => {
+                            b.set_storage_dim(slot, view, u.dim);
+                            present_target::note('c', &t);
+                            writes.push(t);
+                        }
+                        // Writes to the default storage image are dropped.
+                        Err(e) => null_view_note(&format!("pc {}: {e}", u.pc)),
+                    }
                 }
             }
         }
-    }
-    if lookups {
-        let t_dyn = strata_gpu::tick::Tick::now();
-        bind_looked_up_storage(
-            &looked_up_storage,
-            textures,
-            runner,
-            mem,
-            &mut b,
-            &mut writes,
-        );
-        b.lookup = Some(
-            textures
-                .lookup_ref(runner, &read, targets)
-                .map_err(|e| format!("looked-up descriptor table: {e}"))?,
-        );
-        list_timing::add_bind_dyn(t_dyn.elapsed().as_nanos() as u64);
-    }
-    Ok((b, writes))
+        if lookups {
+            let t_dyn = strata_gpu::tick::Tick::now();
+            bind_looked_up_storage(
+                &looked_up_storage,
+                textures,
+                runner,
+                mem,
+                &mut b,
+                &mut writes,
+            );
+            b.lookup = Some(
+                textures
+                    .lookup_ref(runner, &read, targets)
+                    .map_err(|e| format!("looked-up descriptor table: {e}"))?,
+            );
+            list_timing::add_bind_dyn(t_dyn.elapsed().as_nanos() as u64);
+        }
+        Ok((b, writes))
+    })
 }
 
 /// Logs each change of the title's sun words (words 12 to 15 of the 34 x 16
@@ -9367,40 +9455,60 @@ impl D3D12CommandQueueX {
         if self.late_wb_len.load(Ordering::Acquire) == 0 {
             return;
         }
-        // Time per call site (line), logged every 10 s.
-        struct SiteTimer(u32, std::time::Instant);
+        let wb_min = self.late_wb_min.load(Ordering::Acquire);
+        let wb_max = self.late_wb_max.load(Ordering::Acquire);
+        if wb_min >= wb_max
+            || !ranges
+                .iter()
+                .any(|&(va, len)| len > 0 && va < wb_max && va.saturating_add(len) > wb_min)
+        {
+            return;
+        }
+        // Time per call site (line), logged every 10 s using RDTSC (`Tick`).
+        struct SiteTimer(u32, strata_gpu::tick::Tick);
         impl Drop for SiteTimer {
             fn drop(&mut self) {
+                let ns = self.1.elapsed().as_nanos() as u64;
+                thread_local! {
+                    static CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+                }
                 static SITES: std::sync::Mutex<(Option<std::time::Instant>, Vec<(u32, u64, u64)>)> =
                     std::sync::Mutex::new((None, Vec::new()));
-                let us = self.1.elapsed().as_micros() as u64;
                 let mut g = SITES.lock().unwrap_or_else(|e| e.into_inner());
                 match g.1.iter_mut().find(|e| e.0 == self.0) {
                     Some(e) => {
                         e.1 += 1;
-                        e.2 += us;
+                        e.2 += ns;
                     }
-                    None => g.1.push((self.0, 1, us)),
+                    None => g.1.push((self.0, 1, ns)),
                 }
-                let now = std::time::Instant::now();
-                let last = *g.0.get_or_insert(now);
-                if now.duration_since(last).as_secs() >= 10 {
-                    let line =
-                        g.1.iter()
-                            .map(|(l, n, us)| format!("line {l}: {n} calls {} ms", us / 1000))
+                let n = CALLS.with(|c| {
+                    let v = c.get().wrapping_add(1);
+                    c.set(v);
+                    v
+                });
+                if n & 0x3ff == 0 {
+                    let now = std::time::Instant::now();
+                    let last = *g.0.get_or_insert(now);
+                    if now.duration_since(last).as_secs() >= 10 {
+                        let line = g
+                            .1
+                            .iter()
+                            .map(|(l, n, ns)| format!("line {l}: {n} calls {} ms", ns / 1_000_000))
                             .collect::<Vec<_>>()
                             .join(", ");
-                    crate::crash::log_line(&format!(
-                        "write-back flushes by site, last 10 s: {line}"
-                    ));
-                    g.1.clear();
-                    g.0 = Some(now);
+                        crate::crash::log_line(&format!(
+                            "write-back flushes by site, last 10 s: {line}"
+                        ));
+                        g.1.clear();
+                        g.0 = Some(now);
+                    }
                 }
             }
         }
         let _site = SiteTimer(
             std::panic::Location::caller().line(),
-            std::time::Instant::now(),
+            strata_gpu::tick::Tick::now(),
         );
         let mut textures = self.textures.lock().unwrap();
         if textures.late_write_back_count() == 0 {
@@ -15409,7 +15517,7 @@ fn mem_reader<'a>(
     }
 }
 
-unsafe extern "system" fn queue_qi(
+unsafe extern "win64" fn queue_qi(
     this: *mut c_void,
     _riid: *const c_void,
     out: *mut *mut c_void,
@@ -15424,12 +15532,12 @@ unsafe extern "system" fn queue_qi(
     S_OK
 }
 
-unsafe extern "system" fn queue_add_ref(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn queue_add_ref(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const D3D12CommandQueueX) };
     obj.header.ref_count.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-unsafe extern "system" fn queue_release(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn queue_release(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const D3D12CommandQueueX) };
     let prev = obj.header.ref_count.fetch_sub(1, Ordering::Release);
     if prev == 1 {
@@ -15489,7 +15597,7 @@ unsafe extern "system" fn queue_release(this: *mut c_void) -> u32 {
     }
 }
 
-unsafe extern "system" fn queue_execute_command_lists(
+unsafe extern "win64" fn queue_execute_command_lists(
     this: *mut c_void,
     num_lists: u32,
     lists: *const *mut c_void,
@@ -15530,7 +15638,7 @@ unsafe extern "system" fn queue_execute_command_lists(
     }
 }
 
-unsafe extern "system" fn queue_present_x(
+unsafe extern "win64" fn queue_present_x(
     this: *mut c_void,
     plane_count: u32,
     planes: *const c_void,
@@ -15548,16 +15656,16 @@ unsafe extern "system" fn queue_present_x(
 #[repr(C)]
 pub struct DeviceVTable {
     pub query_interface:
-        unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32,
-    pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
-    pub release: unsafe extern "system" fn(*mut c_void) -> u32,
-    pub create_command_queue: unsafe extern "system" fn(
+        unsafe extern "win64" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32,
+    pub add_ref: unsafe extern "win64" fn(*mut c_void) -> u32,
+    pub release: unsafe extern "win64" fn(*mut c_void) -> u32,
+    pub create_command_queue: unsafe extern "win64" fn(
         *mut c_void,
         *const c_void,
         *const c_void,
         *mut *mut c_void,
     ) -> i32,
-    pub create_command_list: unsafe extern "system" fn(
+    pub create_command_list: unsafe extern "win64" fn(
         *mut c_void,
         u32,
         u32,
@@ -15567,9 +15675,9 @@ pub struct DeviceVTable {
         *mut *mut c_void,
     ) -> i32,
     pub create_committed_resource:
-        unsafe extern "system" fn(*mut c_void, u64, *const c_void, *mut *mut c_void) -> i32,
+        unsafe extern "win64" fn(*mut c_void, u64, *const c_void, *mut *mut c_void) -> i32,
     pub create_fence:
-        unsafe extern "system" fn(*mut c_void, u64, u32, *const c_void, *mut *mut c_void) -> i32,
+        unsafe extern "win64" fn(*mut c_void, u64, u32, *const c_void, *mut *mut c_void) -> i32,
 }
 
 #[repr(C)]
@@ -15600,7 +15708,7 @@ impl D3D12DeviceX {
     }
 }
 
-unsafe extern "system" fn dev_qi(
+unsafe extern "win64" fn dev_qi(
     this: *mut c_void,
     _riid: *const c_void,
     out: *mut *mut c_void,
@@ -15615,12 +15723,12 @@ unsafe extern "system" fn dev_qi(
     S_OK
 }
 
-unsafe extern "system" fn dev_add_ref(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn dev_add_ref(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const D3D12DeviceX) };
     obj.header.ref_count.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-unsafe extern "system" fn dev_release(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn dev_release(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const D3D12DeviceX) };
     let prev = obj.header.ref_count.fetch_sub(1, Ordering::Release);
     if prev == 1 {
@@ -15632,7 +15740,7 @@ unsafe extern "system" fn dev_release(this: *mut c_void) -> u32 {
     }
 }
 
-unsafe extern "system" fn dev_create_command_queue(
+unsafe extern "win64" fn dev_create_command_queue(
     this: *mut c_void,
     _desc: *const c_void,
     _riid: *const c_void,
@@ -15649,7 +15757,7 @@ unsafe extern "system" fn dev_create_command_queue(
     S_OK
 }
 
-unsafe extern "system" fn dev_create_command_list(
+unsafe extern "win64" fn dev_create_command_list(
     _this: *mut c_void,
     _node_mask: u32,
     _list_type: u32,
@@ -15665,7 +15773,7 @@ unsafe extern "system" fn dev_create_command_list(
     S_OK
 }
 
-unsafe extern "system" fn dev_create_committed_resource(
+unsafe extern "win64" fn dev_create_committed_resource(
     _this: *mut c_void,
     size_bytes: u64,
     _riid: *const c_void,
@@ -15678,7 +15786,7 @@ unsafe extern "system" fn dev_create_committed_resource(
     S_OK
 }
 
-unsafe extern "system" fn dev_create_fence(
+unsafe extern "win64" fn dev_create_fence(
     _this: *mut c_void,
     initial_value: u64,
     _flags: u32,

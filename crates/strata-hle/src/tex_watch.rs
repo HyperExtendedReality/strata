@@ -35,6 +35,8 @@ use strata_shader::fast_hash::HashMap;
 const BLOCK: u64 = crate::phys_section::PAGE;
 /// How long blocks an asynchronous system call writes stay unarmed.
 const HOLD: Duration = Duration::from_secs(5);
+/// Short hold window while a GPU host-memory import (`vkAllocateMemory`) is in flight.
+const IMPORT_HOLD: Duration = Duration::from_millis(250);
 
 /// A block's memory: `(section, index)` of a physical page, `(0, address)`
 /// of a private page.
@@ -82,6 +84,7 @@ fn region_slot(blk: u64) -> usize {
 fn bump_epoch() {
     let ep = WATCH_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
     GLOBAL_EPOCH.fetch_max(ep, Ordering::Release);
+    strata_gpu::texture::bump_watch_epoch();
     note_change(0, u64::MAX);
 }
 
@@ -153,6 +156,7 @@ fn bump_shown(at: &[u64]) {
 
 fn bump_epoch_range(va: u64, len: u64) {
     let ep = WATCH_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    strata_gpu::texture::bump_watch_epoch();
     let end = va.saturating_add(len.max(1));
     let first = va >> REGION_SHIFT;
     let last = end.saturating_sub(1) >> REGION_SHIFT;
@@ -201,6 +205,9 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
 /// before: an unhandled fault would end the title).
 pub fn handler_installed(ready: bool) {
     HANDLER_READY.store(ready, Ordering::Release);
+    if ready {
+        strata_gpu::texture::bump_watch_epoch();
+    }
 }
 
 /// Whether the watch is wanted (`STRATA_TEX_WATCH`, on by default).
@@ -270,7 +277,7 @@ fn write_watched(s: &mut State, first: u64, end: u64, generation: u64) -> Option
         t = mix(t, (0, at), s.epochs.get(&(0, at)).copied().unwrap_or(0));
         at += BLOCK;
     }
-    Some(t)
+    Some(t | 1)
 }
 
 /// Writes and arms so far (for the stats line).
@@ -356,6 +363,36 @@ pub fn slot_changing(at: u64) {
 /// `None`: not told. Not what `GetWriteWatch` tells about only when asked,
 /// nor video planes.
 pub fn watch_block(block: u64) -> Option<Vec<u64>> {
+    if !enabled() {
+        return None;
+    }
+    if !crate::phys_section::read_under_way(block, BLOCK) {
+        // Fast path: block is already armed and not held. Avoids extra locks,
+        // `Instant::now()`, and `phys_section::memory_of` allocation.
+        let fast = with(|s| {
+            let key = *s.by_address.get(&block)?;
+            let armed = s.armed.get(&key)?;
+            if !s.held.is_empty() && s.held.contains_key(&block) {
+                return None;
+            }
+            if armed.at.len() == 1 && armed.at[0].0 == block {
+                return Some(Vec::new());
+            }
+            Some(armed.at.iter().map(|&(at, _)| at).collect())
+        });
+        if let Some(at) = fast {
+            if at.is_empty() {
+                return Some(Vec::new());
+            }
+            if at.contains(&block) {
+                return Some(
+                    at.into_iter()
+                        .filter(|&a| a != block && crate::phys_section::managed(a))
+                        .collect(),
+                );
+            }
+        }
+    }
     if let Some(armed) = watch_allocated(block) {
         return armed.then(Vec::new);
     }
@@ -379,6 +416,56 @@ pub fn watch_block(block: u64) -> Option<Vec<u64>> {
     })
 }
 
+/// Batched [`watch_block`] for `card_home` (`settle_card`): resolves all
+/// already-armed, non-held blocks under a single `STATE` lock acquisition and
+/// falls back to `watch_block` only for blocks not yet armed.
+pub fn watch_blocks(blocks: &[u64]) -> Vec<Option<Vec<u64>>> {
+    if !enabled() || blocks.is_empty() {
+        return vec![None; blocks.len()];
+    }
+    let mut out: Vec<Option<Option<Vec<u64>>>> = vec![None; blocks.len()];
+    with(|s| {
+        for (i, &block) in blocks.iter().enumerate() {
+            if crate::phys_section::read_under_way(block, BLOCK) {
+                continue;
+            }
+            if !s.held.is_empty() && s.held.contains_key(&block) {
+                continue;
+            }
+            let Some(&key) = s.by_address.get(&block) else {
+                continue;
+            };
+            let Some(armed) = s.armed.get(&key) else {
+                continue;
+            };
+            if armed.at.len() == 1 && armed.at[0].0 == block {
+                out[i] = Some(Some(Vec::new()));
+            } else if armed.at.iter().any(|&(a, _)| a == block) {
+                let twins: Vec<u64> = armed
+                    .at
+                    .iter()
+                    .map(|&(a, _)| a)
+                    .filter(|&a| a != block)
+                    .collect();
+                out[i] = Some(Some(twins));
+            }
+        }
+    });
+    out.into_iter()
+        .enumerate()
+        .map(|(i, res)| match res {
+            Some(Some(twins)) if !twins.is_empty() => Some(
+                twins
+                    .into_iter()
+                    .filter(|&a| crate::phys_section::managed(a))
+                    .collect(),
+            ),
+            Some(v) => v,
+            None => watch_block(blocks[i]),
+        })
+        .collect()
+}
+
 /// [`watch_block`] in an `XMemVirtualAlloc` allocation, whose writes are
 /// otherwise asked for (`GetWriteWatch`), not told: armed as a page shown
 /// once is. `None`: the block is in none.
@@ -389,9 +476,14 @@ fn watch_allocated(block: u64) -> Option<bool> {
     let reading = crate::phys_section::read_under_way(block, BLOCK);
     with(|s| {
         alloc_of(s, block, block + BLOCK)?;
-        let now = Instant::now();
-        s.held.retain(|_, until| *until > now);
-        if reading || s.held.contains_key(&block) {
+        if !s.held.is_empty() {
+            let now = Instant::now();
+            s.held.retain(|_, until| *until > now);
+            if s.held.contains_key(&block) {
+                return Some(false);
+            }
+        }
+        if reading {
             return Some(false);
         }
         let key = (0, block);
@@ -452,6 +544,69 @@ pub fn open(va: u64, len: u64, asynchronous: bool) {
         }
     });
     bump_epoch_range(first, end.saturating_sub(first).max(BLOCK));
+}
+
+/// Opens `[va, va + len)` before a `VK_EXT_external_memory_host` import and
+/// holds the blocks unarmed briefly (`IMPORT_HOLD`) so another thread cannot
+/// re-arm them to `PAGE_READONLY` before `vkAllocateMemory` completes.
+pub fn open_for_import(va: u64, len: u64) {
+    if len == 0 || !HANDLER_READY.load(Ordering::Acquire) {
+        return;
+    }
+    let first = va & !(BLOCK - 1);
+    let end = va.saturating_add(len);
+    with(|s| {
+        let until = Instant::now() + IMPORT_HOLD;
+        let mut at = first;
+        while at < end {
+            if let Some(key) = s.by_address.get(&at).copied() {
+                disarm(s, key);
+            }
+            s.held.insert(at, until);
+            at += BLOCK;
+        }
+    });
+    bump_epoch_range(first, end.saturating_sub(first).max(BLOCK));
+}
+
+/// Disarms all currently-armed blocks and briefly holds them writable. Called
+/// on `vkQueueSubmit` `OUT_OF_DEVICE_MEMORY` so Windows WDDM `MakeResident`
+/// cannot stay wedged on a `PAGE_READONLY` host-imported page.
+pub fn disarm_all() -> usize {
+    if !HANDLER_READY.load(Ordering::Acquire) {
+        return 0;
+    }
+    let n = with(|s| {
+        if s.armed.is_empty() {
+            return 0;
+        }
+        let keys: Vec<Key> = s.armed.keys().copied().collect();
+        let until = Instant::now() + IMPORT_HOLD;
+        let mut count = 0usize;
+        for key in keys {
+            if let Some(a) = s.armed.remove(&key) {
+                count += a.at.len();
+                for (at, old) in a.at {
+                    s.by_address.remove(&at);
+                    strata_gpu::card_home::changed(at);
+                    os::protect(at, old);
+                    s.held.insert(at, until);
+                }
+            }
+            *s.epochs.entry(key).or_default() += 1;
+        }
+        count
+    });
+    if n > 0 {
+        bump_epoch();
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+            crate::crash::log_line(&format!(
+                "tex_watch: disarmed {n} armed block(s) on submit OOM"
+            ));
+        }
+    }
+    n
 }
 
 /// A section (`phys_section`) is unmapped: its pages' addresses are
@@ -566,7 +721,7 @@ fn video_token(va: u64, end: u64) -> Option<u64> {
     }
     let v = VIDEO.lock().unwrap_or_else(|e| e.into_inner());
     let (&start, &(e, epoch, when)) = v.range(..=va).next_back()?;
-    (end <= e && when.elapsed() < VIDEO_STALE).then(|| mix(0x7669_6465_6f00, (1, start), epoch))
+    (end <= e && when.elapsed() < VIDEO_STALE).then(|| mix(0x7669_6465_6f00, (1, start), epoch) | 1)
 }
 
 /// Whether `va` lies in a video plane written back lately.
@@ -778,7 +933,7 @@ pub fn token(va: u64, len: u64) -> Option<u64> {
             t = mix(t, key, s.epochs.get(&key).copied().unwrap_or(0));
             at += BLOCK;
         }
-        (Some(t), false)
+        (Some(t & !1), false)
     });
     if let Some(t) = tok {
         TOKEN_CACHE.with(|c| {
@@ -813,16 +968,19 @@ pub fn arm(va: u64, len: u64) -> Option<u64> {
         return missed(2);
     }
     {
-        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-        if let Ok(mut last) = LAST.try_lock() {
-            let now = Instant::now();
-            match *last {
-                None => *last = Some(now),
-                Some(t) if now.duration_since(t) >= Duration::from_secs(10) => {
-                    *last = Some(now);
-                    crate::crash::log_line(&take_counts());
+        static ARM_LOG_TICKS: AtomicU64 = AtomicU64::new(0);
+        if ARM_LOG_TICKS.fetch_add(1, Ordering::Relaxed) & 0x3ff == 0 {
+            static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+            if let Ok(mut last) = LAST.try_lock() {
+                let now = Instant::now();
+                match *last {
+                    None => *last = Some(now),
+                    Some(t) if now.duration_since(t) >= Duration::from_secs(10) => {
+                        *last = Some(now);
+                        crate::crash::log_line(&take_counts());
+                    }
+                    Some(_) => {}
                 }
-                Some(_) => {}
             }
         }
     }
@@ -851,6 +1009,39 @@ pub fn arm(va: u64, len: u64) -> Option<u64> {
     if !crate::phys_section::enabled() {
         return missed(0);
     }
+    // Fast path: if every 64 KiB block in `[va, va + len)` is already armed
+    // and not held, compute the token under a single lock without calling
+    // `phys_section::memory_of` (which locks phys_section and allocates a Vec).
+    if let Some(end) = va.checked_add(len) {
+        let first = va & !(BLOCK - 1);
+        let n_blocks = end.saturating_sub(first).div_ceil(BLOCK);
+        if n_blocks <= 16 {
+            let fast_token = with(|s| {
+                if !s.held.is_empty() {
+                    let now = Instant::now();
+                    s.held.retain(|_, until| *until > now);
+                }
+                let mut t = 0u64;
+                let mut at = first;
+                while at < end {
+                    if !s.held.is_empty() && s.held.contains_key(&at) {
+                        return None;
+                    }
+                    let key = *s.by_address.get(&at)?;
+                    let armed = s.armed.get(&key)?;
+                    if !s.held.is_empty() && armed.at.iter().any(|(a, _)| s.held.contains_key(a)) {
+                        return None;
+                    }
+                    t = mix(t, key, s.epochs.get(&key).copied().unwrap_or(0));
+                    at += BLOCK;
+                }
+                Some(t & !1)
+            });
+            if let Some(t) = fast_token {
+                return Some(t);
+            }
+        }
+    }
     let changes = crate::phys_section::changes();
     let Some(blocks) = crate::phys_section::memory_of(va, len) else {
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -869,8 +1060,10 @@ pub fn arm(va: u64, len: u64) -> Option<u64> {
         if crate::phys_section::changes() != changes {
             return missed(1);
         }
-        let now = Instant::now();
-        s.held.retain(|_, until| *until > now);
+        if !s.held.is_empty() {
+            let now = Instant::now();
+            s.held.retain(|_, until| *until > now);
+        }
         let mut t = 0u64;
         for (at, key, addresses) in &blocks {
             if s.held.contains_key(at) || addresses.iter().any(|a| s.held.contains_key(a)) {
@@ -897,7 +1090,7 @@ pub fn arm(va: u64, len: u64) -> Option<u64> {
             }
             t = mix(t, *key, s.epochs.get(key).copied().unwrap_or(0));
         }
-        Some(t)
+        Some(t & !1)
     })
 }
 

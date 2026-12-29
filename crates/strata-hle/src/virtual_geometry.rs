@@ -132,8 +132,8 @@ impl Look {
         })
     }
 
-    /// The push block of the pass that takes triangles out.
-    pub(crate) fn select(&self, at: At) -> [u8; 80] {
+    /// The push block of the pass that takes triangles out (with optional Hi-Z pyramid).
+    pub(crate) fn select(&self, at: At) -> [u8; 104] {
         let (words, v, i, many, groups) = match at {
             At::Here {
                 vertices,
@@ -143,7 +143,7 @@ impl Look {
             } => (0, vertices, indices, 0, groups),
             At::Told(words) => (words, 0, 0, words - RECORD_WORDS, 0),
         };
-        let mut pc = [0u8; 80];
+        let mut pc = [0u8; 104];
         put(&mut pc, 0, [words, v, i, self.counts].map(u64::to_le_bytes));
         put(&mut pc, 32, self.view.map(f32::to_le_bytes));
         let [vertices, triangles] = self.each;
@@ -151,6 +151,17 @@ impl Look {
         put(&mut pc, 48, last.map(u32::to_le_bytes));
         put(&mut pc, 64, [many.to_le_bytes()]);
         put(&mut pc, 72, [groups.to_le_bytes()]);
+        let hiz_on = crate::envx::var("STRATA_VG_HIZ")
+            .ok()
+            .is_none_or(|v| v.trim() != "0");
+        if hiz_on && let Some(hiz) = crate::cull_first::latest_hiz() {
+            put(&mut pc, 80, [hiz.bda.to_le_bytes()]);
+            put(
+                &mut pc,
+                88,
+                [hiz.width, hiz.height, hiz.mips, u32::from(hiz.reversed_z)].map(u32::to_le_bytes),
+            );
+        }
         pc
     }
 

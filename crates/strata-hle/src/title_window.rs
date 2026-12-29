@@ -353,7 +353,7 @@ mod host {
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe extern "system" fn create_window_ex_a(
+    unsafe extern "win64" fn create_window_ex_a(
         ex_style: u32,
         class: *const u8,
         name: *const u8,
@@ -384,7 +384,7 @@ mod host {
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe extern "system" fn create_window_ex_w(
+    unsafe extern "win64" fn create_window_ex_w(
         ex_style: u32,
         class: *const u16,
         name: *const u16,
@@ -415,7 +415,7 @@ mod host {
     }
 
     /// `ShowWindow`: for the title's window, whether it was visible before.
-    unsafe extern "system" fn show_window(h: isize, command: i32) -> i32 {
+    unsafe extern "win64" fn show_window(h: isize, command: i32) -> i32 {
         match show(h, shows(command), true) {
             Some(was) => i32::from(was),
             // SAFETY: the title's arguments, for a window that isn't virtualised.
@@ -423,7 +423,7 @@ mod host {
         }
     }
 
-    unsafe extern "system" fn show_window_async(h: isize, command: i32) -> i32 {
+    unsafe extern "win64" fn show_window_async(h: isize, command: i32) -> i32 {
         match show(h, shows(command), false) {
             Some(_) => 1,
             // SAFETY: as `show_window`.
@@ -431,7 +431,7 @@ mod host {
         }
     }
 
-    unsafe extern "system" fn set_window_pos(
+    unsafe extern "win64" fn set_window_pos(
         h: isize,
         after: isize,
         x: i32,
@@ -452,7 +452,7 @@ mod host {
         unsafe { host_set_window_pos(h, 0, 0, 0, 0, 0, kept) }
     }
 
-    unsafe extern "system" fn move_window(
+    unsafe extern "win64" fn move_window(
         h: isize,
         x: i32,
         y: i32,
@@ -467,7 +467,7 @@ mod host {
         unsafe { host_move_window(h, x, y, width, height, repaint) }
     }
 
-    unsafe extern "system" fn is_window_visible(h: isize) -> i32 {
+    unsafe extern "win64" fn is_window_visible(h: isize) -> i32 {
         if known(h) {
             return i32::from(windows().visible(h).unwrap_or(false));
         }
@@ -493,7 +493,7 @@ mod host {
         1
     }
 
-    unsafe extern "system" fn get_client_rect(h: isize, rect: *mut Rect) -> i32 {
+    unsafe extern "win64" fn get_client_rect(h: isize, rect: *mut Rect) -> i32 {
         if known(h) {
             return screen(rect);
         }
@@ -501,7 +501,7 @@ mod host {
         unsafe { host_get_client_rect(h, rect) }
     }
 
-    unsafe extern "system" fn get_window_rect(h: isize, rect: *mut Rect) -> i32 {
+    unsafe extern "win64" fn get_window_rect(h: isize, rect: *mut Rect) -> i32 {
         if known(h) {
             return screen(rect);
         }
@@ -512,13 +512,13 @@ mod host {
         }
         // SAFETY: user32's `GetWindowRect(HWND, RECT*)`, with the title's arguments.
         unsafe {
-            std::mem::transmute::<usize, unsafe extern "system" fn(isize, *mut Rect) -> i32>(real)(
+            std::mem::transmute::<usize, unsafe extern "win64" fn(isize, *mut Rect) -> i32>(real)(
                 h, rect,
             )
         }
     }
 
-    unsafe extern "system" fn destroy_window(h: isize) -> i32 {
+    unsafe extern "win64" fn destroy_window(h: isize) -> i32 {
         // SAFETY: the title's argument.
         let done = unsafe { host_destroy_window(h) };
         if done != 0 {
@@ -528,7 +528,7 @@ mod host {
     }
 
     /// Raising or focusing the title's window changes nothing, as on a console.
-    unsafe extern "system" fn set_foreground_window(h: isize) -> i32 {
+    unsafe extern "win64" fn set_foreground_window(h: isize) -> i32 {
         if known(h) {
             return 1;
         }
@@ -536,7 +536,7 @@ mod host {
         unsafe { host_set_foreground_window(h) }
     }
 
-    unsafe extern "system" fn bring_window_to_top(h: isize) -> i32 {
+    unsafe extern "win64" fn bring_window_to_top(h: isize) -> i32 {
         if known(h) {
             return 1;
         }

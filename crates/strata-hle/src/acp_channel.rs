@@ -149,12 +149,12 @@ struct AcpHal {
 
 #[repr(C)]
 struct Vtable {
-    connect: unsafe extern "system" fn(&AcpHal, u32, u32) -> i32,
-    disconnect: unsafe extern "system" fn(&AcpHal) -> i32,
-    submit: unsafe extern "system" fn(&AcpHal, u32, u64, u32, *const c_void, u32) -> i32,
-    pop: unsafe extern "system" fn(&AcpHal, *mut Message) -> bool,
-    count: unsafe extern "system" fn(&AcpHal) -> u32,
-    release: unsafe extern "system" fn(*mut AcpHal),
+    connect: unsafe extern "win64" fn(&AcpHal, u32, u32) -> i32,
+    disconnect: unsafe extern "win64" fn(&AcpHal) -> i32,
+    submit: unsafe extern "win64" fn(&AcpHal, u32, u64, u32, *const c_void, u32) -> i32,
+    pop: unsafe extern "win64" fn(&AcpHal, *mut Message) -> bool,
+    count: unsafe extern "win64" fn(&AcpHal) -> u32,
+    release: unsafe extern "win64" fn(*mut AcpHal),
 }
 
 static VTABLE: Vtable = Vtable {
@@ -166,7 +166,7 @@ static VTABLE: Vtable = Vtable {
     release,
 };
 
-unsafe extern "system" fn connect(hal: &AcpHal, _commands: u32, messages: u32) -> i32 {
+unsafe extern "win64" fn connect(hal: &AcpHal, _commands: u32, messages: u32) -> i32 {
     crate::audio::set_pro_audio_thread_priority();
     let mut state = hal.channel.lock().unwrap_or_else(|e| e.into_inner());
     state.events.clear();
@@ -176,7 +176,7 @@ unsafe extern "system" fn connect(hal: &AcpHal, _commands: u32, messages: u32) -
     0
 }
 
-unsafe extern "system" fn disconnect(hal: &AcpHal) -> i32 {
+unsafe extern "win64" fn disconnect(hal: &AcpHal) -> i32 {
     let mut state = hal.channel.lock().unwrap_or_else(|e| e.into_inner());
     if state.frame_at.is_some() {
         if let Err(hr) = state.post(DISCONNECTED, &[]) {
@@ -187,7 +187,7 @@ unsafe extern "system" fn disconnect(hal: &AcpHal) -> i32 {
     0
 }
 
-unsafe extern "system" fn submit(
+unsafe extern "win64" fn submit(
     hal: &AcpHal,
     command: u32,
     id: u64,
@@ -258,7 +258,7 @@ fn frame_tick() -> bool {
     *ON.get_or_init(|| crate::envx::var("STRATA_ACP_FRAME_TICK").is_ok_and(|v| v.trim() == "1"))
 }
 
-unsafe extern "system" fn pop(hal: &AcpHal, output: *mut Message) -> bool {
+unsafe extern "win64" fn pop(hal: &AcpHal, output: *mut Message) -> bool {
     if output.is_null() {
         return false;
     }
@@ -283,7 +283,7 @@ unsafe extern "system" fn pop(hal: &AcpHal, output: *mut Message) -> bool {
     true
 }
 
-unsafe extern "system" fn count(hal: &AcpHal) -> u32 {
+unsafe extern "win64" fn count(hal: &AcpHal) -> u32 {
     let state = hal.channel.lock().unwrap_or_else(|e| e.into_inner());
     let due = frame_tick() && state.frame_at.is_some_and(|frame| Instant::now() >= frame);
     u32::try_from(state.events.len())
@@ -291,11 +291,11 @@ unsafe extern "system" fn count(hal: &AcpHal) -> u32 {
         .saturating_add(u32::from(due))
 }
 
-unsafe extern "system" fn release(hal: *mut AcpHal) {
+unsafe extern "win64" fn release(hal: *mut AcpHal) {
     unsafe { drop(Box::from_raw(hal)) };
 }
 
-pub(crate) unsafe extern "system" fn create(out: *mut *mut c_void) -> i32 {
+pub(crate) unsafe extern "win64" fn create(out: *mut *mut c_void) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -399,7 +399,7 @@ fn apu_heap_free(ptr: *mut u8) {
 }
 
 /// `ApuCreateHeap(cached, non_cached)` — initializes the APU heap sizing once.
-pub(crate) unsafe extern "system" fn apu_create_heap(cached: u32, _non_cached: u32) -> i32 {
+pub(crate) unsafe extern "win64" fn apu_create_heap(cached: u32, _non_cached: u32) -> i32 {
     if cached == 0 {
         return E_INVALIDARG;
     }
@@ -412,7 +412,7 @@ pub(crate) unsafe extern "system" fn apu_create_heap(cached: u32, _non_cached: u
 }
 
 /// `ApuAlloc(out_ptr, out_apu, size, align, flags)` — allocates 32-bit APU-addressable memory.
-pub(crate) unsafe extern "system" fn apu_alloc(
+pub(crate) unsafe extern "win64" fn apu_alloc(
     out: *mut *mut c_void,
     apu: *mut u32,
     size: u32,
@@ -438,12 +438,12 @@ pub(crate) unsafe extern "system" fn apu_alloc(
 }
 
 /// `ApuFree(ptr)` — frees a block allocated by `ApuAlloc`.
-pub(crate) unsafe extern "system" fn apu_free(ptr: *mut c_void) {
+pub(crate) unsafe extern "win64" fn apu_free(ptr: *mut c_void) {
     apu_heap_free(ptr.cast());
 }
 
 /// `ApuMapVirtualAddress(ptr)` — maps a host pointer inside an APU block to its 32-bit APU address.
-pub(crate) unsafe extern "system" fn apu_map_virtual_address(ptr: *const c_void) -> u32 {
+pub(crate) unsafe extern "win64" fn apu_map_virtual_address(ptr: *const c_void) -> u32 {
     let addr = ptr as usize;
     if addr == 0 {
         return 0;
@@ -456,7 +456,7 @@ pub(crate) unsafe extern "system" fn apu_map_virtual_address(ptr: *const c_void)
 }
 
 /// `ApuMapApuAddress(apu)` — maps a 32-bit APU device address back to its host pointer.
-pub(crate) unsafe extern "system" fn apu_map_apu_address(apu: u32) -> *mut c_void {
+pub(crate) unsafe extern "win64" fn apu_map_apu_address(apu: u32) -> *mut c_void {
     if apu == 0 {
         return std::ptr::null_mut();
     }
@@ -476,7 +476,7 @@ pub(crate) unsafe extern "system" fn apu_map_apu_address(apu: u32) -> *mut c_voi
 }
 
 /// `ApuIsVirtualAddressValid(ptr, align)` — checks if `ptr` is in the APU heap with `align` alignment.
-pub(crate) unsafe extern "system" fn apu_is_virtual_address_valid(
+pub(crate) unsafe extern "win64" fn apu_is_virtual_address_valid(
     ptr: *const c_void,
     align: u32,
 ) -> bool {
@@ -496,7 +496,7 @@ pub struct ShapeContexts {
 }
 
 /// `AcpHalAllocateShapeContexts(ShapeContexts*)` — allocates the 6 SHAPE context arrays.
-pub(crate) unsafe extern "system" fn allocate_shape_contexts(contexts: *mut ShapeContexts) -> i32 {
+pub(crate) unsafe extern "win64" fn allocate_shape_contexts(contexts: *mut ShapeContexts) -> i32 {
     if contexts.is_null() {
         return E_INVALIDARG;
     }
@@ -547,7 +547,7 @@ pub(crate) unsafe extern "system" fn allocate_shape_contexts(contexts: *mut Shap
 }
 
 /// `AcpHalReleaseShapeContexts()` — releases the previously allocated SHAPE context arrays.
-pub(crate) unsafe extern "system" fn release_shape_contexts() -> i32 {
+pub(crate) unsafe extern "win64" fn release_shape_contexts() -> i32 {
     let mut slot = SHAPE_CONTEXT_ALLOCS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -1299,7 +1299,7 @@ unsafe impl Send for XApuConnection {}
 unsafe impl Sync for XApuConnection {}
 
 /// `XApuConnect(input, output, handle)` — creates an XAPU decoder connection.
-pub(crate) unsafe extern "system" fn xapu_connect(
+pub(crate) unsafe extern "win64" fn xapu_connect(
     input: *const XApuConnectInput,
     output: *mut XApuConnectOutput,
     handle: *mut *mut XApuConnection,
@@ -1375,7 +1375,7 @@ pub(crate) unsafe extern "system" fn xapu_connect(
 }
 
 /// `XApuDisconnect(handle)` — closes an XAPU connection and releases its buffer/event.
-pub(crate) unsafe extern "system" fn xapu_disconnect(handle: *mut XApuConnection) -> i32 {
+pub(crate) unsafe extern "win64" fn xapu_disconnect(handle: *mut XApuConnection) -> i32 {
     if handle.is_null() {
         return E_INVALIDARG;
     }
@@ -1395,7 +1395,7 @@ pub(crate) unsafe extern "system" fn xapu_disconnect(handle: *mut XApuConnection
 }
 
 /// `XApuEnqueueCommand(handle, command, total)` — enqueues a stream command and prepares its result.
-pub(crate) unsafe extern "system" fn xapu_enqueue_command(
+pub(crate) unsafe extern "win64" fn xapu_enqueue_command(
     handle: *mut XApuConnection,
     command: *const XApuCommandId,
     total: *mut u32,
@@ -1485,7 +1485,7 @@ pub(crate) unsafe extern "system" fn xapu_enqueue_command(
 }
 
 /// `XApuDequeueResult(handle, out)` — pops the next completed XAPU command result.
-pub(crate) unsafe extern "system" fn xapu_dequeue_result(
+pub(crate) unsafe extern "win64" fn xapu_dequeue_result(
     handle: *mut XApuConnection,
     out: *mut XApuResult,
 ) -> i32 {
@@ -1514,7 +1514,7 @@ pub(crate) unsafe extern "system" fn xapu_dequeue_result(
 }
 
 /// `XApuGetResultCount(handle, total)` — returns pending results and optionally total dequeued.
-pub(crate) unsafe extern "system" fn xapu_get_result_count(
+pub(crate) unsafe extern "win64" fn xapu_get_result_count(
     handle: *mut XApuConnection,
     total: *mut u32,
 ) -> u32 {
@@ -1573,7 +1573,7 @@ mod tests {
         let mut ptr = std::ptr::null_mut();
         let exported = crate::thunks::resolve_hle("acphal.dll", "AcpHalCreate").unwrap();
         unsafe {
-            let create: unsafe extern "system" fn(*mut *mut c_void) -> i32 =
+            let create: unsafe extern "win64" fn(*mut *mut c_void) -> i32 =
                 std::mem::transmute(exported);
             assert_eq!(create(&mut ptr), 0);
             let hal = &*ptr.cast::<AcpHal>();

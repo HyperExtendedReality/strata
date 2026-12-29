@@ -171,9 +171,9 @@ fn wait_until_all_made() {
 }
 
 /// In place of `frame_render_phases_create()`.
-extern "system" fn phases_created() -> u64 {
+extern "win64" fn phases_created() -> u64 {
     // SAFETY: the function as it was (the relay); it takes no argument.
-    let original: extern "system" fn() -> u64 =
+    let original: extern "win64" fn() -> u64 =
         unsafe { std::mem::transmute(ORIGINAL.load(Ordering::Acquire)) };
     let result = original();
     wait_until_all_made();

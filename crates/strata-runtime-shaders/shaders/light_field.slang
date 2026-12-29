@@ -59,19 +59,60 @@ Rule rule(uint i) { return ((Rule *)pc.tables)[i]; }
 Split split(uint i) { return ((Split *)(pc.tables + uint64_t(pc.splits)))[i]; }
 
 float *through() { return (float *)(pc.field + TREE_AT); }
-// 0 = forward, 1 = backward, 2 and 3 = what comes to a stretch from ahead and from behind.
-uint2 *lights(uint which) {
-    return (uint2 *)(pc.field + TREE_AT + uint64_t(pc.slots) * uint64_t(4u + 8u * which));
+// Skinny RGB9E5 packing (5ucyMBXUEK4): 4 bytes/direction for RGB + 8 bytes/slot for all 4 closures (28B vs 36B).
+uint *light_rgb(uint which) {
+    return (uint *)(pc.field + TREE_AT + uint64_t(pc.slots) * uint64_t(4u + 4u * which));
+}
+uint2 *closures() {
+    return (uint2 *)(pc.field + TREE_AT + uint64_t(pc.slots) * 20ul);
 }
 uint *counts() { return (uint *)(pc.field + COUNTS_AT); }
 float4 *cells() { return (float4 *)(pc.field + CELLS_AT); }
 
-float4 half4(uint2 v) {
-    return float4(f16tof32(v.x & 0xffffu), f16tof32(v.x >> 16), f16tof32(v.y & 0xffffu), f16tof32(v.y >> 16));
+uint pack_rgb9e5(float3 rgb) {
+    float3 c = float3(
+        (isnan(rgb.x) || isinf(rgb.x)) ? 0.0 : clamp(rgb.x, 0.0, 65408.0),
+        (isnan(rgb.y) || isinf(rgb.y)) ? 0.0 : clamp(rgb.y, 0.0, 65408.0),
+        (isnan(rgb.z) || isinf(rgb.z)) ? 0.0 : clamp(rgb.z, 0.0, 65408.0)
+    );
+    float top = max(c.x, max(c.y, c.z));
+    int e = clamp(int(floor(log2(max(top, 1e-9)))) + 16, 0, 31);
+    float scale = exp2(float(24 - e));
+    if (top * scale >= 512.0 && e < 31) {
+        e += 1;
+        scale = exp2(float(24 - e));
+    }
+    uint3 m = min(uint3(c * scale + 0.5), uint3(511u, 511u, 511u));
+    return m.x | (m.y << 9) | (m.z << 18) | (uint(e) << 27);
 }
-uint2 half4(float4 v) {
-    v = min(v, float4(65000.0, 65000.0, 65000.0, 65000.0));
-    return uint2(f32tof16(v.x) | (f32tof16(v.y) << 16), f32tof16(v.z) | (f32tof16(v.w) << 16));
+
+float3 unpack_rgb9e5(uint v) {
+    float scale = exp2(float(v >> 27) - 24.0);
+    return float3(float(v & 511u), float((v >> 9) & 511u), float((v >> 18) & 511u)) * scale;
+}
+
+float4 load_light(uint which, uint idx) {
+    float3 rgb = unpack_rgb9e5(light_rgb(which)[idx]);
+    uint2 cl = closures()[idx];
+    uint word = (which < 2u) ? cl.x : cl.y;
+    float w = ((which & 1u) == 0u) ? f16tof32(word & 0xffffu) : f16tof32(word >> 16);
+    return float4(rgb, w);
+}
+
+void store_pair01(uint idx, float4 l0, float4 l1) {
+    light_rgb(0u)[idx] = pack_rgb9e5(l0.xyz);
+    light_rgb(1u)[idx] = pack_rgb9e5(l1.xyz);
+    uint w0 = f32tof16(clamp(l0.w, 0.0, 65000.0));
+    uint w1 = f32tof16(clamp(l1.w, 0.0, 65000.0));
+    closures()[idx].x = w0 | (w1 << 16);
+}
+
+void store_pair23(uint idx, float4 l2, float4 l3) {
+    light_rgb(2u)[idx] = pack_rgb9e5(l2.xyz);
+    light_rgb(3u)[idx] = pack_rgb9e5(l3.xyz);
+    uint w2 = f32tof16(clamp(l2.w, 0.0, 65000.0));
+    uint w3 = f32tof16(clamp(l3.w, 0.0, 65000.0));
+    closures()[idx].y = w2 | (w3 << 16);
 }
 
 uint cell_on(uint axis, uint s, uint u, uint v) {
@@ -220,8 +261,7 @@ void main(uint3 at : SV_DispatchThreadID) {
     float ahead = saturate(0.5 + 1.5 * n);
     float back = saturate(0.5 - 1.5 * n);
     through()[c] = 1.0 - held.w;
-    lights(0u)[c] = half4(float4(lerp(mean, held.xyz, ahead), 1.0) * held.w);
-    lights(1u)[c] = half4(float4(lerp(mean, held.xyz, back), 1.0) * held.w);
+    store_pair01(c, float4(lerp(mean, held.xyz, ahead), 1.0) * held.w, float4(lerp(mean, held.xyz, back), 1.0) * held.w);
 }
 #endif
 
@@ -251,13 +291,12 @@ void main(uint3 at : SV_DispatchThreadID) {
             uint j = from + (q >> 1) * pc.src_u + (q & 1u);
             float w = 0.25 * p.by.x;
             t += w * through()[j];
-            f += w * half4(lights(0u)[j]);
-            b += w * half4(lights(1u)[j]);
+            f += w * load_light(0u, j);
+            b += w * load_light(1u, j);
         }
     }
     through()[pc.dst + i] = t;
-    lights(0u)[pc.dst + i] = half4(f);
-    lights(1u)[pc.dst + i] = half4(b);
+    store_pair01(pc.dst + i, f, b);
 }
 #endif
 
@@ -286,8 +325,8 @@ void main(uint3 at : SV_DispatchThreadID) {
         uint at_p = pc.src + uint(p.of.x) * pc.src_cc + 2u * s * uu + uint(u) * side + uint(v);
         int uq = u + p.of.z;
         int vq = v + p.of.w;
-        float4 fp = half4(lights(0u)[at_p]);
-        float4 bp = half4(lights(1u)[at_p]);
+        float4 fp = load_light(0u, at_p);
+        float4 bp = load_light(1u, at_p);
         float tp = through()[at_p];
         float tq = 0.0;
         float4 fq = float4(0.0, 0.0, 0.0, 0.0);
@@ -296,8 +335,8 @@ void main(uint3 at : SV_DispatchThreadID) {
         if (in) {
             uint at_q = pc.src + uint(p.of.y) * pc.src_cc + (2u * s + 1u) * uu + uint(uq) * side + uint(vq);
             tq = through()[at_q];
-            fq = half4(lights(0u)[at_q]);
-            bq = half4(lights(1u)[at_q]);
+            fq = load_light(0u, at_q);
+            bq = load_light(1u, at_q);
         }
         t += tp * tq;
         f += fq + tq * fp;
@@ -305,8 +344,7 @@ void main(uint3 at : SV_DispatchThreadID) {
         b += bp + tp * bq;
     }
     through()[pc.dst + i] = t * r.share;
-    lights(0u)[pc.dst + i] = half4(f * r.share);
-    lights(1u)[pc.dst + i] = half4(b * r.share);
+    store_pair01(pc.dst + i, f * r.share, b * r.share);
 }
 #endif
 
@@ -315,8 +353,7 @@ void main(uint3 at : SV_DispatchThreadID) {
 [numthreads(64, 1, 1)]
 void main(uint3 at : SV_DispatchThreadID) {
     if (at.x < pc.total) {
-        lights(2u)[pc.dst + at.x] = uint2(0u, 0u);
-        lights(3u)[pc.dst + at.x] = uint2(0u, 0u);
+        store_pair23(pc.dst + at.x, float4(0.0, 0.0, 0.0, 0.0), float4(0.0, 0.0, 0.0, 0.0));
     }
 }
 #endif
@@ -351,9 +388,9 @@ void main(uint3 at : SV_DispatchThreadID) {
             uint2 from = uint2(clamp(int2(second ? u2 : u, second ? v2 : v), int2(0, 0), int2(int(side) - 1, int(side) - 1)));
             uint alone = pc.dst + uint(p.of.x) * pc.dst_cc + (s >> 1) * uu + from.x * side + from.y;
             if (second) {
-                ahead += p.by.x * half4(lights(2u)[alone]);
+                ahead += p.by.x * load_light(2u, alone);
             } else {
-                behind += p.by.x * half4(lights(3u)[alone]);
+                behind += p.by.x * load_light(3u, alone);
             }
             continue;
         }
@@ -361,18 +398,17 @@ void main(uint3 at : SV_DispatchThreadID) {
         uint whole = pc.dst + uint(p.of.x) * pc.dst_cc + (s >> 1) * uu
             + uint(second ? u2 : u) * side + uint(second ? v2 : v);
         float t = through()[other];
-        float4 a = half4(lights(2u)[whole]) * p.by.x;
-        float4 b = half4(lights(3u)[whole]) * p.by.x;
+        float4 a = load_light(2u, whole) * p.by.x;
+        float4 b = load_light(3u, whole) * p.by.x;
         if (second) {
             ahead += a;
-            behind += p.by.y * half4(lights(0u)[other]) + t * b;
+            behind += p.by.y * load_light(0u, other) + t * b;
         } else {
-            ahead += p.by.y * half4(lights(1u)[other]) + t * a;
+            ahead += p.by.y * load_light(1u, other) + t * a;
             behind += b;
         }
     }
-    lights(2u)[pc.src + i] = half4(ahead);
-    lights(3u)[pc.src + i] = half4(behind);
+    store_pair23(pc.src + i, ahead, behind);
 }
 #endif
 
@@ -397,11 +433,10 @@ void main(uint3 at : SV_DispatchThreadID) {
     for (uint k = 0u; k < r.count; ++k) {
         Split p = split(r.start + k);
         uint j = pc.dst + uint(p.of.x) * pc.dst_cc + in;
-        a += 0.25 * p.by.x * half4(lights(2u)[j]);
-        b += 0.25 * p.by.x * half4(lights(3u)[j]);
+        a += 0.25 * p.by.x * load_light(2u, j);
+        b += 0.25 * p.by.x * load_light(3u, j);
     }
-    lights(2u)[pc.src + i] = half4(a);
-    lights(3u)[pc.src + i] = half4(b);
+    store_pair23(pc.src + i, a, b);
 }
 #endif
 
@@ -415,8 +450,8 @@ void main(uint3 at : SV_DispatchThreadID) {
     }
     uint i = 4u * cell_on(pc.axis, c / (N * N), (c / N) % N, c % N);
     const float by = 1.0 / 12.5663706;
-    float4 ahead = half4(lights(2u)[c]) * by;
-    float4 behind = half4(lights(3u)[c]) * by;
+    float4 ahead = load_light(2u, c) * by;
+    float4 behind = load_light(3u, c) * by;
     float4 *f = (float4 *)(pc.field + FIELD_AT);
     f[i] += ahead + behind;
     // Over the cone of slopes around an axis a direction goes 0.83 along it.

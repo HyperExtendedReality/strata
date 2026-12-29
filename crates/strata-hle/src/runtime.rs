@@ -120,8 +120,10 @@ impl HleRuntime {
         };
         let uma = std::sync::Arc::new(std::sync::Mutex::new(UmaManager::new()));
         if !cfg!(test) {
-            let _ = strata_gpu::runner::BEFORE_HOST_IMPORT
-                .set(|va, len| crate::tex_watch::open(va, len, false));
+            let _ = strata_gpu::runner::BEFORE_HOST_IMPORT.set(crate::tex_watch::open_for_import);
+            let _ = strata_gpu::runner::ON_SUBMIT_OOM.set(|| {
+                let _ = crate::tex_watch::disarm_all();
+            });
             if crate::tex_watch::wanted() {
                 strata_gpu::uma::WRITE_WATCH_COMMITTED
                     .store(true, std::sync::atomic::Ordering::Relaxed);

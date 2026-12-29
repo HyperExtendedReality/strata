@@ -43,7 +43,7 @@ use crate::runtime::{DllClass, classify_dll};
 use crate::stubs::UnimplementedPolicy;
 
 type Handle = *mut c_void;
-type ThreadProc = unsafe extern "system" fn(*mut c_void) -> u32;
+type ThreadProc = unsafe extern "win64" fn(*mut c_void) -> u32;
 type VoidThreadProc = unsafe extern "C" fn(*mut c_void);
 
 #[cfg(windows)]
@@ -888,7 +888,7 @@ fn detach_for_exit(main: &'static TitleModule, code: u32) {
     DETACH_COMPLETED.store(true, Ordering::Release);
 }
 
-unsafe extern "system" fn guest_main(param: *mut c_void) -> u32 {
+unsafe extern "win64" fn guest_main(param: *mut c_void) -> u32 {
     console_float_mode();
     // SAFETY: `param` is the leaked `&'static TitleModule` from `run`.
     let main = unsafe { &*(param as *const TitleModule) };
@@ -906,7 +906,7 @@ unsafe extern "system" fn guest_main(param: *mut c_void) -> u32 {
     // `PEB.ImageBaseAddress` names the title for `GetModuleHandle(NULL)`, and
     // an executable's entry point receives the PEB in `rcx`.
     let previous_base = unsafe { crate::loader::set_peb_image_base(main.image.base as usize) };
-    let entry: unsafe extern "system" fn(*mut c_void) -> u32 =
+    let entry: unsafe extern "win64" fn(*mut c_void) -> u32 =
         unsafe { std::mem::transmute(main.image.entry_point) };
     let code = unsafe { entry(crate::loader::current_peb()) };
     detach_for_exit(main, code);
@@ -1092,7 +1092,7 @@ fn title_exit(code: u32) -> ! {
         ));
     }
     if GUEST_MAIN_TID.load(Ordering::SeqCst) == 0 {
-        type ExitProcess = unsafe extern "system" fn(u32) -> !;
+        type ExitProcess = unsafe extern "win64" fn(u32) -> !;
         // SAFETY: the host export has this signature.
         let real: ExitProcess =
             unsafe { std::mem::transmute(host_fn!("kernel32.dll", "ExitProcess")) };
@@ -1113,7 +1113,7 @@ fn title_exit(code: u32) -> ! {
     unsafe { ExitThread(code) }
 }
 
-unsafe extern "system" fn hook_exit_process(code: u32) -> ! {
+unsafe extern "win64" fn hook_exit_process(code: u32) -> ! {
     title_exit(code)
 }
 
@@ -1153,12 +1153,12 @@ unsafe extern "C" fn hook_invalid_parameter_noreturn() -> ! {
     )
 }
 
-unsafe extern "system" fn hook_terminate_process(process: Handle, code: u32) -> i32 {
+unsafe extern "win64" fn hook_terminate_process(process: Handle, code: u32) -> i32 {
     // `GetCurrentProcess()` is the pseudo handle -1; a real handle can name
     // this process too.
     let own = process as isize == -1 || {
-        type GetProcessId = unsafe extern "system" fn(Handle) -> u32;
-        type GetCurrentProcessId = unsafe extern "system" fn() -> u32;
+        type GetProcessId = unsafe extern "win64" fn(Handle) -> u32;
+        type GetCurrentProcessId = unsafe extern "win64" fn() -> u32;
         // SAFETY: host exports with these signatures; `process` is only queried.
         unsafe {
             let pid: GetProcessId = std::mem::transmute(host_fn!("kernel32.dll", "GetProcessId"));
@@ -1175,7 +1175,7 @@ unsafe extern "system" fn hook_terminate_process(process: Handle, code: u32) -> 
             "title terminated its own process with code {code} (0x{code:08X}); caller stack:"
         ));
     }
-    type F = unsafe extern "system" fn(Handle, u32) -> i32;
+    type F = unsafe extern "win64" fn(Handle, u32) -> i32;
     // SAFETY: the host export has this signature.
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "TerminateProcess")) };
     unsafe { real(process, code) }
@@ -1233,7 +1233,7 @@ fn console_float_mode() {
     }
 }
 
-unsafe extern "system" fn thread_trampoline(p: *mut c_void) -> u32 {
+unsafe extern "win64" fn thread_trampoline(p: *mut c_void) -> u32 {
     // SAFETY: `p` is a `Box<Start>` made by `boxed_start`.
     let start = unsafe { Box::from_raw(p as *mut Start) };
     console_float_mode();
@@ -1257,7 +1257,7 @@ unsafe extern "C" fn void_trampoline(p: *mut c_void) {
     unsafe { thread_trampoline(p) };
 }
 
-unsafe extern "system" fn hook_create_thread(
+unsafe extern "win64" fn hook_create_thread(
     sa: *mut c_void,
     stack: usize,
     start: Option<ThreadProc>,
@@ -1399,15 +1399,15 @@ fn load_library_for_title(raw: &str, flags: u32) -> Option<Handle> {
     }
 }
 
-unsafe extern "system" fn hook_load_library_w(name: *const u16) -> Handle {
+unsafe extern "win64" fn hook_load_library_w(name: *const u16) -> Handle {
     unsafe { hook_load_library_ex_w(name, std::ptr::null_mut(), 0) }
 }
 
-unsafe extern "system" fn hook_load_library_a(name: *const i8) -> Handle {
+unsafe extern "win64" fn hook_load_library_a(name: *const i8) -> Handle {
     unsafe { hook_load_library_ex_a(name, std::ptr::null_mut(), 0) }
 }
 
-unsafe extern "system" fn hook_load_library_ex_w(
+unsafe extern "win64" fn hook_load_library_ex_w(
     name: *const u16,
     file: Handle,
     flags: u32,
@@ -1415,13 +1415,13 @@ unsafe extern "system" fn hook_load_library_ex_w(
     if let Some(h) = unsafe { wide_str(name) }.and_then(|n| load_library_for_title(&n, flags)) {
         return h;
     }
-    type F = unsafe extern "system" fn(*const u16, Handle, u32) -> Handle;
+    type F = unsafe extern "win64" fn(*const u16, Handle, u32) -> Handle;
     // SAFETY: the host export has this signature.
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "LoadLibraryExW")) };
     unsafe { real(name, file, flags) }
 }
 
-unsafe extern "system" fn hook_load_library_ex_a(
+unsafe extern "win64" fn hook_load_library_ex_a(
     name: *const i8,
     file: Handle,
     flags: u32,
@@ -1429,17 +1429,17 @@ unsafe extern "system" fn hook_load_library_ex_a(
     if let Some(h) = unsafe { ansi_str(name) }.and_then(|n| load_library_for_title(&n, flags)) {
         return h;
     }
-    type F = unsafe extern "system" fn(*const i8, Handle, u32) -> Handle;
+    type F = unsafe extern "win64" fn(*const i8, Handle, u32) -> Handle;
     // SAFETY: the host export has this signature.
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "LoadLibraryExA")) };
     unsafe { real(name, file, flags) }
 }
 
-unsafe extern "system" fn hook_load_packaged_library(name: *const u16, _reserved: u32) -> Handle {
+unsafe extern "win64" fn hook_load_packaged_library(name: *const u16, _reserved: u32) -> Handle {
     unsafe { hook_load_library_ex_w(name, std::ptr::null_mut(), 0) }
 }
 
-unsafe extern "system" fn hook_get_proc_address(module: Handle, name: *const i8) -> usize {
+unsafe extern "win64" fn hook_get_proc_address(module: Handle, name: *const i8) -> usize {
     let func = if (name as usize) >> 16 == 0 {
         format!("ordinal#{}", name as usize)
     } else {
@@ -1484,14 +1484,14 @@ unsafe extern "system" fn hook_get_proc_address(module: Handle, name: *const i8)
             return addr;
         }
     }
-    type F = unsafe extern "system" fn(Handle, *const i8) -> usize;
+    type F = unsafe extern "win64" fn(Handle, *const i8) -> usize;
     // SAFETY: the host export has this signature.
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "GetProcAddress")) };
     unsafe { real(module, name) }
 }
 
 fn host_module_name(module: Handle) -> Option<String> {
-    type F = unsafe extern "system" fn(Handle, *mut u16, u32) -> u32;
+    type F = unsafe extern "win64" fn(Handle, *mut u16, u32) -> u32;
     // SAFETY: the host export has this signature; `buf` holds 260 units.
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "GetModuleFileNameW")) };
     let mut buf = [0u16; 260];
@@ -1514,21 +1514,21 @@ fn module_handle_for_title(name: Option<String>) -> Option<Handle> {
     None
 }
 
-unsafe extern "system" fn hook_get_module_handle_w(name: *const u16) -> Handle {
+unsafe extern "win64" fn hook_get_module_handle_w(name: *const u16) -> Handle {
     if let Some(h) = module_handle_for_title(unsafe { wide_str(name) }) {
         return h;
     }
-    type F = unsafe extern "system" fn(*const u16) -> Handle;
+    type F = unsafe extern "win64" fn(*const u16) -> Handle;
     // SAFETY: the host export has this signature.
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "GetModuleHandleW")) };
     unsafe { real(name) }
 }
 
-unsafe extern "system" fn hook_get_module_handle_a(name: *const i8) -> Handle {
+unsafe extern "win64" fn hook_get_module_handle_a(name: *const i8) -> Handle {
     if let Some(h) = module_handle_for_title(unsafe { ansi_str(name) }) {
         return h;
     }
-    type F = unsafe extern "system" fn(*const i8) -> Handle;
+    type F = unsafe extern "win64" fn(*const i8) -> Handle;
     // SAFETY: the host export has this signature.
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "GetModuleHandleA")) };
     unsafe { real(name) }
@@ -1562,7 +1562,7 @@ unsafe fn module_handle_ex_for_title(
     }
 }
 
-unsafe extern "system" fn hook_get_module_handle_ex_w(
+unsafe extern "win64" fn hook_get_module_handle_ex_w(
     flags: u32,
     name: *const u16,
     out: *mut Handle,
@@ -1575,13 +1575,13 @@ unsafe extern "system" fn hook_get_module_handle_ex_w(
     if unsafe { module_handle_ex_for_title(flags, text, name as usize, out) } {
         return 1;
     }
-    type F = unsafe extern "system" fn(u32, *const u16, *mut Handle) -> i32;
+    type F = unsafe extern "win64" fn(u32, *const u16, *mut Handle) -> i32;
     // SAFETY: the host export has this signature.
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "GetModuleHandleExW")) };
     unsafe { real(flags, name, out) }
 }
 
-unsafe extern "system" fn hook_get_module_handle_ex_a(
+unsafe extern "win64" fn hook_get_module_handle_ex_a(
     flags: u32,
     name: *const i8,
     out: *mut Handle,
@@ -1594,7 +1594,7 @@ unsafe extern "system" fn hook_get_module_handle_ex_a(
     if unsafe { module_handle_ex_for_title(flags, text, name as usize, out) } {
         return 1;
     }
-    type F = unsafe extern "system" fn(u32, *const i8, *mut Handle) -> i32;
+    type F = unsafe extern "win64" fn(u32, *const i8, *mut Handle) -> i32;
     // SAFETY: the host export has this signature.
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "GetModuleHandleExA")) };
     unsafe { real(flags, name, out) }
@@ -1634,7 +1634,7 @@ unsafe fn write_name<T: Copy + Default>(text: &[T], buf: *mut T, size: u32) -> u
     n as u32
 }
 
-unsafe extern "system" fn hook_get_module_file_name_w(
+unsafe extern "win64" fn hook_get_module_file_name_w(
     module: Handle,
     buf: *mut u16,
     size: u32,
@@ -1643,13 +1643,13 @@ unsafe extern "system" fn hook_get_module_file_name_w(
         let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
         return unsafe { write_name(&wide, buf, size) };
     }
-    type F = unsafe extern "system" fn(Handle, *mut u16, u32) -> u32;
+    type F = unsafe extern "win64" fn(Handle, *mut u16, u32) -> u32;
     // SAFETY: the host export has this signature.
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "GetModuleFileNameW")) };
     unsafe { real(module, buf, size) }
 }
 
-unsafe extern "system" fn hook_get_module_file_name_a(
+unsafe extern "win64" fn hook_get_module_file_name_a(
     module: Handle,
     buf: *mut i8,
     size: u32,
@@ -1658,13 +1658,13 @@ unsafe extern "system" fn hook_get_module_file_name_a(
         let text: Vec<i8> = path.to_string_lossy().bytes().map(|b| b as i8).collect();
         return unsafe { write_name(&text, buf, size) };
     }
-    type F = unsafe extern "system" fn(Handle, *mut i8, u32) -> u32;
+    type F = unsafe extern "win64" fn(Handle, *mut i8, u32) -> u32;
     // SAFETY: the host export has this signature.
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "GetModuleFileNameA")) };
     unsafe { real(module, buf, size) }
 }
 
-unsafe extern "system" fn hook_free_library(module: Handle) -> i32 {
+unsafe extern "win64" fn hook_free_library(module: Handle) -> i32 {
     if crate::hooks::pseudo_dll(module as usize).is_some() {
         return 1;
     }
@@ -1678,7 +1678,7 @@ unsafe extern "system" fn hook_free_library(module: Handle) -> i32 {
         unsafe { SetLastError(ERROR_MOD_NOT_FOUND) };
         return 0;
     }
-    type F = unsafe extern "system" fn(Handle) -> i32;
+    type F = unsafe extern "win64" fn(Handle) -> i32;
     // SAFETY: the host export has this signature.
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "FreeLibrary")) };
     unsafe { real(module) }
@@ -1962,7 +1962,7 @@ mod tests {
     fn offline_dynamic_resolution_guards_real_and_delay_loaded_handles() {
         crate::netoff::OFFLINE_HERE.with(|v| v.set(Some(true)));
         // Obtain a real handle directly, as may happen through another host API.
-        type Load = unsafe extern "system" fn(*const i8) -> Handle;
+        type Load = unsafe extern "win64" fn(*const i8) -> Handle;
         let load: Load = unsafe {
             std::mem::transmute(crate::loader::host_export("kernel32.dll", "LoadLibraryA"))
         };
@@ -2009,7 +2009,7 @@ mod tests {
 
     #[test]
     fn thread_hook_runs_the_routine_and_returns_its_code() {
-        unsafe extern "system" fn routine(p: *mut c_void) -> u32 {
+        unsafe extern "win64" fn routine(p: *mut c_void) -> u32 {
             p as u32 + 1
         }
         let mut tid = 0;
@@ -2114,7 +2114,7 @@ mod tests {
         let probe = |h: Handle| {
             let p = unsafe { hook_get_proc_address(h, c"Probe".as_ptr()) };
             assert_ne!(p, 0);
-            let f: unsafe extern "system" fn() -> u32 = unsafe { std::mem::transmute(p) };
+            let f: unsafe extern "win64" fn() -> u32 = unsafe { std::mem::transmute(p) };
             unsafe { f() }
         };
 

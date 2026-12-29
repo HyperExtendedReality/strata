@@ -71,12 +71,14 @@ pub const COMPRESSION_ZLIB_BCPACK: u8 = 0x91;
 /// - `STRATA_DSTORAGE_RETRIES`: retry count on transient I/O errors (default 2)
 /// - `STRATA_DSTORAGE_STAGING_MB`: staging buffer budget in MiB (default 64)
 /// - `STRATA_DSTORAGE_FILE_READS`: optional cap on concurrent archive file reads
+/// - `STRATA_DSTORAGE_DRAW_THROTTLE`: throttle background decode workers during active draw submission (default on)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirectStorageTuning {
     pub half_concurrency: bool,
     pub retries: u32,
     pub staging_mb: u32,
     pub max_concurrent_file_reads: Option<usize>,
+    pub draw_throttle: bool,
 }
 
 impl Default for DirectStorageTuning {
@@ -86,6 +88,7 @@ impl Default for DirectStorageTuning {
             retries: 2,
             staging_mb: 64,
             max_concurrent_file_reads: None,
+            draw_throttle: true,
         }
     }
 }
@@ -114,11 +117,20 @@ impl DirectStorageTuning {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&n| n > 0);
+        let draw_throttle = !crate::envx::var("STRATA_DSTORAGE_DRAW_THROTTLE")
+            .map(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "no" | "off"
+                )
+            })
+            .unwrap_or(false);
         Self {
             half_concurrency,
             retries,
             staging_mb,
             max_concurrent_file_reads,
+            draw_throttle,
         }
     }
 
@@ -200,7 +212,7 @@ fn format_iid(iid: &[u8; 16]) -> String {
     )
 }
 
-unsafe extern "system" fn qi(this: *mut c_void, riid: *const c_void, out: *mut *mut c_void) -> i32 {
+unsafe extern "win64" fn qi(this: *mut c_void, riid: *const c_void, out: *mut *mut c_void) -> i32 {
     if out.is_null() || riid.is_null() {
         return E_INVALIDARG;
     }
@@ -223,7 +235,7 @@ unsafe extern "system" fn qi(this: *mut c_void, riid: *const c_void, out: *mut *
 
 /// A vtable slot past the ones implemented for the public PC layout: an
 /// unknown ABI variant (e.g. a console-only method) lands here.
-unsafe extern "system" fn unknown_slot<const IFACE: u8, const SLOT: usize>(
+unsafe extern "win64" fn unknown_slot<const IFACE: u8, const SLOT: usize>(
     _this: *mut c_void,
 ) -> i32 {
     let iface = match IFACE {
@@ -245,14 +257,14 @@ macro_rules! guarded_vtable {
     };
 }
 
-unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn add_ref(this: *mut c_void) -> u32 {
     unsafe { &*(this as *const Com<()>) }
         .refs
         .fetch_add(1, Ordering::Relaxed)
         + 1
 }
 
-unsafe extern "system" fn release<T>(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn release<T>(this: *mut c_void) -> u32 {
     let prev = unsafe { &*(this as *const Com<()>) }
         .refs
         .fetch_sub(1, Ordering::Release);
@@ -269,9 +281,9 @@ unsafe extern "system" fn release<T>(this: *mut c_void) -> u32 {
 // Decompression
 // ============================================================================
 
-type CreateCodecFn = unsafe extern "system" fn(u32, u32, *const [u8; 16], *mut *mut c_void) -> i32;
+type CreateCodecFn = unsafe extern "win64" fn(u32, u32, *const [u8; 16], *mut *mut c_void) -> i32;
 type DecompressFn =
-    unsafe extern "system" fn(*mut c_void, *const u8, usize, *mut u8, usize, *mut usize) -> i32;
+    unsafe extern "win64" fn(*mut c_void, *const u8, usize, *mut u8, usize, *mut usize) -> i32;
 
 /// `IID_IDStorageCompressionCodec` (dstorage.h).
 const IID_COMPRESSION_CODEC: [u8; 16] = [
@@ -495,6 +507,9 @@ fn read_with_retries(file: &File, offset: u64, size: u32) -> Result<Vec<u8>, i32
 }
 
 fn file_read(f: &FileInner, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
+    let gate = shared_file_read_gate();
+    let _permit = gate.acquire();
+    let began = Instant::now();
     let checked_out = {
         let mut guard = f.readers.lock().unwrap_or_else(|e| e.into_inner());
         let Some(pool) = guard.as_mut() else {
@@ -506,7 +521,7 @@ fn file_read(f: &FileInner, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
         Some(handle) => Some(handle),
         None => File::open(&f.path).ok(),
     };
-    if let Some(handle) = handle {
+    let result = if let Some(handle) = handle {
         let result = read_with_retries(&handle, offset, size);
         let mut guard = f.readers.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pool) = guard.as_mut()
@@ -514,18 +529,23 @@ fn file_read(f: &FileInner, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
         {
             pool.push(handle);
         }
-        return result;
-    }
-    // Fallback when the underlying path was renamed/unlinked after OpenFile:
-    // serialize against the original open handle.
-    let guard = f.file.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(file) = guard.as_ref() else {
-        return Err(E_HANDLE);
+        result
+    } else {
+        // Fallback when the underlying path was renamed/unlinked after OpenFile:
+        // serialize against the original open handle.
+        let guard = f.file.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(file) = guard.as_ref() else {
+            return Err(E_HANDLE);
+        };
+        read_with_retries(file, offset, size)
     };
-    read_with_retries(file, offset, size)
+    let elapsed_us = began.elapsed().as_micros().min(u64::MAX as u128) as u64;
+    let free_ram = LAST_FREE_RAM.load(Ordering::Relaxed);
+    gate.record_read(elapsed_us, size as usize, result.is_ok(), free_ram);
+    result
 }
 
-unsafe extern "system" fn file_close(this: *mut c_void) {
+unsafe extern "win64" fn file_close(this: *mut c_void) {
     let inner = &unsafe { com::<Arc<FileInner>>(this) }.inner;
     *inner.readers.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *inner.file.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -533,7 +553,7 @@ unsafe extern "system" fn file_close(this: *mut c_void) {
 
 /// `GetFileInformation(BY_HANDLE_FILE_INFORMATION*)`: attributes, times,
 /// volume serial, size (high/low), links, index (high/low).
-unsafe extern "system" fn file_get_information(this: *mut c_void, out: *mut [u32; 13]) -> i32 {
+unsafe extern "win64" fn file_get_information(this: *mut c_void, out: *mut [u32; 13]) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -607,7 +627,7 @@ impl StatusInner {
     }
 }
 
-unsafe extern "system" fn status_is_complete(this: *mut c_void, index: u32) -> u8 {
+unsafe extern "win64" fn status_is_complete(this: *mut c_void, index: u32) -> u8 {
     let s = &unsafe { com::<Arc<StatusInner>>(this) }.inner;
     let pending = s
         .entries
@@ -620,7 +640,7 @@ unsafe extern "system" fn status_is_complete(this: *mut c_void, index: u32) -> u
     u8::from(!pending)
 }
 
-unsafe extern "system" fn status_get_hresult(this: *mut c_void, index: u32) -> i32 {
+unsafe extern "win64" fn status_get_hresult(this: *mut c_void, index: u32) -> i32 {
     let s = &unsafe { com::<Arc<StatusInner>>(this) }.inner;
     let hr = s
         .entries
@@ -1196,6 +1216,47 @@ struct Lane {
     closed: bool,
 }
 
+/// Nesting depth of active GPU draw/submission phases. While non-zero,
+/// background (non-urgent, non-awaited) DirectStorage decode workers are
+/// capped so burst decompression does not starve title/render threads.
+static DRAW_ACTIVE_DEPTH: AtomicU32 = AtomicU32::new(0);
+
+/// Marks the start of an active GPU draw/submission phase.
+pub fn enter_draw_phase() {
+    DRAW_ACTIVE_DEPTH.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Marks the end of an active GPU draw/submission phase and wakes any
+/// throttled background decode workers when the outermost phase exits.
+pub fn leave_draw_phase() {
+    if DRAW_ACTIVE_DEPTH.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if let Some(sched) = SCHEDULER_CELL.get() {
+            sched.work.notify_all();
+        }
+    }
+}
+
+/// Returns whether a GPU draw/submission phase is currently active.
+pub fn is_drawing_frame() -> bool {
+    DRAW_ACTIVE_DEPTH.load(Ordering::Acquire) > 0
+}
+
+/// RAII guard for [`enter_draw_phase`] / [`leave_draw_phase`].
+pub struct DrawPhaseGuard;
+
+impl DrawPhaseGuard {
+    pub fn enter() -> Self {
+        enter_draw_phase();
+        Self
+    }
+}
+
+impl Drop for DrawPhaseGuard {
+    fn drop(&mut self) {
+        leave_draw_phase();
+    }
+}
+
 struct Lanes {
     lanes: HashMap<u64, Lane>,
     next_id: u64,
@@ -1207,6 +1268,10 @@ struct Lanes {
     now: u64,
     /// Reads started, per class.
     turns: [u64; 3],
+    /// Currently executing worker jobs.
+    active_workers: usize,
+    /// Max concurrent background (non-urgent, non-awaited) workers during draw phase.
+    draw_worker_cap: usize,
 }
 
 struct Scheduler {
@@ -1347,7 +1412,14 @@ impl Lanes {
     }
 
     fn start(&mut self) -> Option<Job> {
-        let eligible = |l: &Lane| !l.reads.is_empty() && !l.front_blocked_by_overlap();
+        let throttle_bg = DirectStorageTuning::cached().draw_throttle
+            && is_drawing_frame()
+            && self.active_workers >= self.draw_worker_cap;
+        let eligible = |l: &Lane| {
+            !l.reads.is_empty()
+                && !l.front_blocked_by_overlap()
+                && (!throttle_bg || l.class == 0 || l.awaited())
+        };
         let (_, class) = self
             .lanes
             .values()
@@ -1382,6 +1454,7 @@ impl Lanes {
         let size = read.req.size_weight();
         lane.started(size);
         self.turns[class] += 1;
+        self.active_workers += 1;
         lane.running.insert(read.seq, read.dest_overlap);
         self.staged += read.staging;
         self.now = self.clock[class];
@@ -1403,6 +1476,7 @@ impl Lanes {
         hr: i32,
         deferred: &mut Vec<BarrierOp>,
     ) {
+        self.active_workers = self.active_workers.saturating_sub(1);
         self.staged = self.staged.saturating_sub(staging);
         if let Some(lane) = self.lanes.get_mut(&lane_id) {
             lane.running.remove(&seq);
@@ -1514,11 +1588,14 @@ fn pool_worker_count() -> usize {
     DirectStorageTuning::cached().effective_workers(base)
 }
 
+static SCHEDULER_CELL: OnceLock<Scheduler> = OnceLock::new();
+
 fn scheduler() -> &'static Scheduler {
-    static SCHEDULER: OnceLock<Scheduler> = OnceLock::new();
     static STARTED: Once = Once::new();
-    let sched = SCHEDULER.get_or_init(|| {
+    let sched = SCHEDULER_CELL.get_or_init(|| {
         let staging = (u64::from(DirectStorageTuning::cached().staging_mb)) << 20;
+        let workers = pool_worker_count();
+        let draw_worker_cap = if workers <= 2 { 1 } else { 2 };
         Scheduler {
             lanes: Mutex::new(Lanes {
                 lanes: HashMap::new(),
@@ -1530,6 +1607,8 @@ fn scheduler() -> &'static Scheduler {
                 clock: [0; 3],
                 now: 0,
                 turns: [0; 3],
+                active_workers: 0,
+                draw_worker_cap,
             }),
             work: Condvar::new(),
             finished: Condvar::new(),
@@ -1833,10 +1912,15 @@ fn blocks_kept(most: usize, free: u64) -> usize {
     part.clamp(most / 16, most)
 }
 
+/// Last free physical RAM reported by the present loop (`u64::MAX` until known).
+static LAST_FREE_RAM: AtomicU64 = AtomicU64::new(u64::MAX);
+
 /// The decoded blocks give way when the PC runs short of memory (`free` bytes
 /// left): they only save reading and unpacking a block again. Freed on a thread
 /// of their own, the caller being the title's present.
 pub(crate) fn blocks_follow_memory(free: u64) {
+    LAST_FREE_RAM.store(free, Ordering::Relaxed);
+    shared_file_read_gate().on_memory_pressure(free);
     let cache = shared_block_cache();
     let keep = blocks_kept(cache.each, free);
     let mut over = 0;
@@ -2074,7 +2158,7 @@ fn land_request(destination: Destination, out: &[u8]) -> i32 {
 unsafe fn release_com(p: *mut c_void) {
     unsafe {
         let vt = *(p as *const *const Slot);
-        let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute((*vt.add(2)).0);
+        let f: unsafe extern "win64" fn(*mut c_void) -> u32 = std::mem::transmute((*vt.add(2)).0);
         f(p);
     }
 }
@@ -2082,7 +2166,7 @@ unsafe fn release_com(p: *mut c_void) {
 unsafe fn add_ref_com(p: *mut c_void) {
     unsafe {
         let vt = *(p as *const *const Slot);
-        let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute((*vt.add(1)).0);
+        let f: unsafe extern "win64" fn(*mut c_void) -> u32 = std::mem::transmute((*vt.add(1)).0);
         f(p);
     }
 }
@@ -2180,7 +2264,7 @@ unsafe fn destination(r: &Request) -> Result<Destination, i32> {
     })
 }
 
-unsafe extern "system" fn q_enqueue_request(this: *mut c_void, req: *const Request) {
+unsafe extern "win64" fn q_enqueue_request(this: *mut c_void, req: *const Request) {
     let q = queue(this);
     if req.is_null() {
         q.batch
@@ -2283,7 +2367,7 @@ fn push_request(
 
 /// `RetrieveErrorRecord(DSTORAGE_ERROR_RECORD*)`: zeroes the `0x290`-byte
 /// error record and sets `FirstFailure.CommandType = 0xFFFF_FFFF` (none).
-unsafe extern "system" fn q_retrieve_error_record(_this: *mut c_void, out: *mut u32) {
+unsafe extern "win64" fn q_retrieve_error_record(_this: *mut c_void, out: *mut u32) {
     if !out.is_null() {
         const DSTORAGE_ERROR_RECORD_BYTES: usize = 0x290;
         // SAFETY: caller provides a writable `DSTORAGE_ERROR_RECORD` buffer.
@@ -2295,7 +2379,7 @@ unsafe extern "system" fn q_retrieve_error_record(_this: *mut c_void, out: *mut 
     }
 }
 
-unsafe extern "system" fn q_enqueue_status(this: *mut c_void, status: *mut c_void, index: u32) {
+unsafe extern "win64" fn q_enqueue_status(this: *mut c_void, status: *mut c_void, index: u32) {
     if status.is_null() {
         return;
     }
@@ -2313,7 +2397,7 @@ unsafe extern "system" fn q_enqueue_status(this: *mut c_void, status: *mut c_voi
         .push(Op::Status(Arc::clone(&s.inner), index));
 }
 
-unsafe extern "system" fn q_enqueue_signal(this: *mut c_void, fence: *mut c_void, value: u64) {
+unsafe extern "win64" fn q_enqueue_signal(this: *mut c_void, fence: *mut c_void, value: u64) {
     if fence.is_null() {
         return;
     }
@@ -2325,7 +2409,7 @@ unsafe extern "system" fn q_enqueue_signal(this: *mut c_void, fence: *mut c_void
         .push(Op::Signal(FenceRef(fence as usize), value));
 }
 
-unsafe extern "system" fn q_enqueue_set_event(this: *mut c_void, event: *mut c_void) {
+unsafe extern "win64" fn q_enqueue_set_event(this: *mut c_void, event: *mut c_void) {
     queue(this)
         .batch
         .lock()
@@ -2333,7 +2417,7 @@ unsafe extern "system" fn q_enqueue_set_event(this: *mut c_void, event: *mut c_v
         .push(Op::Event(event as usize));
 }
 
-unsafe extern "system" fn q_submit(this: *mut c_void) {
+unsafe extern "win64" fn q_submit(this: *mut c_void) {
     let q = queue(this);
     let mut batch = q.batch.lock().unwrap_or_else(|e| e.into_inner());
     if batch.is_empty() {
@@ -2477,7 +2561,7 @@ fn pfn_aliases_with(
     ranges
 }
 
-unsafe extern "system" fn q_cancel(this: *mut c_void, mask: u64, value: u64) {
+unsafe extern "win64" fn q_cancel(this: *mut c_void, mask: u64, value: u64) {
     queue(this)
         .requests
         .lock()
@@ -2493,7 +2577,7 @@ unsafe extern "system" fn q_cancel(this: *mut c_void, mask: u64, value: u64) {
         });
 }
 
-unsafe extern "system" fn q_close(this: *mut c_void) {
+unsafe extern "win64" fn q_close(this: *mut c_void) {
     let q = queue(this);
     let ops = std::mem::take(&mut *q.batch.lock().unwrap_or_else(|e| e.into_inner()));
     let was_closed = q.closed.swap(true, Ordering::AcqRel);
@@ -2506,12 +2590,12 @@ unsafe extern "system" fn q_close(this: *mut c_void) {
     }
 }
 
-unsafe extern "system" fn q_get_error_event(_this: *mut c_void) -> *mut c_void {
+unsafe extern "win64" fn q_get_error_event(_this: *mut c_void) -> *mut c_void {
     std::ptr::null_mut()
 }
 
 /// `Query(DSTORAGE_QUEUE_INFO*)`: the desc, empty slots, auto-submit count.
-unsafe extern "system" fn q_query(this: *mut c_void, out: *mut u8) {
+unsafe extern "win64" fn q_query(this: *mut c_void, out: *mut u8) {
     if out.is_null() {
         return;
     }
@@ -2564,7 +2648,7 @@ pub struct FactoryInner {
 
 pub type DStorageFactory = Com<FactoryInner>;
 
-unsafe extern "system" fn f_create_queue(
+unsafe extern "win64" fn f_create_queue(
     _this: *mut c_void,
     desc: *const [u64; 4],
     riid: *const c_void,
@@ -2632,7 +2716,7 @@ fn wide(p: *const u16) -> String {
     }
 }
 
-unsafe extern "system" fn f_open_file(
+unsafe extern "win64" fn f_open_file(
     this: *mut c_void,
     path: *const u16,
     riid: *const c_void,
@@ -2691,7 +2775,7 @@ unsafe fn open_file_as(
     }
 }
 
-unsafe extern "system" fn f_create_status_array(
+unsafe extern "win64" fn f_create_status_array(
     _this: *mut c_void,
     capacity: u32,
     _name: *const u8,
@@ -2721,9 +2805,9 @@ unsafe fn create_status_array_as(
     S_OK
 }
 
-unsafe extern "system" fn f_void(_this: *mut c_void, _x: u32) {}
+unsafe extern "win64" fn f_void(_this: *mut c_void, _x: u32) {}
 
-unsafe extern "system" fn f_ok(_this: *mut c_void, _x: u32) -> i32 {
+unsafe extern "win64" fn f_ok(_this: *mut c_void, _x: u32) -> i32 {
     S_OK
 }
 
@@ -2764,7 +2848,7 @@ impl Com<FactoryInner> {
 ///
 /// # Safety
 /// `riid` is null or points at an IID; `out` is null or writable.
-pub unsafe extern "system" fn get_factory(riid: *const c_void, out: *mut *mut c_void) -> i32 {
+pub unsafe extern "win64" fn get_factory(riid: *const c_void, out: *mut *mut c_void) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -2778,10 +2862,33 @@ pub unsafe extern "system" fn get_factory(riid: *const c_void, out: *mut *mut c_
 
 pub mod xs;
 
-/// Optional concurrency limiter for DirectStorage archive file reads.
+const DEFAULT_ADAPTIVE_FILE_READS: usize = 8;
+const READ_STRESS_SINGLE_US: u64 = 25_000;
+const READ_STRESS_EWMA_US: u64 = 15_000;
+const READ_HEALTHY_SINGLE_US: u64 = 6_000;
+const READ_HEALTHY_EWMA_US: u64 = 8_000;
+const READ_SLOW_MIB_S: u64 = 80;
+const READ_HEALTHY_STREAK_FOR_RAMP: u32 = 32;
+const RAM_PRESSURE_LOW_BYTES: u64 = 4 << 30;
+const RAM_PRESSURE_CRITICAL_BYTES: u64 = 2 << 30;
+
+struct FileReadGateState {
+    in_flight: usize,
+    limit: usize,
+    max_limit: usize,
+    adaptive: bool,
+    ewma_us: u64,
+    ewma_mib_s: u64,
+    healthy_streak: u32,
+}
+
+/// Concurrency limiter for DirectStorage archive file reads.
+///
+/// Supports both fixed caps (`FileReadGate::new`) and dynamic latency /
+/// throughput / memory-pressure AIMD throttling (`FileReadGate::adaptive`).
 pub struct FileReadGate {
-    limit: Option<usize>,
-    in_flight: Mutex<usize>,
+    enabled: bool,
+    state: Mutex<FileReadGateState>,
     cv: Condvar,
 }
 
@@ -2792,46 +2899,173 @@ pub struct FileReadPermit<'a> {
 impl Drop for FileReadPermit<'_> {
     fn drop(&mut self) {
         if let Some(gate) = self.gate {
-            let mut n = gate.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-            *n = n.saturating_sub(1);
+            let mut st = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.in_flight = st.in_flight.saturating_sub(1);
             gate.cv.notify_one();
         }
     }
 }
 
+fn shared_file_read_gate() -> &'static FileReadGate {
+    static GATE: OnceLock<FileReadGate> = OnceLock::new();
+    GATE.get_or_init(|| {
+        let cap = DirectStorageTuning::cached()
+            .max_concurrent_file_reads
+            .unwrap_or(DEFAULT_ADAPTIVE_FILE_READS)
+            .max(1);
+        FileReadGate::adaptive(cap)
+    })
+}
+
+fn memory_pressure_cap(free_ram_bytes: u64, max_limit: usize) -> usize {
+    if free_ram_bytes < RAM_PRESSURE_CRITICAL_BYTES {
+        1
+    } else if free_ram_bytes < RAM_PRESSURE_LOW_BYTES {
+        2.min(max_limit)
+    } else {
+        max_limit
+    }
+}
+
 impl FileReadGate {
     pub fn new(limit: Option<usize>) -> Self {
+        let cap = limit.filter(|&n| n > 0);
         Self {
-            limit: limit.filter(|&n| n > 0),
-            in_flight: Mutex::new(0),
+            enabled: cap.is_some(),
+            state: Mutex::new(FileReadGateState {
+                in_flight: 0,
+                limit: cap.unwrap_or(0),
+                max_limit: cap.unwrap_or(0),
+                adaptive: false,
+                ewma_us: 0,
+                ewma_mib_s: 0,
+                healthy_streak: 0,
+            }),
             cv: Condvar::new(),
         }
     }
 
+    /// Creates an adaptive gate that starts at `max_limit` and dynamically
+    /// backs off on high disk read latency, low throughput, or low free RAM.
+    pub fn adaptive(max_limit: usize) -> Self {
+        let cap = max_limit.max(1);
+        Self {
+            enabled: true,
+            state: Mutex::new(FileReadGateState {
+                in_flight: 0,
+                limit: cap,
+                max_limit: cap,
+                adaptive: true,
+                ewma_us: 0,
+                ewma_mib_s: 0,
+                healthy_streak: 0,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Current dynamic concurrency limit (0 if disabled).
+    pub fn current_limit(&self) -> usize {
+        if !self.enabled {
+            return 0;
+        }
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).limit
+    }
+
     /// Acquires a permit, blocking if `limit` concurrent reads are already active.
     pub fn acquire(&self) -> FileReadPermit<'_> {
-        let Some(limit) = self.limit else {
+        if !self.enabled {
             return FileReadPermit { gate: None };
-        };
-        let mut n = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-        while *n >= limit {
-            n = self.cv.wait(n).unwrap_or_else(|e| e.into_inner());
         }
-        *n += 1;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.in_flight >= st.limit {
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.in_flight += 1;
         FileReadPermit { gate: Some(self) }
     }
 
     /// Non-blocking permit acquisition.
     pub fn try_acquire(&self) -> Option<FileReadPermit<'_>> {
-        let Some(limit) = self.limit else {
+        if !self.enabled {
             return Some(FileReadPermit { gate: None });
-        };
-        let mut n = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-        if *n >= limit {
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.in_flight >= st.limit {
             return None;
         }
-        *n += 1;
+        st.in_flight += 1;
         Some(FileReadPermit { gate: Some(self) })
+    }
+
+    /// Immediately trims concurrency when physical RAM runs low (paging active).
+    pub fn on_memory_pressure(&self, free_ram_bytes: u64) {
+        if !self.enabled {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.adaptive {
+            return;
+        }
+        let cap = memory_pressure_cap(free_ram_bytes, st.max_limit);
+        if st.limit > cap {
+            st.limit = cap;
+            st.healthy_streak = 0;
+        }
+    }
+
+    /// Updates adaptive concurrency from a completed archive read.
+    pub fn record_read(&self, elapsed_us: u64, bytes: usize, ok: bool, free_ram_bytes: u64) {
+        if !self.enabled {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.adaptive {
+            return;
+        }
+
+        st.ewma_us = if st.ewma_us == 0 {
+            elapsed_us
+        } else {
+            (st.ewma_us * 7 + elapsed_us) / 8
+        };
+
+        let mut slow_throughput = false;
+        if ok && bytes >= (64 << 10) && elapsed_us > 0 {
+            // bytes / us == MB/s; scale to MiB/s (~bytes * 1_000_000 / 1_048_576 / elapsed_us).
+            let mib_s = ((bytes as u128 * 1_000_000) / ((elapsed_us as u128) << 20)) as u64;
+            st.ewma_mib_s = if st.ewma_mib_s == 0 {
+                mib_s
+            } else {
+                (st.ewma_mib_s * 7 + mib_s) / 8
+            };
+            slow_throughput = mib_s < READ_SLOW_MIB_S && st.ewma_mib_s < READ_SLOW_MIB_S;
+        }
+
+        let ram_cap = memory_pressure_cap(free_ram_bytes, st.max_limit);
+        let stressed = !ok
+            || elapsed_us >= READ_STRESS_SINGLE_US
+            || st.ewma_us >= READ_STRESS_EWMA_US
+            || slow_throughput;
+
+        if stressed {
+            let next = if !ok { 1 } else { (st.limit / 2).max(1) };
+            st.limit = next.min(ram_cap);
+            st.healthy_streak = 0;
+        } else if st.limit > ram_cap {
+            st.limit = ram_cap;
+            st.healthy_streak = 0;
+        } else if elapsed_us <= READ_HEALTHY_SINGLE_US
+            && st.ewma_us <= READ_HEALTHY_EWMA_US
+            && st.limit < ram_cap
+        {
+            st.healthy_streak += 1;
+            if st.healthy_streak >= READ_HEALTHY_STREAK_FOR_RAMP {
+                st.limit = (st.limit + 1).min(ram_cap);
+                st.healthy_streak = 0;
+                self.cv.notify_one();
+            }
+        }
     }
 }
 
@@ -2902,6 +3136,8 @@ mod tests {
             clock: [0; 3],
             now: 0,
             turns: [0; 3],
+            active_workers: 0,
+            draw_worker_cap: 2,
         };
         let idle = Arc::new((Mutex::new(0), Condvar::new()));
         let bulk = (0..8)
@@ -2943,6 +3179,8 @@ mod tests {
                 clock: [0; 3],
                 now: 0,
                 turns: [0; 3],
+                active_workers: 0,
+                draw_worker_cap: 2,
             };
             let status = Arc::new(StatusInner::new(4).unwrap());
             let idle = Arc::new((Mutex::new(0), Condvar::new()));
@@ -2993,19 +3231,19 @@ mod tests {
         vfs.mount('G', &dir);
         let factory = DStorageFactory::new_boxed(vfs);
         unsafe {
-            let create_q: unsafe extern "system" fn(
+            let create_q: unsafe extern "win64" fn(
                 *mut c_void,
                 *const [u64; 4],
                 *const c_void,
                 *mut *mut c_void,
             ) -> i32 = f(factory, 3);
-            let open: unsafe extern "system" fn(
+            let open: unsafe extern "win64" fn(
                 *mut c_void,
                 *const u16,
                 *const c_void,
                 *mut *mut c_void,
             ) -> i32 = f(factory, 4);
-            let status: unsafe extern "system" fn(
+            let status: unsafe extern "win64" fn(
                 *mut c_void,
                 u32,
                 *const u8,
@@ -3057,12 +3295,12 @@ mod tests {
                 cancellation_tag: 0,
                 name: std::ptr::null(),
             };
-            let enq: unsafe extern "system" fn(*mut c_void, *const Request) = f(q, 3);
-            let enq_status: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = f(q, 4);
-            let submit: unsafe extern "system" fn(*mut c_void) = f(q, 6);
-            let cancel: unsafe extern "system" fn(*mut c_void, u64, u64) = f(q, 7);
-            let is_complete: unsafe extern "system" fn(*mut c_void, u32) -> u8 = f(st, 3);
-            let hr: unsafe extern "system" fn(*mut c_void, u32) -> i32 = f(st, 4);
+            let enq: unsafe extern "win64" fn(*mut c_void, *const Request) = f(q, 3);
+            let enq_status: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32) = f(q, 4);
+            let submit: unsafe extern "win64" fn(*mut c_void) = f(q, 6);
+            let cancel: unsafe extern "win64" fn(*mut c_void, u64, u64) = f(q, 7);
+            let is_complete: unsafe extern "win64" fn(*mut c_void, u32) -> u8 = f(st, 3);
+            let hr: unsafe extern "win64" fn(*mut c_void, u32) -> i32 = f(st, 4);
             enq(q, &r1);
             enq_status(q, st, 0);
             enq(q, &r2);
@@ -3339,9 +3577,9 @@ mod tests {
 
     #[test]
     fn query_interface_and_unknown_slots_are_explicit() {
-        type Qi = unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32;
-        type Guard = unsafe extern "system" fn(*mut c_void) -> i32;
-        type CreateStatus = unsafe extern "system" fn(
+        type Qi = unsafe extern "win64" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32;
+        type Guard = unsafe extern "win64" fn(*mut c_void) -> i32;
+        type CreateStatus = unsafe extern "win64" fn(
             *mut c_void,
             u32,
             *const u8,
@@ -3412,13 +3650,13 @@ mod tests {
     fn compressed_requests_without_a_size_fail_their_status() {
         let factory = DStorageFactory::new_boxed(Vfs::new());
         unsafe {
-            type CreateQ = unsafe extern "system" fn(
+            type CreateQ = unsafe extern "win64" fn(
                 *mut c_void,
                 *const [u64; 4],
                 *const c_void,
                 *mut *mut c_void,
             ) -> i32;
-            type CreateStatus = unsafe extern "system" fn(
+            type CreateStatus = unsafe extern "win64" fn(
                 *mut c_void,
                 u32,
                 *const u8,
@@ -3473,10 +3711,10 @@ mod tests {
                 cancellation_tag: 0,
                 name: std::ptr::null(),
             };
-            let enq: unsafe extern "system" fn(*mut c_void, *const Request) = f(q, 3);
-            let enq_status: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = f(q, 4);
-            let submit: unsafe extern "system" fn(*mut c_void) = f(q, 6);
-            let hr: unsafe extern "system" fn(*mut c_void, u32) -> i32 = f(st, 4);
+            let enq: unsafe extern "win64" fn(*mut c_void, *const Request) = f(q, 3);
+            let enq_status: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32) = f(q, 4);
+            let submit: unsafe extern "win64" fn(*mut c_void) = f(q, 6);
+            let hr: unsafe extern "win64" fn(*mut c_void, u32) -> i32 = f(st, 4);
             enq(q, &r);
             enq_status(q, st, 0);
             // A GDeflate request without the codec reports E_NOTIMPL, in order.
@@ -3675,6 +3913,110 @@ mod tests {
 
         let unlimited = FileReadGate::new(None);
         assert!(unlimited.try_acquire().is_some());
+    }
+
+    #[test]
+    fn draw_phase_throttles_background_lanes_but_allows_urgent() {
+        let mut lanes = Lanes {
+            lanes: HashMap::new(),
+            next_id: 1,
+            next_seq: 1,
+            staged: 0,
+            staging: 64 << 20,
+            starved: false,
+            clock: [0; 3],
+            now: 0,
+            turns: [0; 3],
+            active_workers: 2,
+            draw_worker_cap: 2,
+        };
+        let mut bg = Lane::new(2);
+        bg.reads.push_back(QueuedRead {
+            seq: 1,
+            submitted: Instant::now(),
+            req: RequestData {
+                source: Source::Memory(0, 64),
+                format: COMPRESSION_NONE,
+                uncompressed: 64,
+                intermediate: 0,
+                destination: Destination::Memory(0x1000, 64),
+                cancellation: Arc::new(RequestCancellation {
+                    cancelled: AtomicBool::new(false),
+                    tag: 0,
+                    dest: Mutex::new(Vec::new()),
+                }),
+            },
+            staging: 64,
+            dest_overlap: DestOverlap::Range(0x1000, 0x1040),
+        });
+        lanes.lanes.insert(1, bg);
+
+        {
+            let _guard = DrawPhaseGuard::enter();
+            assert!(is_drawing_frame());
+            // Background class-2 lane is throttled when active_workers >= draw_worker_cap.
+            assert!(lanes.start().is_none());
+
+            // Urgent class-0 lane still dispatches immediately during draw phase.
+            let mut urgent = Lane::new(0);
+            urgent.reads.push_back(QueuedRead {
+                seq: 2,
+                submitted: Instant::now(),
+                req: RequestData {
+                    source: Source::Memory(0, 64),
+                    format: COMPRESSION_NONE,
+                    uncompressed: 64,
+                    intermediate: 0,
+                    destination: Destination::Memory(0x2000, 64),
+                    cancellation: Arc::new(RequestCancellation {
+                        cancelled: AtomicBool::new(false),
+                        tag: 0,
+                        dest: Mutex::new(Vec::new()),
+                    }),
+                },
+                staging: 64,
+                dest_overlap: DestOverlap::Range(0x2000, 0x2040),
+            });
+            lanes.lanes.insert(2, urgent);
+            let job = lanes.start().expect("urgent lane should not be throttled");
+            assert_eq!(job.lane, 2);
+            let mut deferred = Vec::new();
+            lanes.finish(2, job.seq, job.staging, S_OK, &mut deferred);
+        }
+
+        // Once the draw phase ends, background work dispatches again.
+        assert!(!is_drawing_frame());
+        let job = lanes
+            .start()
+            .expect("background lane should resume after draw phase");
+        assert_eq!(job.lane, 1);
+    }
+
+    #[test]
+    fn adaptive_file_read_gate_backs_off_on_latency_and_ram_pressure_and_recovers() {
+        const GIB: u64 = 1 << 30;
+        let gate = FileReadGate::adaptive(8);
+        assert_eq!(gate.current_limit(), 8);
+
+        // Single high-latency read halves concurrency (8 -> 4 -> 2 -> 1).
+        gate.record_read(30_000, 1 << 20, true, 16 * GIB);
+        assert_eq!(gate.current_limit(), 4);
+        gate.record_read(30_000, 1 << 20, true, 16 * GIB);
+        assert_eq!(gate.current_limit(), 2);
+        gate.record_read(30_000, 1 << 20, true, 16 * GIB);
+        assert_eq!(gate.current_limit(), 1);
+
+        // Consecutive fast reads ramp concurrency back up once EWMA settles.
+        for _ in 0..(READ_HEALTHY_STREAK_FOR_RAMP * 2) {
+            gate.record_read(1_000, 1 << 20, true, 16 * GIB);
+        }
+        assert!(gate.current_limit() >= 2);
+
+        // Low physical RAM caps concurrency immediately (<= 2 below 4 GiB, 1 below 2 GiB).
+        gate.on_memory_pressure(3 * GIB);
+        assert!(gate.current_limit() <= 2);
+        gate.on_memory_pressure(GIB);
+        assert_eq!(gate.current_limit(), 1);
     }
 
     /// Unpacks the streams in `UNPACK_FROM` (four bytes of length, then the

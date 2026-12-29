@@ -29,6 +29,11 @@ use ash::vk;
 
 /// Calls handed to the thread at once.
 const CHUNK: usize = 256;
+/// Short spin window before yielding/napping (~5-8 us on 3-4 GHz x86_64).
+#[cfg(target_arch = "x86_64")]
+const SHORT_SPIN_TICKS: u64 = 20_000;
+/// Medium yield window after the last chunk before sleeping.
+const YIELD_WINDOW: Duration = Duration::from_micros(250);
 /// With nothing to do the thread looks again after `NAP`, and only waits to be
 /// woken after `IDLE`: waking it costs the caller some 5 us, a fifth of what
 /// it saves on a list.
@@ -36,6 +41,85 @@ const NAP: Duration = Duration::from_micros(100);
 const IDLE: Duration = Duration::from_millis(100);
 /// Lists kept for use again.
 const SPARE: usize = 256;
+
+/// Lock-free hint that `WAITING.full` has at least one queued chunk.
+static HAS_WORK: AtomicBool = AtomicBool::new(false);
+
+/// `STRATA_RECORD_SPIN`: adaptive spin-before-park on the recording thread
+/// (default on; `0` / `false` / `off` reverts to pure `NAP` sleep).
+pub fn record_spin_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED
+        .get_or_init(|| parse_record_spin(crate::envx::var("STRATA_RECORD_SPIN").ok().as_deref()))
+}
+
+fn parse_record_spin(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some(v)
+            if v.eq_ignore_ascii_case("0")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off") =>
+        {
+            false
+        }
+        _ => true,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitStage {
+    Spin,
+    Yield,
+    Nap,
+    Park,
+}
+
+fn select_wait_stage(elapsed: Duration, spin_enabled: bool, spun: bool) -> WaitStage {
+    if elapsed >= IDLE {
+        return WaitStage::Park;
+    }
+    if !spin_enabled {
+        return WaitStage::Nap;
+    }
+    if !spun {
+        WaitStage::Spin
+    } else if elapsed < YIELD_WINDOW {
+        WaitStage::Yield
+    } else {
+        WaitStage::Nap
+    }
+}
+
+#[inline]
+fn spin_briefly() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: `rdtsc` is always available on x86_64.
+        let start = unsafe { std::arch::x86_64::_rdtsc() };
+        loop {
+            for _ in 0..8 {
+                if HAS_WORK.load(Ordering::Acquire) {
+                    return true;
+                }
+                std::hint::spin_loop();
+            }
+            // SAFETY: `rdtsc` is always available on x86_64.
+            if unsafe { std::arch::x86_64::_rdtsc() }.wrapping_sub(start) >= SHORT_SPIN_TICKS {
+                return HAS_WORK.load(Ordering::Acquire);
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        for _ in 0..128 {
+            if HAS_WORK.load(Ordering::Acquire) {
+                return true;
+            }
+            std::hint::spin_loop();
+        }
+        HAS_WORK.load(Ordering::Acquire)
+    }
+}
 
 /// Where in [`Chunk::data`] a call's array lies, and its length.
 #[derive(Clone, Copy)]
@@ -164,6 +248,7 @@ fn hand_over(mine: &mut Chunk) {
     let next = w.spare.pop().unwrap_or_default();
     PUT.fetch_add(mine.ops.len() as u64, Ordering::AcqRel);
     w.full.push_back(std::mem::replace(mine, next));
+    HAS_WORK.store(true, Ordering::Release);
     if std::mem::take(&mut w.asleep) {
         drop(w);
         WAKE.notify_one();
@@ -250,11 +335,20 @@ fn urgent() {
 
 fn run() {
     urgent();
+    let spin_enabled = record_spin_enabled();
     let mut last = Instant::now();
+    let mut spun = false;
     loop {
         // EXEC first: a list taken out before it could be overtaken.
         let exec = lock(&EXEC);
-        let next = lock(&WAITING).full.pop_front();
+        let next = {
+            let mut w = lock(&WAITING);
+            let item = w.full.pop_front();
+            if w.full.is_empty() {
+                HAS_WORK.store(false, Ordering::Release);
+            }
+            item
+        };
         if let Some(mut chunk) = next {
             let from = Instant::now();
             make_all(&exec, &mut chunk);
@@ -262,21 +356,36 @@ fn run() {
             BUSY_NS.fetch_add(from.elapsed().as_nanos() as u64, Ordering::Relaxed);
             give_back(chunk);
             last = Instant::now();
+            spun = false;
             continue;
         }
         drop(exec);
-        if last.elapsed() < IDLE {
-            std::thread::sleep(NAP);
-            continue;
+        match select_wait_stage(last.elapsed(), spin_enabled, spun) {
+            WaitStage::Spin => {
+                spun = true;
+                if spin_briefly() {
+                    continue;
+                }
+            }
+            WaitStage::Yield => {
+                std::thread::yield_now();
+            }
+            WaitStage::Nap => {
+                std::thread::sleep(NAP);
+            }
+            WaitStage::Park => {
+                let mut w = lock(&WAITING);
+                while w.full.is_empty() {
+                    HAS_WORK.store(false, Ordering::Release);
+                    w.asleep = true;
+                    w = WAKE.wait(w).unwrap_or_else(|e| e.into_inner());
+                }
+                w.asleep = false;
+                drop(w);
+                last = Instant::now();
+                spun = false;
+            }
         }
-        let mut w = lock(&WAITING);
-        while w.full.is_empty() {
-            w.asleep = true;
-            w = WAKE.wait(w).unwrap_or_else(|e| e.into_inner());
-        }
-        w.asleep = false;
-        drop(w);
-        last = Instant::now();
     }
 }
 
@@ -1158,6 +1267,34 @@ mod tests {
         }
         assert_eq!(none.n, 0);
         assert!(size_of::<Op>() <= 72, "{}", size_of::<Op>());
+    }
+
+    #[test]
+    fn adaptive_spin_parsing_and_stage_selection() {
+        assert!(parse_record_spin(None));
+        assert!(parse_record_spin(Some("1")));
+        assert!(parse_record_spin(Some("true")));
+        assert!(!parse_record_spin(Some("0")));
+        assert!(!parse_record_spin(Some("off")));
+        assert!(!parse_record_spin(Some("FALSE")));
+
+        assert_eq!(
+            select_wait_stage(Duration::from_micros(10), true, false),
+            WaitStage::Spin
+        );
+        assert_eq!(
+            select_wait_stage(Duration::from_micros(10), true, true),
+            WaitStage::Yield
+        );
+        assert_eq!(
+            select_wait_stage(Duration::from_millis(1), true, true),
+            WaitStage::Nap
+        );
+        assert_eq!(select_wait_stage(IDLE, true, true), WaitStage::Park);
+        assert_eq!(
+            select_wait_stage(Duration::from_micros(10), false, false),
+            WaitStage::Nap
+        );
     }
 
     /// What recording costs the thread that asks for it. Run it once as it is

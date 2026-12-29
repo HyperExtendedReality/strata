@@ -117,7 +117,7 @@ pub fn apply_title_priority_cap(priority: i32, max_cap: Option<i32>) -> i32 {
 /// Win32 `SetThreadPriority` hook applying [`map_title_priority`] and
 /// optional `STRATA_TITLE_PRIORITY_MAX` capping.
 #[cfg(windows)]
-pub unsafe extern "system" fn hook_set_thread_priority(
+pub unsafe extern "win64" fn hook_set_thread_priority(
     thread: *mut std::ffi::c_void,
     priority: i32,
 ) -> i32 {

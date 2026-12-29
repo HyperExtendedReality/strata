@@ -11,6 +11,36 @@
 use std::collections::HashSet;
 use std::sync::Mutex;
 
+/// Latest Hi-Z depth pyramid published by the title's depth-pyramid pass,
+/// consumed by `virtual_geometry` (`tri_select.slang`) for conservative occlusion culling.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HizPyramid {
+    pub bda: u64,
+    pub width: u32,
+    pub height: u32,
+    pub mips: u32,
+    pub reversed_z: bool,
+}
+
+static LATEST_HIZ: Mutex<HizPyramid> = Mutex::new(HizPyramid {
+    bda: 0,
+    width: 0,
+    height: 0,
+    mips: 0,
+    reversed_z: true,
+});
+
+/// Publishes the latest Hi-Z depth pyramid BDA and dimensions for occlusion culling.
+pub fn set_latest_hiz(hiz: HizPyramid) {
+    *LATEST_HIZ.lock().unwrap_or_else(|e| e.into_inner()) = hiz;
+}
+
+/// Returns the latest published Hi-Z depth pyramid, if valid.
+pub fn latest_hiz() -> Option<HizPyramid> {
+    let h = *LATEST_HIZ.lock().unwrap_or_else(|e| e.into_inner());
+    (h.bda != 0 && h.width > 0 && h.height > 0 && h.mips > 0).then_some(h)
+}
+
 /// Pipeline keys with a culling-chain program.
 static KEYS: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 /// The compute or pixel program name of each pipeline key, then of each

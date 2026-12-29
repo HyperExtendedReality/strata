@@ -105,6 +105,12 @@ pub const MESH_INDIRECT_TASK_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/mesh_indirect_task.spv"));
 pub const UPSCALE_BILINEAR_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/upscale_bilinear.spv"));
+/// Fused U-Net GPU denoiser (`oidn_denoise.slang`).
+pub const OIDN_DENOISE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/oidn_denoise.spv"));
+/// OIDN 3-style kernel-prediction temporal denoiser & 1x-3x supersampler (`oidn_temporal.slang`).
+pub const OIDN_TEMPORAL_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/oidn_temporal.spv"));
+/// Cascaded spatial-hash surface cache GI (`surface_cache.slang`).
+pub const SURFACE_CACHE_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/surface_cache.spv"));
 
 /// Minimal SPIR-V push-constant block reflector: returns `(total_bytes, member_offsets)`
 /// for the `PushConstant` `OpVariable` in a compiled SPIR-V module. Returns

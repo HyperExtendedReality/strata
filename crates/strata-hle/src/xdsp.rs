@@ -71,7 +71,7 @@ fn next_handle(reg: &mut Registry) -> Option<usize> {
     reg.next = next;
     Some(id)
 }
-unsafe extern "system" fn connect(
+unsafe extern "win64" fn connect(
     base: *mut c_void,
     length: u32,
     ir_seconds: u32,
@@ -121,7 +121,7 @@ unsafe extern "system" fn connect(
     }
     0
 }
-unsafe extern "system" fn disconnect(handle: *mut c_void) -> i32 {
+unsafe extern "win64" fn disconnect(handle: *mut c_void) -> i32 {
     let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     let id = handle as usize;
     if !reg.connections.contains_key(&id) {
@@ -133,7 +133,7 @@ unsafe extern "system" fn disconnect(handle: *mut c_void) -> i32 {
     reg.connections.remove(&id);
     0
 }
-unsafe extern "system" fn activate(
+unsafe extern "win64" fn activate(
     handle: *mut c_void,
     desc: *const StreamDesc,
     status: *mut *const Status,
@@ -259,7 +259,7 @@ unsafe extern "system" fn activate(
     }
     0
 }
-unsafe extern "system" fn deactivate(stream: *mut c_void) -> i32 {
+unsafe extern "win64" fn deactivate(stream: *mut c_void) -> i32 {
     let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     if reg.streams.remove(&(stream as usize)).is_some() {
         0
@@ -267,7 +267,7 @@ unsafe extern "system" fn deactivate(stream: *mut c_void) -> i32 {
         E_INVALIDARG
     }
 }
-unsafe extern "system" fn submit(
+unsafe extern "win64" fn submit(
     handle: *mut c_void,
     command: *const Command,
     ticket: *mut u32,

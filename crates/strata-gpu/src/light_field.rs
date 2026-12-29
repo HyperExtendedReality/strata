@@ -12,8 +12,8 @@ const CELLS: u32 = SIDE * SIDE * SIDE;
 #[cfg(test)]
 const FIELD_AT: usize = 256 + 64 * CELLS as usize;
 const TREE_AT: u64 = 256 + 128 * CELLS as u64;
-/// A slot: a float of what passes, four half floats four times.
-const SLOT_BYTES: u64 = 4 + 4 * 8;
+/// A slot: a float of what passes, four RGB9E5 lights (4B each), and four half-float closures (8B).
+const SLOT_BYTES: u64 = 4 + 4 * 4 + 8;
 
 /// FIELD_PASS of the shader.
 #[repr(usize)]

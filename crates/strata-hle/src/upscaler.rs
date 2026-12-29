@@ -16,7 +16,8 @@ fn ffx_without_provider(entry: &'static str) -> u32 {
 }
 
 /// Pre-HUD temporal upscaler provider selection (Vulkan Streamline DLSS,
-/// FidelityFX FSR 4/3.1, Intel XeSS, or Strata's built-in Slang EASU/RCAS).
+/// FidelityFX FSR 4/3.1, Intel XeSS, embedded OIDN 3 temporal supersampler,
+/// or Strata's built-in Slang EASU/RCAS).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpscalerProviderKind {
     SlangEasuRcas,
@@ -24,6 +25,7 @@ pub enum UpscalerProviderKind {
     Fsr31,
     StreamlineDlss,
     XeSS,
+    OidnTemporal,
 }
 
 /// Pre-HUD temporal upscaler dispatch inputs captured at `ffxDispatch` before
@@ -88,6 +90,15 @@ pub fn validate_temporal_dispatch_ex(
             inputs.output_size[0].min(3840),
             inputs.output_size[1].min(2160),
         ],
+        UpscalerProviderKind::OidnTemporal => {
+            // OIDN 3 joint temporal denoising & supersampling supports up to 3x per axis.
+            let max_w = inputs.internal_size[0].saturating_mul(3);
+            let max_h = inputs.internal_size[1].saturating_mul(3);
+            [
+                inputs.output_size[0].min(max_w),
+                inputs.output_size[1].min(max_h),
+            ]
+        }
         _ => inputs.output_size,
     };
     Ok(out)
@@ -242,7 +253,7 @@ pub fn upscale_bilinear_rgba8(
     }
 }
 
-pub unsafe extern "system" fn ffx_create_context(
+pub unsafe extern "win64" fn ffx_create_context(
     ctx_out: *mut *mut c_void,
     desc: *const c_void,
     mem_cb: *const c_void,
@@ -265,7 +276,7 @@ pub unsafe extern "system" fn ffx_create_context(
     }
 }
 
-pub unsafe extern "system" fn ffx_destroy_context(
+pub unsafe extern "win64" fn ffx_destroy_context(
     ctx: *mut *mut c_void,
     mem_cb: *const c_void,
 ) -> u32 {
@@ -280,7 +291,7 @@ pub unsafe extern "system" fn ffx_destroy_context(
     }
 }
 
-pub unsafe extern "system" fn ffx_configure(ctx: *mut *mut c_void, desc: *const c_void) -> u32 {
+pub unsafe extern "win64" fn ffx_configure(ctx: *mut *mut c_void, desc: *const c_void) -> u32 {
     if ctx.is_null() || desc.is_null() {
         return FFX_API_RETURN_ERROR_PARAMETER;
     }
@@ -290,7 +301,7 @@ pub unsafe extern "system" fn ffx_configure(ctx: *mut *mut c_void, desc: *const 
     }
 }
 
-pub unsafe extern "system" fn ffx_query(ctx: *mut *mut c_void, desc: *mut c_void) -> u32 {
+pub unsafe extern "win64" fn ffx_query(ctx: *mut *mut c_void, desc: *mut c_void) -> u32 {
     // A null context is legal for context-less queries, but the descriptor is required.
     if desc.is_null() {
         return FFX_API_RETURN_ERROR_PARAMETER;
@@ -347,7 +358,7 @@ impl UpscalerContract {
             UpscalerProviderKind::Fsr4 => Some("amd_fidelityfx_vk.dll"),
             UpscalerProviderKind::Fsr31 => Some("ffx_fsr3upscaler_x64.dll"),
             UpscalerProviderKind::XeSS => Some("libxess.dll"),
-            UpscalerProviderKind::SlangEasuRcas => None,
+            UpscalerProviderKind::SlangEasuRcas | UpscalerProviderKind::OidnTemporal => None,
         }
     }
 
@@ -720,7 +731,7 @@ impl FfxHostFfi {
         if self.ffx_create_context == 0 {
             return FFX_API_RETURN_NO_PROVIDER;
         }
-        let f: unsafe extern "system" fn(*mut *mut c_void, *const c_void, *const c_void) -> u32 =
+        let f: unsafe extern "win64" fn(*mut *mut c_void, *const c_void, *const c_void) -> u32 =
             unsafe { std::mem::transmute(self.ffx_create_context) };
         unsafe { f(ctx_out, desc, mem_cb) }
     }
@@ -729,7 +740,7 @@ impl FfxHostFfi {
         if self.ffx_destroy_context == 0 {
             return FFX_API_RETURN_NO_PROVIDER;
         }
-        let f: unsafe extern "system" fn(*mut *mut c_void, *const c_void) -> u32 =
+        let f: unsafe extern "win64" fn(*mut *mut c_void, *const c_void) -> u32 =
             unsafe { std::mem::transmute(self.ffx_destroy_context) };
         unsafe { f(ctx, mem_cb) }
     }
@@ -738,7 +749,7 @@ impl FfxHostFfi {
         if self.ffx_configure == 0 {
             return FFX_API_RETURN_NO_PROVIDER;
         }
-        let f: unsafe extern "system" fn(*mut *mut c_void, *const c_void) -> u32 =
+        let f: unsafe extern "win64" fn(*mut *mut c_void, *const c_void) -> u32 =
             unsafe { std::mem::transmute(self.ffx_configure) };
         unsafe { f(ctx, desc) }
     }
@@ -747,7 +758,7 @@ impl FfxHostFfi {
         if self.ffx_query == 0 {
             return FFX_API_RETURN_NO_PROVIDER;
         }
-        let f: unsafe extern "system" fn(*mut *mut c_void, *mut c_void) -> u32 =
+        let f: unsafe extern "win64" fn(*mut *mut c_void, *mut c_void) -> u32 =
             unsafe { std::mem::transmute(self.ffx_query) };
         unsafe { f(ctx, desc) }
     }
@@ -756,7 +767,7 @@ impl FfxHostFfi {
         if self.ffx_dispatch == 0 {
             return FFX_API_RETURN_NO_PROVIDER;
         }
-        let f: unsafe extern "system" fn(*mut *mut c_void, *const c_void) -> u32 =
+        let f: unsafe extern "win64" fn(*mut *mut c_void, *const c_void) -> u32 =
             unsafe { std::mem::transmute(self.ffx_dispatch) };
         unsafe { f(ctx, desc) }
     }
@@ -827,7 +838,9 @@ pub fn resolve_sdk_dll_path(provider: UpscalerProviderKind, dll_name: &str) -> S
         }
         UpscalerProviderKind::StreamlineDlss => ("STRATA_STREAMLINE_DIR", "nvidia"),
         UpscalerProviderKind::XeSS => ("STRATA_XESS_DIR", "intel"),
-        UpscalerProviderKind::SlangEasuRcas => return dll_name.to_string(),
+        UpscalerProviderKind::SlangEasuRcas | UpscalerProviderKind::OidnTemporal => {
+            return dll_name.to_string();
+        }
     };
     if let Ok(dir) = crate::envx::var(env_key) {
         let trimmed = dir.trim();
@@ -970,7 +983,7 @@ impl NativeUpscalerBridge {
                     None
                 }
             }
-            UpscalerProviderKind::SlangEasuRcas => None,
+            UpscalerProviderKind::SlangEasuRcas | UpscalerProviderKind::OidnTemporal => None,
         }
     }
 
@@ -997,7 +1010,7 @@ impl NativeUpscalerBridge {
 /// `FFX_API_RETURN_NO_PROVIDER` so the display falls back to Slang EASU+RCAS.
 /// An FFX dispatch descriptor is not a Streamline input structure, so it is
 /// never handed to `slEvaluateFeature`.
-pub unsafe extern "system" fn ffx_dispatch(ctx: *mut *mut c_void, desc: *const c_void) -> u32 {
+pub unsafe extern "win64" fn ffx_dispatch(ctx: *mut *mut c_void, desc: *const c_void) -> u32 {
     if ctx.is_null() || desc.is_null() {
         return FFX_API_RETURN_ERROR_PARAMETER;
     }
@@ -1118,7 +1131,7 @@ mod tests {
 
     #[test]
     fn ffx_host_ffi_dispatches_and_reports_latency_hooks() {
-        unsafe extern "system" fn mock_create(
+        unsafe extern "win64" fn mock_create(
             out: *mut *mut c_void,
             _desc: *const c_void,
             _mem: *const c_void,
@@ -1126,7 +1139,7 @@ mod tests {
             unsafe { *out = 0x1234 as *mut c_void };
             0
         }
-        unsafe extern "system" fn mock_dispatch(
+        unsafe extern "win64" fn mock_dispatch(
             _ctx: *mut *mut c_void,
             _desc: *const c_void,
         ) -> u32 {

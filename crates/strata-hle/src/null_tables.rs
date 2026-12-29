@@ -268,7 +268,7 @@ mod tests {
         let mut call = vec![0x89, 0xd0];
         call.extend(crate::dead_objects::site_code(page + entry + 2, 5, page, true).unwrap());
         // SAFETY: a fresh executable page; the code follows the C ABI.
-        let has: unsafe extern "system" fn(*const u64, u32) -> u8 = unsafe {
+        let has: unsafe extern "win64" fn(*const u64, u32) -> u8 = unsafe {
             std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len());
             std::ptr::copy_nonoverlapping(call.as_ptr(), (page + entry) as *mut u8, call.len());
             std::mem::transmute(page + entry)

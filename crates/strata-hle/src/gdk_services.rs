@@ -25,7 +25,7 @@ pub const E_NOT_SUFFICIENT_BUFFER: i32 = 0x8007_007Au32 as i32;
 pub struct XAsyncBlock {
     pub queue: *mut c_void,
     pub context: *mut c_void,
-    pub callback: Option<unsafe extern "system" fn(*mut XAsyncBlock)>,
+    pub callback: Option<unsafe extern "win64" fn(*mut XAsyncBlock)>,
     pub internal: [u8; 32],
 }
 
@@ -161,7 +161,7 @@ pub fn console_id() -> String {
     format!("{}.{}", &a[..19], &a[19..])
 }
 
-pub unsafe extern "system" fn xsystem_get_console_id(
+pub unsafe extern "win64" fn xsystem_get_console_id(
     size: usize,
     buf: *mut u8,
     used: *mut usize,
@@ -169,7 +169,7 @@ pub unsafe extern "system" fn xsystem_get_console_id(
     write_c_string(&console_id(), size, buf, used)
 }
 
-pub unsafe extern "system" fn xsystem_get_sandbox_id(
+pub unsafe extern "win64" fn xsystem_get_sandbox_id(
     size: usize,
     buf: *mut u8,
     used: *mut usize,
@@ -177,7 +177,7 @@ pub unsafe extern "system" fn xsystem_get_sandbox_id(
     write_c_string("RETAIL", size, buf, used)
 }
 
-pub unsafe extern "system" fn xsystem_get_app_specific_device_id(
+pub unsafe extern "win64" fn xsystem_get_app_specific_device_id(
     size: usize,
     buf: *mut u8,
     used: *mut usize,
@@ -189,7 +189,7 @@ pub unsafe extern "system" fn xsystem_get_app_specific_device_id(
 /// `XSystemGetRuntimeInfo()` (16-byte struct: returned through a hidden
 /// pointer): available and running Game OS versions (`XVersion`: major,
 /// minor, build, revision as u16s).
-pub unsafe extern "system" fn xsystem_get_runtime_info(out: *mut [u16; 8]) -> *mut [u16; 8] {
+pub unsafe extern "win64" fn xsystem_get_runtime_info(out: *mut [u16; 8]) -> *mut [u16; 8] {
     if !out.is_null() {
         unsafe { *out = [10, 0, 25398, 4908, 10, 0, 25398, 4908] };
     }
@@ -199,7 +199,7 @@ pub unsafe extern "system" fn xsystem_get_runtime_info(out: *mut [u16; 8]) -> *m
 /// `XSystemGetAnalyticsInfo()`: OS and hosting OS versions, then the family ("Xbox") and form (the
 /// console's name) strings, 64 bytes each. A fixed "Xbox Series X" form had the title run as a
 /// Series X on the Series S profile (its crash report's `device.model`, run 220).
-pub unsafe extern "system" fn xsystem_get_analytics_info(out: *mut u8) -> *mut u8 {
+pub unsafe extern "win64" fn xsystem_get_analytics_info(out: *mut u8) -> *mut u8 {
     if out.is_null() {
         return out;
     }
@@ -226,12 +226,12 @@ thread_local! {
     static TIME_SENSITIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub unsafe extern "system" fn xthread_is_time_sensitive() -> u8 {
+pub unsafe extern "win64" fn xthread_is_time_sensitive() -> u8 {
     u8::from(TIME_SENSITIVE.with(|t| t.get()))
 }
 
 /// Marks the calling thread time-sensitive (raised priority on the desktop).
-pub unsafe extern "system" fn xthread_set_time_sensitive(on: u8) -> i32 {
+pub unsafe extern "win64" fn xthread_set_time_sensitive(on: u8) -> i32 {
     TIME_SENSITIVE.with(|t| t.set(on != 0));
     #[cfg(windows)]
     unsafe {
@@ -245,7 +245,7 @@ pub unsafe extern "system" fn xthread_set_time_sensitive(on: u8) -> i32 {
     S_OK
 }
 
-pub unsafe extern "system" fn xthread_assert_not_time_sensitive() {
+pub unsafe extern "win64" fn xthread_assert_not_time_sensitive() {
     if TIME_SENSITIVE.with(|t| t.get()) {
         crate::crash::log_line("XThreadAssertNotTimeSensitive on a time-sensitive thread");
     }
@@ -341,18 +341,18 @@ fn probe_host_hdr_luminance() -> Option<[f32; 3]> {
         if create_ptr.is_null() {
             return None;
         }
-        type CreateFactoryFn = unsafe extern "system" fn(*const Guid, *mut *mut c_void) -> i32;
+        type CreateFactoryFn = unsafe extern "win64" fn(*const Guid, *mut *mut c_void) -> i32;
         let create_factory: CreateFactoryFn = unsafe { std::mem::transmute(create_ptr) };
         let mut factory: *mut c_void = std::ptr::null_mut();
         if unsafe { create_factory(&IID_IDXGIFACTORY1, &mut factory) } < 0 || factory.is_null() {
             return None;
         }
 
-        type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
-        type QiFn = unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
-        type EnumAdapters1Fn = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
-        type EnumOutputsFn = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
-        type GetDesc1Fn = unsafe extern "system" fn(*mut c_void, *mut DxgiOutputDesc1) -> i32;
+        type ReleaseFn = unsafe extern "win64" fn(*mut c_void) -> u32;
+        type QiFn = unsafe extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
+        type EnumAdapters1Fn = unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+        type EnumOutputsFn = unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+        type GetDesc1Fn = unsafe extern "win64" fn(*mut c_void, *mut DxgiOutputDesc1) -> i32;
 
         let mut outputs = Vec::new();
         unsafe {
@@ -423,7 +423,7 @@ fn probe_host_hdr_luminance() -> Option<[f32; 3]> {
 /// when the window's swapchain can show HDR and the title prefers it
 /// (preference 0: PreferHdr, 1: PreferRefreshRate, 2: PreferResolution;
 /// result 0 Unknown, 1 Enabled, 2 Disabled).
-pub unsafe extern "system" fn xdisplay_try_enable_hdr_mode(
+pub unsafe extern "win64" fn xdisplay_try_enable_hdr_mode(
     preference: u32,
     info: *mut [f32; 3],
 ) -> u32 {
@@ -448,7 +448,7 @@ unsafe extern "system" {
 }
 
 /// `XDisplayAcquireTimeoutDeferral(handle*)`: keeps the display on.
-pub unsafe extern "system" fn xdisplay_acquire_timeout_deferral(handle: *mut usize) -> i32 {
+pub unsafe extern "win64" fn xdisplay_acquire_timeout_deferral(handle: *mut usize) -> i32 {
     let n = DEFERRALS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     #[cfg(windows)]
     unsafe {
@@ -460,7 +460,7 @@ pub unsafe extern "system" fn xdisplay_acquire_timeout_deferral(handle: *mut usi
     S_OK
 }
 
-pub unsafe extern "system" fn xdisplay_close_timeout_deferral_handle(_handle: usize) {
+pub unsafe extern "win64" fn xdisplay_close_timeout_deferral_handle(_handle: usize) {
     let left = DEFERRALS
         .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
         .saturating_sub(1);
@@ -529,7 +529,7 @@ pub fn message_dialog(title: &str, content: &str, buttons: &[String], cancel: u3
 mod tests {
     use super::*;
 
-    unsafe extern "system" fn done(b: *mut XAsyncBlock) {
+    unsafe extern "win64" fn done(b: *mut XAsyncBlock) {
         let flag = unsafe { (*b).context } as *const std::sync::atomic::AtomicBool;
         unsafe { (*flag).store(true, std::sync::atomic::Ordering::SeqCst) };
     }

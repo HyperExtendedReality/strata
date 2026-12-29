@@ -1365,7 +1365,7 @@ pub(crate) fn import_blobs(
 fn xuid_of(user: *mut c_void) -> u64 {
     let mut x = 0u64;
     if let Some(f) = crate::thunks::resolve_hle("xgameruntime.dll", "XUserGetId") {
-        let f: unsafe extern "system" fn(*mut c_void, *mut u64) -> i32 =
+        let f: unsafe extern "win64" fn(*mut c_void, *mut u64) -> i32 =
             unsafe { std::mem::transmute(f) };
         unsafe { f(user, &mut x) };
     }
@@ -1380,7 +1380,7 @@ fn provider<'a>(h: *mut c_void) -> Option<&'a Provider> {
 // Exports
 // ---------------------------------------------------------------------------
 
-unsafe extern "system" fn init_provider(
+unsafe extern "win64" fn init_provider(
     user: *mut c_void,
     config: *const c_char,
     _sync_on_demand: bool,
@@ -1399,7 +1399,7 @@ unsafe extern "system" fn init_provider(
     }
 }
 
-unsafe extern "system" fn init_provider_async(
+unsafe extern "win64" fn init_provider_async(
     user: *mut c_void,
     config: *const c_char,
     sync: bool,
@@ -1427,17 +1427,17 @@ unsafe fn handle_result(block: *mut c_void, out: *mut *mut c_void) -> i32 {
     hr
 }
 
-unsafe extern "system" fn init_provider_result(block: *mut c_void, out: *mut *mut c_void) -> i32 {
+unsafe extern "win64" fn init_provider_result(block: *mut c_void, out: *mut *mut c_void) -> i32 {
     unsafe { handle_result(block, out) }
 }
 
-unsafe extern "system" fn close_provider(h: *mut c_void) {
+unsafe extern "win64" fn close_provider(h: *mut c_void) {
     if !h.is_null() {
         drop(unsafe { Box::from_raw(h as *mut Provider) });
     }
 }
 
-unsafe extern "system" fn remaining_quota(h: *mut c_void, out: *mut i64) -> i32 {
+unsafe extern "win64" fn remaining_quota(h: *mut c_void, out: *mut i64) -> i32 {
     let (Some(p), false) = (provider(h), out.is_null()) else {
         return E_INVALIDARG;
     };
@@ -1445,7 +1445,7 @@ unsafe extern "system" fn remaining_quota(h: *mut c_void, out: *mut i64) -> i32 
     S_OK
 }
 
-unsafe extern "system" fn remaining_quota_async(h: *mut c_void, block: *mut c_void) -> i32 {
+unsafe extern "win64" fn remaining_quota_async(h: *mut c_void, block: *mut c_void) -> i32 {
     let mut q = 0i64;
     let hr = unsafe { remaining_quota(h, &mut q) };
     crate::gdk_services::begin(block);
@@ -1453,7 +1453,7 @@ unsafe extern "system" fn remaining_quota_async(h: *mut c_void, block: *mut c_vo
     S_OK
 }
 
-unsafe extern "system" fn remaining_quota_result(block: *mut c_void, out: *mut i64) -> i32 {
+unsafe extern "win64" fn remaining_quota_result(block: *mut c_void, out: *mut i64) -> i32 {
     let Some((hr, b)) = crate::gdk_services::result(block) else {
         return E_INVALIDARG;
     };
@@ -1464,7 +1464,7 @@ unsafe extern "system" fn remaining_quota_result(block: *mut c_void, out: *mut i
     hr
 }
 
-unsafe extern "system" fn delete_container(h: *mut c_void, name: *const c_char) -> i32 {
+unsafe extern "win64" fn delete_container(h: *mut c_void, name: *const c_char) -> i32 {
     let (Some(p), Some(n)) = (provider(h), unsafe { cstr(name) }) else {
         return E_INVALIDARG;
     };
@@ -1484,7 +1484,7 @@ unsafe extern "system" fn delete_container(h: *mut c_void, name: *const c_char) 
     }
 }
 
-unsafe extern "system" fn delete_container_async(
+unsafe extern "win64" fn delete_container_async(
     h: *mut c_void,
     name: *const c_char,
     block: *mut c_void,
@@ -1495,7 +1495,7 @@ unsafe extern "system" fn delete_container_async(
     S_OK
 }
 
-unsafe extern "system" fn status_result(block: *mut c_void) -> i32 {
+unsafe extern "win64" fn status_result(block: *mut c_void) -> i32 {
     let Some((hr, _)) = crate::gdk_services::result(block) else {
         return E_INVALIDARG;
     };
@@ -1503,7 +1503,7 @@ unsafe extern "system" fn status_result(block: *mut c_void) -> i32 {
     hr
 }
 
-unsafe extern "system" fn create_container(
+unsafe extern "win64" fn create_container(
     h: *mut c_void,
     name: *const c_char,
     out: *mut *mut c_void,
@@ -1522,7 +1522,7 @@ unsafe extern "system" fn create_container(
     S_OK
 }
 
-unsafe extern "system" fn close_container(h: *mut c_void) {
+unsafe extern "win64" fn close_container(h: *mut c_void) {
     if !h.is_null() {
         drop(unsafe { Box::from_raw(h as *mut Container) });
     }
@@ -1550,8 +1550,8 @@ struct BInfo {
     size: u32,
 }
 
-type ContainerCb = unsafe extern "system" fn(*const CInfo, *mut c_void) -> bool;
-type BlobCb = unsafe extern "system" fn(*const BInfo, *mut c_void) -> bool;
+type ContainerCb = unsafe extern "win64" fn(*const CInfo, *mut c_void) -> bool;
+type BlobCb = unsafe extern "win64" fn(*const BInfo, *mut c_void) -> bool;
 
 fn cstring(s: &str) -> std::ffi::CString {
     std::ffi::CString::new(s.replace('\0', "")).unwrap_or_default()
@@ -1580,7 +1580,7 @@ unsafe fn report_containers(
     S_OK
 }
 
-unsafe extern "system" fn get_container_info(
+unsafe extern "win64" fn get_container_info(
     h: *mut c_void,
     name: *const c_char,
     ctx: *mut c_void,
@@ -1608,7 +1608,7 @@ unsafe extern "system" fn get_container_info(
     unsafe { report_containers(vec![info], ctx, cb) }
 }
 
-unsafe extern "system" fn enumerate_containers(
+unsafe extern "win64" fn enumerate_containers(
     h: *mut c_void,
     ctx: *mut c_void,
     cb: Option<ContainerCb>,
@@ -1619,7 +1619,7 @@ unsafe extern "system" fn enumerate_containers(
     unsafe { report_containers(p.containers(""), ctx, cb) }
 }
 
-unsafe extern "system" fn enumerate_containers_by_name(
+unsafe extern "win64" fn enumerate_containers_by_name(
     h: *mut c_void,
     prefix: *const c_char,
     ctx: *mut c_void,
@@ -1656,7 +1656,7 @@ unsafe fn report_blobs(c: &Container, prefix: &str, ctx: *mut c_void, cb: Option
     S_OK
 }
 
-unsafe extern "system" fn enumerate_blobs(
+unsafe extern "win64" fn enumerate_blobs(
     h: *mut c_void,
     ctx: *mut c_void,
     cb: Option<BlobCb>,
@@ -1667,7 +1667,7 @@ unsafe extern "system" fn enumerate_blobs(
     unsafe { report_blobs(c, "", ctx, cb) }
 }
 
-unsafe extern "system" fn enumerate_blobs_by_name(
+unsafe extern "win64" fn enumerate_blobs_by_name(
     h: *mut c_void,
     prefix: *const c_char,
     ctx: *mut c_void,
@@ -1750,7 +1750,7 @@ unsafe fn write_blobs(
     S_OK
 }
 
-unsafe extern "system" fn read_blob_data(
+unsafe extern "win64" fn read_blob_data(
     h: *mut c_void,
     names: *const *const c_char,
     count: *mut u32,
@@ -1775,7 +1775,7 @@ unsafe extern "system" fn read_blob_data(
 /// the title's buffer will be, its pointers counted from the start: the title
 /// makes that buffer as large as `XAsyncGetResultSize` says the result is, and
 /// with a shorter form there every story save was refused as "couldn't load".
-unsafe extern "system" fn read_blob_data_async(
+unsafe extern "win64" fn read_blob_data_async(
     h: *mut c_void,
     names: *const *const c_char,
     count: u32,
@@ -1799,7 +1799,7 @@ unsafe extern "system" fn read_blob_data_async(
     S_OK
 }
 
-unsafe extern "system" fn read_blob_data_result(
+unsafe extern "win64" fn read_blob_data_result(
     block: *mut c_void,
     size: usize,
     out: *mut Blob,
@@ -1838,7 +1838,7 @@ unsafe extern "system" fn read_blob_data_result(
     S_OK
 }
 
-unsafe extern "system" fn create_update(
+unsafe extern "win64" fn create_update(
     h: *mut c_void,
     display: *const c_char,
     out: *mut *mut c_void,
@@ -1857,7 +1857,7 @@ unsafe extern "system" fn create_update(
     S_OK
 }
 
-unsafe extern "system" fn close_update(h: *mut c_void) {
+unsafe extern "win64" fn close_update(h: *mut c_void) {
     if !h.is_null() {
         drop(unsafe { Box::from_raw(h as *mut Update) });
     }
@@ -1867,7 +1867,7 @@ fn update<'a>(h: *mut c_void) -> Option<&'a mut Update> {
     (!h.is_null()).then(|| unsafe { &mut *(h as *mut Update) })
 }
 
-unsafe extern "system" fn submit_blob_write(
+unsafe extern "win64" fn submit_blob_write(
     h: *mut c_void,
     name: *const c_char,
     data: *const u8,
@@ -1889,7 +1889,7 @@ unsafe extern "system" fn submit_blob_write(
     S_OK
 }
 
-unsafe extern "system" fn submit_blob_delete(h: *mut c_void, name: *const c_char) -> i32 {
+unsafe extern "win64" fn submit_blob_delete(h: *mut c_void, name: *const c_char) -> i32 {
     let (Some(u), Some(n)) = (update(h), unsafe { cstr(name) }) else {
         return E_INVALIDARG;
     };
@@ -1898,14 +1898,14 @@ unsafe extern "system" fn submit_blob_delete(h: *mut c_void, name: *const c_char
     S_OK
 }
 
-unsafe extern "system" fn submit_update(h: *mut c_void) -> i32 {
+unsafe extern "win64" fn submit_update(h: *mut c_void) -> i32 {
     match update(h) {
         Some(u) => u.commit(),
         None => E_INVALIDARG,
     }
 }
 
-unsafe extern "system" fn submit_update_async(h: *mut c_void, block: *mut c_void) -> i32 {
+unsafe extern "win64" fn submit_update_async(h: *mut c_void, block: *mut c_void) -> i32 {
     let hr = unsafe { submit_update(h) };
     crate::gdk_services::begin(block);
     crate::thunks::complete_async(block, hr, Vec::new());
@@ -1921,7 +1921,7 @@ fn files_folder(user: *mut c_void, config: *const c_char) -> PathBuf {
         .join(format!("{:016x}", xuid_of(user)))
 }
 
-unsafe extern "system" fn files_folder_async(
+unsafe extern "win64" fn files_folder_async(
     user: *mut c_void,
     config: *const c_char,
     block: *mut c_void,
@@ -1939,7 +1939,7 @@ unsafe extern "system" fn files_folder_async(
     S_OK
 }
 
-unsafe extern "system" fn files_folder_result(
+unsafe extern "win64" fn files_folder_result(
     block: *mut c_void,
     size: usize,
     out: *mut c_char,
@@ -1958,7 +1958,7 @@ unsafe extern "system" fn files_folder_result(
     hr
 }
 
-unsafe extern "system" fn files_quota(
+unsafe extern "win64" fn files_quota(
     user: *mut c_void,
     config: *const c_char,
     out: *mut i64,
@@ -1980,7 +1980,7 @@ fn pls_dir() -> PathBuf {
     d
 }
 
-unsafe extern "system" fn pls_path_size(out: *mut usize) -> i32 {
+unsafe extern "win64" fn pls_path_size(out: *mut usize) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -1988,7 +1988,7 @@ unsafe extern "system" fn pls_path_size(out: *mut usize) -> i32 {
     S_OK
 }
 
-unsafe extern "system" fn pls_path(size: usize, out: *mut c_char, used: *mut usize) -> i32 {
+unsafe extern "win64" fn pls_path(size: usize, out: *mut c_char, used: *mut usize) -> i32 {
     let s = pls_dir().to_string_lossy().into_owned();
     if out.is_null() || size < s.len() + 1 {
         return 0x8007_007A_u32 as i32;
@@ -2101,7 +2101,7 @@ fn space_info(quota: u64, used: u64, host_free: Option<u64>) -> SpaceInfo {
     }
 }
 
-unsafe extern "system" fn pls_space(out: *mut SpaceInfo) -> i32 {
+unsafe extern "win64" fn pls_space(out: *mut SpaceInfo) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -2111,7 +2111,7 @@ unsafe extern "system" fn pls_space(out: *mut SpaceInfo) -> i32 {
     S_OK
 }
 
-unsafe extern "system" fn pls_prompt_async(_bytes: u64, block: *mut c_void) -> i32 {
+unsafe extern "win64" fn pls_prompt_async(_bytes: u64, block: *mut c_void) -> i32 {
     crate::gdk_services::begin(block);
     crate::thunks::complete_async(block, S_OK, Vec::new());
     S_OK
@@ -2241,7 +2241,7 @@ mod tests {
         assert!(convert_ps5_asav_to_xbox(b"NOPE").is_err());
     }
 
-    unsafe extern "system" fn collect(info: *const BInfo, ctx: *mut c_void) -> bool {
+    unsafe extern "win64" fn collect(info: *const BInfo, ctx: *mut c_void) -> bool {
         let v = unsafe { &mut *(ctx as *mut Vec<(String, u32)>) };
         let i = unsafe { &*info };
         v.push((unsafe { cstr(i.name) }.unwrap().to_string(), i.size));

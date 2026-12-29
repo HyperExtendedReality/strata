@@ -142,7 +142,7 @@ fn tail_swizzle(swizzle: Swizzle) -> u32 {
 
 /// `HRESULT XGSuggestSwizzleMode(const D3D12_RESOURCE_DESC* desc, UINT flags,
 /// D3D12_TEXTURE_LAYOUT* out_layout)`.
-pub unsafe extern "system" fn xg_suggest_swizzle_mode(
+pub unsafe extern "win64" fn xg_suggest_swizzle_mode(
     desc: *const XgResourceDesc,
     _flags: u32,
     out_layout: *mut u32,
@@ -314,7 +314,7 @@ pub(crate) fn resource_footprint(desc: &XgResourceDesc) -> Option<(u64, u64)> {
 
 /// `HRESULT XGCreateTextureComputer(const D3D12_RESOURCE_DESC* desc,
 /// XGTextureAddressComputer** out_computer)`.
-pub unsafe extern "system" fn xg_create_texture_computer(
+pub unsafe extern "win64" fn xg_create_texture_computer(
     desc: *const XgResourceDesc,
     out_computer: *mut *mut c_void,
 ) -> i32 {
@@ -345,14 +345,14 @@ unsafe fn computer_ref<'a>(this: *mut c_void) -> &'a XgTextureComputerCom {
     unsafe { &*(this as *const XgTextureComputerCom) }
 }
 
-unsafe extern "system" fn xg_add_ref(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn xg_add_ref(this: *mut c_void) -> u32 {
     unsafe { computer_ref(this) }
         .ref_count
         .fetch_add(1, Ordering::Relaxed)
         + 1
 }
 
-unsafe extern "system" fn xg_release(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn xg_release(this: *mut c_void) -> u32 {
     let prev = unsafe { computer_ref(this) }
         .ref_count
         .fetch_sub(1, Ordering::AcqRel);
@@ -407,7 +407,7 @@ fn mip_out(desc: &XgResourceDesc, l: &SurfaceLayout, i: usize) -> XgMipOut {
     out
 }
 
-unsafe extern "system" fn xg_get_layout(this: *mut c_void, out: *mut XgLayoutOut) -> i32 {
+unsafe extern "win64" fn xg_get_layout(this: *mut c_void, out: *mut XgLayoutOut) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -444,15 +444,15 @@ unsafe extern "system" fn xg_get_layout(this: *mut c_void, out: *mut XgLayoutOut
     S_OK
 }
 
-unsafe extern "system" fn xg_get_size(this: *mut c_void) -> u64 {
+unsafe extern "win64" fn xg_get_size(this: *mut c_void) -> u64 {
     unsafe { computer_ref(this) }.total_size
 }
 
-unsafe extern "system" fn xg_get_align(this: *mut c_void) -> u64 {
+unsafe extern "win64" fn xg_get_align(this: *mut c_void) -> u64 {
     unsafe { computer_ref(this) }.alignment
 }
 
-unsafe extern "system" fn xg_get_mip_offset(this: *mut c_void, plane: u32, mip: u32) -> u64 {
+unsafe extern "win64" fn xg_get_mip_offset(this: *mut c_void, plane: u32, mip: u32) -> u64 {
     let c = unsafe { computer_ref(this) };
     let Some(p) = c.planes.get(plane as usize) else {
         return 0;
@@ -463,7 +463,7 @@ unsafe extern "system" fn xg_get_mip_offset(this: *mut c_void, plane: u32, mip: 
     p.offset + m.offset
 }
 
-unsafe extern "system" fn xg_get_texel_offset(
+unsafe extern "win64" fn xg_get_texel_offset(
     this: *mut c_void,
     plane: u32,
     mip: u32,
@@ -494,7 +494,7 @@ unsafe extern "system" fn xg_get_texel_offset(
         .map_or(0, |off| p.offset + off)
 }
 
-unsafe extern "system" fn xg_copy_into(
+unsafe extern "win64" fn xg_copy_into(
     this: *mut c_void,
     tiled: *mut u8,
     plane: u32,
@@ -559,7 +559,7 @@ unsafe extern "system" fn xg_copy_into(
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe extern "system" fn xg_copy_from(
+unsafe extern "win64" fn xg_copy_from(
     this: *mut c_void,
     linear: *mut u8,
     plane: u32,
@@ -624,7 +624,7 @@ unsafe extern "system" fn xg_copy_from(
     S_OK
 }
 
-unsafe extern "system" fn xg_get_tiling(
+unsafe extern "win64" fn xg_get_tiling(
     this: *mut c_void,
     tiles: *mut u32,
     packed: *mut XgPackedMips,
@@ -693,7 +693,7 @@ unsafe extern "system" fn xg_get_tiling(
     S_OK
 }
 
-unsafe extern "system" fn xg_unused(_this: *mut c_void) -> i32 {
+unsafe extern "win64" fn xg_unused(_this: *mut c_void) -> i32 {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         crate::crash::log_line("XGTextureAddressComputer: unimplemented method called");

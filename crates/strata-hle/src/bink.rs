@@ -234,12 +234,12 @@ fn deferred_skip_handles() -> &'static std::sync::Mutex<std::collections::HashSe
     DEFERRED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
 }
 
-unsafe extern "system" fn bink_open(name: *const i8, flags: u32) -> *mut c_void {
+unsafe extern "win64" fn bink_open(name: *const i8, flags: u32) -> *mut c_void {
     let skip = should_skip_bink_with_flags(flags)
         || should_skip_intro()
         || crate::title_hooks::skip_to_iis_enabled();
     if let Some(ffi) = host_bink() {
-        let f: unsafe extern "system" fn(*const i8, u32) -> *mut c_void =
+        let f: unsafe extern "win64" fn(*const i8, u32) -> *mut c_void =
             unsafe { std::mem::transmute(ffi.bink_open) };
         let handle = unsafe { f(name, flags) };
         if !handle.is_null() {
@@ -264,7 +264,7 @@ unsafe extern "system" fn bink_open(name: *const i8, flags: u32) -> *mut c_void 
     alloc_synthetic_bink(false)
 }
 
-unsafe extern "system" fn bink_close(handle: *mut c_void) {
+unsafe extern "win64" fn bink_close(handle: *mut c_void) {
     if handle.is_null() {
         return;
     }
@@ -285,13 +285,13 @@ unsafe extern "system" fn bink_close(handle: *mut c_void) {
         return;
     }
     if let Some(ffi) = host_bink() {
-        let f: unsafe extern "system" fn(*mut c_void) =
+        let f: unsafe extern "win64" fn(*mut c_void) =
             unsafe { std::mem::transmute(ffi.bink_close) };
         unsafe { f(handle) };
     }
 }
 
-unsafe extern "system" fn bink_do_frame(handle: *mut c_void) -> i32 {
+unsafe extern "win64" fn bink_do_frame(handle: *mut c_void) -> i32 {
     if handle.is_null() {
         return 0;
     }
@@ -301,14 +301,14 @@ unsafe extern "system" fn bink_do_frame(handle: *mut c_void) -> i32 {
     if let Some(ffi) = host_bink()
         && ffi.bink_do_frame != 0
     {
-        let f: unsafe extern "system" fn(*mut c_void) -> i32 =
+        let f: unsafe extern "win64" fn(*mut c_void) -> i32 =
             unsafe { std::mem::transmute(ffi.bink_do_frame) };
         return unsafe { f(handle) };
     }
     0
 }
 
-unsafe extern "system" fn bink_next_frame(handle: *mut c_void) {
+unsafe extern "win64" fn bink_next_frame(handle: *mut c_void) {
     if handle.is_null() {
         return;
     }
@@ -330,27 +330,27 @@ unsafe extern "system" fn bink_next_frame(handle: *mut c_void) {
     if let Some(ffi) = host_bink()
         && ffi.bink_next_frame != 0
     {
-        let f: unsafe extern "system" fn(*mut c_void) =
+        let f: unsafe extern "win64" fn(*mut c_void) =
             unsafe { std::mem::transmute(ffi.bink_next_frame) };
         unsafe { f(handle) };
     }
 }
 
-unsafe extern "system" fn bink_wait(handle: *mut c_void) -> i32 {
+unsafe extern "win64" fn bink_wait(handle: *mut c_void) -> i32 {
     if handle.is_null() || is_synthetic_handle(handle) {
         return 0;
     }
     if let Some(ffi) = host_bink()
         && ffi.bink_wait != 0
     {
-        let f: unsafe extern "system" fn(*mut c_void) -> i32 =
+        let f: unsafe extern "win64" fn(*mut c_void) -> i32 =
             unsafe { std::mem::transmute(ffi.bink_wait) };
         return unsafe { f(handle) };
     }
     0
 }
 
-unsafe extern "system" fn bink_copy_to_buffer(
+unsafe extern "win64" fn bink_copy_to_buffer(
     handle: *mut c_void,
     dest: *mut c_void,
     dest_pitch: i32,
@@ -370,14 +370,14 @@ unsafe extern "system" fn bink_copy_to_buffer(
             dest as u64,
             u64::from(dest_pitch.unsigned_abs()) * u64::from(dest_height),
         );
-        let f: unsafe extern "system" fn(*mut c_void, *mut c_void, i32, u32, u32, u32, u32) -> i32 =
+        let f: unsafe extern "win64" fn(*mut c_void, *mut c_void, i32, u32, u32, u32, u32) -> i32 =
             unsafe { std::mem::transmute(ffi.bink_copy_to_buffer) };
         return unsafe { f(handle, dest, dest_pitch, dest_height, dest_x, dest_y, flags) };
     }
     0
 }
 
-unsafe extern "system" fn bink_copy_to_buffer_rect(
+unsafe extern "win64" fn bink_copy_to_buffer_rect(
     handle: *mut c_void,
     dest: *mut c_void,
     dest_pitch: i32,
@@ -396,7 +396,7 @@ unsafe extern "system" fn bink_copy_to_buffer_rect(
     if let Some(ffi) = host_bink()
         && ffi.bink_copy_to_buffer_rect != 0
     {
-        let f: unsafe extern "system" fn(
+        let f: unsafe extern "win64" fn(
             *mut c_void,
             *mut c_void,
             i32,
@@ -428,7 +428,7 @@ unsafe extern "system" fn bink_copy_to_buffer_rect(
     0
 }
 
-unsafe extern "system" fn bink_goto(handle: *mut c_void, frame: u32, flags: i32) {
+unsafe extern "win64" fn bink_goto(handle: *mut c_void, frame: u32, flags: i32) {
     if handle.is_null() {
         return;
     }
@@ -450,48 +450,48 @@ unsafe extern "system" fn bink_goto(handle: *mut c_void, frame: u32, flags: i32)
     if let Some(ffi) = host_bink()
         && ffi.bink_goto != 0
     {
-        let f: unsafe extern "system" fn(*mut c_void, u32, i32) =
+        let f: unsafe extern "win64" fn(*mut c_void, u32, i32) =
             unsafe { std::mem::transmute(ffi.bink_goto) };
         unsafe { f(handle, frame, flags) };
     }
 }
 
-unsafe extern "system" fn bink_should_skip(handle: *mut c_void) -> i32 {
+unsafe extern "win64" fn bink_should_skip(handle: *mut c_void) -> i32 {
     if handle.is_null() || is_synthetic_handle(handle) {
         return 0;
     }
     if let Some(ffi) = host_bink()
         && ffi.bink_should_skip != 0
     {
-        let f: unsafe extern "system" fn(*mut c_void) -> i32 =
+        let f: unsafe extern "win64" fn(*mut c_void) -> i32 =
             unsafe { std::mem::transmute(ffi.bink_should_skip) };
         return unsafe { f(handle) };
     }
     0
 }
 
-unsafe extern "system" fn bink_pause(handle: *mut c_void, pause: i32) -> i32 {
+unsafe extern "win64" fn bink_pause(handle: *mut c_void, pause: i32) -> i32 {
     if handle.is_null() || is_synthetic_handle(handle) {
         return pause;
     }
     if let Some(ffi) = host_bink()
         && ffi.bink_pause != 0
     {
-        let f: unsafe extern "system" fn(*mut c_void, i32) -> i32 =
+        let f: unsafe extern "win64" fn(*mut c_void, i32) -> i32 =
             unsafe { std::mem::transmute(ffi.bink_pause) };
         return unsafe { f(handle, pause) };
     }
     pause
 }
 
-unsafe extern "system" fn bink_set_volume(handle: *mut c_void, track: u32, vol: i32) {
+unsafe extern "win64" fn bink_set_volume(handle: *mut c_void, track: u32, vol: i32) {
     if handle.is_null() || is_synthetic_handle(handle) {
         return;
     }
     if let Some(ffi) = host_bink()
         && ffi.bink_set_volume != 0
     {
-        let f: unsafe extern "system" fn(*mut c_void, u32, i32) =
+        let f: unsafe extern "win64" fn(*mut c_void, u32, i32) =
             unsafe { std::mem::transmute(ffi.bink_set_volume) };
         unsafe { f(handle, track, vol) };
     }
@@ -507,7 +507,7 @@ const TRACE_NAMES: [&str; 7] = [
     "BinkNextFrame",
 ];
 
-type TraceExport = unsafe extern "system" fn(usize, usize, usize, usize) -> usize;
+type TraceExport = unsafe extern "win64" fn(usize, usize, usize, usize) -> usize;
 
 const TRACE_WRAPPERS: [TraceExport; 7] = [
     trace_open_with_options,
@@ -616,7 +616,7 @@ unsafe fn read_bink_header(hbink: usize) -> Option<BinkHeader> {
     Some(unsafe { std::ptr::read_unaligned(hbink as *const BinkHeader) })
 }
 
-unsafe extern "system" fn trace_open_with_options(
+unsafe extern "win64" fn trace_open_with_options(
     a0: usize,
     a1: usize,
     a2: usize,
@@ -645,7 +645,7 @@ unsafe extern "system" fn trace_open_with_options(
     ret
 }
 
-unsafe extern "system" fn trace_register_frame_buffers(
+unsafe extern "win64" fn trace_register_frame_buffers(
     a0: usize,
     a1: usize,
     a2: usize,
@@ -682,7 +682,7 @@ unsafe extern "system" fn trace_register_frame_buffers(
     ret
 }
 
-unsafe extern "system" fn trace_start_async_thread(
+unsafe extern "win64" fn trace_start_async_thread(
     a0: usize,
     a1: usize,
     a2: usize,
@@ -695,7 +695,7 @@ unsafe extern "system" fn trace_start_async_thread(
     ret
 }
 
-unsafe extern "system" fn trace_do_frame_async_multi(
+unsafe extern "win64" fn trace_do_frame_async_multi(
     a0: usize,
     a1: usize,
     a2: usize,
@@ -710,7 +710,7 @@ unsafe extern "system" fn trace_do_frame_async_multi(
     ret
 }
 
-unsafe extern "system" fn trace_do_frame_async_wait(
+unsafe extern "win64" fn trace_do_frame_async_wait(
     a0: usize,
     a1: usize,
     a2: usize,
@@ -763,7 +763,7 @@ unsafe extern "system" fn trace_do_frame_async_wait(
     ret
 }
 
-unsafe extern "system" fn trace_wait(a0: usize, a1: usize, a2: usize, a3: usize) -> usize {
+unsafe extern "win64" fn trace_wait(a0: usize, a1: usize, a2: usize, a3: usize) -> usize {
     let ret = unsafe { trace_forward(5, a0, a1, a2, a3) };
     if TRACE_COUNTS[5].fetch_add(1, Ordering::Relaxed) < 12 {
         eprintln!("[TRACE_BINK] BinkWait(hbink={a0:#x}) -> ret={ret}");
@@ -771,7 +771,7 @@ unsafe extern "system" fn trace_wait(a0: usize, a1: usize, a2: usize, a3: usize)
     ret
 }
 
-unsafe extern "system" fn trace_next_frame(a0: usize, a1: usize, a2: usize, a3: usize) -> usize {
+unsafe extern "win64" fn trace_next_frame(a0: usize, a1: usize, a2: usize, a3: usize) -> usize {
     let ret = unsafe { trace_forward(6, a0, a1, a2, a3) };
     if TRACE_COUNTS[6].fetch_add(1, Ordering::Relaxed) < 12 {
         if let Some(hdr) = unsafe { read_bink_header(a0) } {
@@ -911,7 +911,7 @@ pub mod title_skip {
         "BinkGoto",
     ];
     const CLOSE: usize = 0;
-    type Export = extern "system" fn(*mut Movie, usize, usize, usize) -> usize;
+    type Export = extern "win64" fn(*mut Movie, usize, usize, usize) -> usize;
     const WRAPPERS: [Export; 9] = [
         close,
         wait,
@@ -1019,7 +1019,7 @@ pub mod title_skip {
         skip
     }
 
-    extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    extern "win64" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
         if let Some(m) = MOVIES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             m.remove(&(movie as usize));
         }
@@ -1028,7 +1028,7 @@ pub mod title_skip {
 
     macro_rules! wrapper {
         ($name:ident, $i:literal, $skipped:expr) => {
-            extern "system" fn $name(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+            extern "win64" fn $name(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
                 if skipped(movie) {
                     return $skipped;
                 }
@@ -1062,7 +1062,7 @@ pub mod title_skip {
 
         #[test]
         fn only_bink_exports_are_wrapped() {
-            extern "system" fn f(_: *mut Movie, _: usize, _: usize, _: usize) -> usize {
+            extern "win64" fn f(_: *mut Movie, _: usize, _: usize, _: usize) -> usize {
                 0
             }
             let a = f as *const () as usize;

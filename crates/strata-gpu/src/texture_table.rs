@@ -168,6 +168,10 @@ struct Held {
     /// Once more is made of its memory, now there is something else in it.
     again: bool,
     age: u64,
+    /// Global watch epoch when `e.watch` was last verified (`0` = unverified).
+    watch_epoch: u64,
+    /// Last `clock_sec` reported to `evictor.on_gpu_read`.
+    evict_sec: u64,
     /// [`LookupTable::age`] when it last turned out to be in use.
     seen: u64,
 }
@@ -251,6 +255,8 @@ pub(super) struct LookupTable {
     blocks: Vec<u64>,
     /// The other list of the two that take turns as the cache's `touched`.
     spare: Vec<(u64, u64)>,
+    /// Reusable index scratch for `catch_up` (avoids per-draw `Vec::new()`).
+    again_spare: Vec<u32>,
     /// Room for the ranges of the images being drawn to.
     later: Vec<(u64, u64)>,
     ranges_stale: bool,
@@ -323,6 +329,7 @@ impl LookupTable {
             ends: Vec::new(),
             blocks: Vec::new(),
             spare: Vec::new(),
+            again_spare: Vec::new(),
             later: Vec::new(),
             ranges_stale: false,
             fresh: Vec::new(),
@@ -656,6 +663,8 @@ impl LookupTable {
             again: false,
             age: self.age,
             seen: self.age,
+            watch_epoch: 0,
+            evict_sec: 0,
         });
         self.by_key.insert(key, i);
         self.fresh.push(i);
@@ -1393,6 +1402,8 @@ impl TextureCache {
             again: false,
             age: t.age,
             seen: t.age,
+            watch_epoch: 0,
+            evict_sec: 0,
         });
         t.by_key.insert(key, i);
         t.fresh.push(i);
@@ -1417,6 +1428,44 @@ impl TextureCache {
         let dim = IMAGE_DIMS[bank as usize];
         let new = h.slot == 0;
         let k = key(&words, None);
+        // Fast path: already-bound clean entry with unchanged watch and no
+        // overlapping late write-backs. Skips `sampled_view` and the
+        // `shared.acquire` + `shared.release` mutex round-trip.
+        let cur_watch_ep = super::current_watch_epoch();
+        let fast_slot = if !new
+            && h.own
+            && h.slot > NULL_SLOT
+            && !h.waiting
+            && !h.freed
+            && h.retired.is_none()
+            && let Some(e) = self.textures.get(&k)
+            && !e.dirty
+            && e.clean_epoch == self.bind_epoch
+            && e.pending.is_none()
+            && match (e.watch, WATCH.get().copied()) {
+                (Some((tok, _)), Some(w)) => {
+                    (cur_watch_ep != 0 && (tok & 1) == 0 && h.watch_epoch == cur_watch_ep)
+                        || (w.token)(e.base_address, e.footprint as u64) == Some(tok)
+                }
+                (None, Some(_)) => false,
+                (_, None) => true,
+            }
+            && (self.late_write_backs.is_empty()
+                || e.base_address >= self.late_wb_max
+                || e.base_address.saturating_add(e.footprint as u64) <= self.late_wb_min)
+        {
+            Some(e.slot)
+        } else {
+            None
+        };
+        if let Some(slot) = fast_slot {
+            h.watch_epoch = cur_watch_ep;
+            if h.evict_sec != self.clock_sec {
+                h.evict_sec = self.clock_sec;
+                self.evictor.on_gpu_read(slot, self.clock_sec);
+            }
+            return Ok(());
+        }
         // Its image was evicted: made again at once while there is room (the
         // shaders that read it would show black first), else only if a shader
         // still asks.
@@ -1541,7 +1590,8 @@ impl TextureCache {
             &bases[..n]
         };
         let mut later = std::mem::take(&mut t.later);
-        let mut again: Vec<u32> = Vec::new();
+        let mut again = std::mem::take(&mut t.again_spare);
+        again.clear();
         // Checking an entry may drop another's image.
         for round in 0..4 {
             // The two lists keep their room: a new one at each draw grew
@@ -1598,6 +1648,8 @@ impl TextureCache {
             }
         }
         self.touched.append(&mut later);
+        again.clear();
+        t.again_spare = again;
         t.later = later;
         ENTRIES.store(t.by_key.len() as u64, Relaxed);
         Ok(())
@@ -2228,6 +2280,8 @@ mod tests {
             again: false,
             age: 1,
             seen: 1,
+            watch_epoch: 0,
+            evict_sec: 0,
         }));
         assert!(
             t.keep(0),

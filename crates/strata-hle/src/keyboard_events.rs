@@ -293,7 +293,7 @@ pub fn detach_ime(hwnd: *mut std::ffi::c_void) -> bool {
             ) -> *const std::ffi::c_void;
         }
         type ImmAssociateContextExFn =
-            unsafe extern "system" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, u32) -> i32;
+            unsafe extern "win64" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, u32) -> i32;
         // SAFETY: dynamically resolves `ImmAssociateContextEx` from system `imm32.dll`.
         unsafe {
             let module = LoadLibraryA(c"imm32.dll".as_ptr());

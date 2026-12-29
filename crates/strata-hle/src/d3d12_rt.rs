@@ -26,14 +26,22 @@ pub const HEADER_BYTES: u64 = 64;
 /// Box nodes use 112 bytes and pad to 128: node pointers (`address >> 3`
 /// with the type in the low 3 bits) need 64-byte-aligned nodes.
 pub const BOX_BYTES: u64 = 128;
+/// Compact FP16 4-wide box node size (64 bytes = 4×16B reads in `spirv_bvh.rs`).
+pub const BOX16_BYTES: u64 = 64;
 pub const TRIANGLE_BYTES: u64 = 64;
 pub const AABB_BYTES: u64 = 64;
 pub const INSTANCE_BYTES: u64 = 128;
 pub const TYPE_TRIANGLE: u32 = 0;
+pub const TYPE_BOX16: u32 = 4;
 pub const TYPE_BOX: u32 = 5;
 pub const TYPE_INSTANCE: u32 = 6;
 pub const TYPE_PROCEDURAL: u32 = 7;
 pub const INVALID: u32 = u32::MAX;
+
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE`.
+pub const BUILD_FLAG_ALLOW_UPDATE: u32 = 0x1;
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE`.
+pub const BUILD_FLAG_PERFORM_UPDATE: u32 = 0x8;
 
 /// Valid D3D12 raytracing acceleration structure build flags (`0x3F`).
 pub const VALID_BUILD_FLAGS_MASK: u32 = 0x3F;
@@ -599,7 +607,249 @@ fn bounds_of(items: &[Item]) -> Bounds4 {
     b
 }
 
-/// The tree over all of `leaves`: split in two from the top ([`split`]), its
+/// Whether bounded spatial splits (SBVH) are enabled for static triangle BLASes
+/// (`STRATA_BVH_SPATIAL_SPLITS=1`, opt-in).
+pub fn spatial_splits_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envx::var("STRATA_BVH_SPATIAL_SPLITS")
+            .ok()
+            .is_some_and(|v| v.trim() == "1")
+    })
+}
+
+/// Whether compact `Box16` (64B FP16) + multi-triangle leaf packing is enabled
+/// (`STRATA_BVH_COMPACT_NODES=1`, opt-in so default `Box32` BMA layout stays untouched).
+pub fn compact_nodes_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envx::var("STRATA_BVH_COMPACT_NODES")
+            .ok()
+            .is_some_and(|v| v.trim() == "1")
+    })
+}
+
+/// Conservative outward FP16 rounding toward `-inf` (guarantees quantized min <= v).
+pub fn f32_to_f16_floor(v: f32) -> u16 {
+    if !v.is_finite() {
+        return if v.is_sign_negative() { 0xFBFF } else { 0x7BFF };
+    }
+    let h = f32_to_f16(v);
+    let back = half(h);
+    if back <= v {
+        return h;
+    }
+    // Step one ULP toward -inf.
+    if h == 0x0000 {
+        0x8001 // -min_subnormal
+    } else if h & 0x8000 == 0 {
+        h.saturating_sub(1)
+    } else {
+        (h + 1).min(0xFBFF)
+    }
+}
+
+/// Conservative outward FP16 rounding toward `+inf` (guarantees quantized max >= v).
+pub fn f32_to_f16_ceil(v: f32) -> u16 {
+    if !v.is_finite() {
+        return if v.is_sign_negative() { 0xFBFF } else { 0x7BFF };
+    }
+    let h = f32_to_f16(v);
+    let back = half(h);
+    if back >= v {
+        return h;
+    }
+    // Step one ULP toward +inf.
+    if h == 0x8000 {
+        0x0001 // +min_subnormal
+    } else if h & 0x8000 != 0 {
+        h - 1
+    } else {
+        (h + 1).min(0x7BFF)
+    }
+}
+
+/// Returns `true` if `b` is finite and fits safely inside finite IEEE-754 FP16 range.
+fn bounds_fit_f16(b: &Aabb) -> bool {
+    b.min
+        .iter()
+        .chain(&b.max)
+        .all(|v| v.is_finite() && v.abs() <= 65000.0)
+}
+
+/// Clips a convex polygon against `p[axis] <= plane` (if `keep_below`) or `p[axis] >= plane`.
+fn clip_poly_plane(poly: &[[f32; 3]], axis: usize, plane: f32, keep_below: bool) -> Vec<[f32; 3]> {
+    if poly.is_empty() {
+        return Vec::new();
+    }
+    let inside = |p: [f32; 3]| {
+        if keep_below {
+            p[axis] <= plane
+        } else {
+            p[axis] >= plane
+        }
+    };
+    let mut out = Vec::with_capacity(poly.len() + 1);
+    let mut prev = *poly.last().unwrap();
+    let mut prev_in = inside(prev);
+    for &curr in poly {
+        let curr_in = inside(curr);
+        if curr_in != prev_in {
+            let denom = curr[axis] - prev[axis];
+            let t = if denom.abs() > 1e-12 {
+                ((plane - prev[axis]) / denom).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            let mut hit = std::array::from_fn(|a| prev[a] + t * (curr[a] - prev[a]));
+            hit[axis] = plane;
+            out.push(hit);
+        }
+        if curr_in {
+            out.push(curr);
+        }
+        prev = curr;
+        prev_in = curr_in;
+    }
+    out
+}
+
+/// Clips a triangle's vertices to an axis-aligned half-space and returns the tight AABB.
+fn clip_triangle_halfspace(
+    verts: [[f32; 3]; 3],
+    axis: usize,
+    plane: f32,
+    keep_below: bool,
+) -> Option<Aabb> {
+    let clipped = clip_poly_plane(&verts, axis, plane, keep_below);
+    if clipped.is_empty() {
+        return None;
+    }
+    let mut b = Aabb::EMPTY;
+    for p in clipped {
+        b.grow(p);
+    }
+    Some(b)
+}
+
+/// Attempts a single bounded SBVH spatial split on `items` when object-split child overlap
+/// is significant. Returns `Some((left_items, right_items))` if spatial SAH strictly beats
+/// `obj_cost` and stays within `ref_budget`.
+fn try_spatial_split(
+    items: &[Item],
+    leaves: &[Leaf],
+    node_bounds: &Bounds4,
+    obj_cost: f32,
+    ref_budget: &mut usize,
+) -> Option<(Vec<Item>, Vec<Item>)> {
+    if items.len() <= SWEEP_MOST || *ref_budget == 0 {
+        return None;
+    }
+    const SPATIAL_BINS: usize = 8;
+    let mut best = (obj_cost * 0.85, 0usize, 0.0f32);
+    for a in 0..3 {
+        let lo = node_bounds.min[a];
+        let hi = node_bounds.max[a];
+        let ext = hi - lo;
+        if !ext.is_finite() || ext <= 1e-4 {
+            continue;
+        }
+        let step = ext / SPATIAL_BINS as f32;
+        for plane_idx in 1..SPATIAL_BINS {
+            let plane = lo + step * plane_idx as f32;
+            let (mut lb, mut rb) = (Bounds4::EMPTY, Bounds4::EMPTY);
+            let (mut lc, mut rc) = (0usize, 0usize);
+            for it in items {
+                let l_in = it.bounds.min[a] < plane;
+                let r_in = it.bounds.max[a] > plane;
+                if l_in && !r_in {
+                    lb.add(&it.bounds);
+                    lc += 1;
+                } else if r_in && !l_in {
+                    rb.add(&it.bounds);
+                    rc += 1;
+                } else {
+                    let mut cl = it.bounds;
+                    cl.max[a] = cl.max[a].min(plane);
+                    let mut cr = it.bounds;
+                    cr.min[a] = cr.min[a].max(plane);
+                    lb.add(&cl);
+                    rb.add(&cr);
+                    lc += 1;
+                    rc += 1;
+                }
+            }
+            let dup = (lc + rc).saturating_sub(items.len());
+            if lc > 0 && rc > 0 && dup <= *ref_budget {
+                let cost = lb.area() * lc as f32 + rb.area() * rc as f32;
+                if cost < best.0 {
+                    best = (cost, a, plane);
+                }
+            }
+        }
+    }
+    if best.0 >= obj_cost * 0.85 {
+        return None;
+    }
+    let (_, axis, plane) = best;
+    let mut left = Vec::with_capacity(items.len());
+    let mut right = Vec::with_capacity(items.len());
+    for &it in items {
+        let l_in = it.bounds.min[a_idx(axis)] < plane;
+        let r_in = it.bounds.max[a_idx(axis)] > plane;
+        if l_in && !r_in {
+            left.push(it);
+        } else if r_in && !l_in {
+            right.push(it);
+        } else {
+            let leaf = &leaves[it.leaf];
+            let (lb, rb) = if leaf.kind == TYPE_TRIANGLE && leaf.bytes.len() >= 36 {
+                let v = std::array::from_fn(|k| {
+                    std::array::from_fn(|c| {
+                        let off = (k * 3 + c) * 4;
+                        f32::from_le_bytes(leaf.bytes[off..off + 4].try_into().unwrap())
+                    })
+                });
+                (
+                    clip_triangle_halfspace(v, axis, plane, true),
+                    clip_triangle_halfspace(v, axis, plane, false),
+                )
+            } else {
+                let mut l = Aabb {
+                    min: [it.bounds.min[0], it.bounds.min[1], it.bounds.min[2]],
+                    max: [it.bounds.max[0], it.bounds.max[1], it.bounds.max[2]],
+                };
+                l.max[axis] = l.max[axis].min(plane);
+                let mut r = Aabb {
+                    min: [it.bounds.min[0], it.bounds.min[1], it.bounds.min[2]],
+                    max: [it.bounds.max[0], it.bounds.max[1], it.bounds.max[2]],
+                };
+                r.min[axis] = r.min[axis].max(plane);
+                (Some(l), Some(r))
+            };
+            if let Some(b) = lb {
+                left.push(Item::of(it.leaf, &b));
+            }
+            if let Some(b) = rb {
+                right.push(Item::of(it.leaf, &b));
+            }
+        }
+    }
+    if left.is_empty() || right.is_empty() {
+        return None;
+    }
+    let dup = (left.len() + right.len()).saturating_sub(items.len());
+    *ref_budget = ref_budget.saturating_sub(dup);
+    Some((left, right))
+}
+
+#[inline]
+const fn a_idx(axis: usize) -> usize {
+    axis
+}
+
+/// The tree over all of `leaves`: split in two from the top ([`split`]), with
+/// optional bounded spatial splits (SBVH) for static triangle BLASes, its
 /// costly parts moved to where they cost least if it is `kept` ([`reinsert`]),
 /// then made four-wide ([`widen`]).
 fn tree(leaves: &[Leaf], kept: bool) -> Node {
@@ -608,12 +858,78 @@ fn tree(leaves: &[Leaf], kept: bool) -> Node {
         .enumerate()
         .map(|(k, l)| Item::of(k, &l.bounds))
         .collect();
+    if kept && spatial_splits_enabled() && leaves.len() > SWEEP_MOST {
+        let root_bounds = bounds_of(&items);
+        let root_sa = root_bounds.area();
+        if root_sa > 1e-6 && leaves.iter().all(|l| l.kind == TYPE_TRIANGLE) {
+            let mut ref_budget = (leaves.len() / 4).min(4096);
+            let mut nodes: Vec<Pair> = Vec::with_capacity(2 * items.len() + ref_budget * 2);
+            let root_idx = halve_sbvh(
+                &mut items,
+                leaves,
+                &mut nodes,
+                NONE,
+                root_sa,
+                &mut ref_budget,
+            );
+            reinsert(&mut nodes);
+            return widen(&nodes, root_idx);
+        }
+    }
     let mut nodes = vec![Pair::EMPTY; 2 * items.len() - 1];
     halve(&mut items, &mut nodes, 0, NONE);
     if kept {
         reinsert(&mut nodes);
     }
     widen(&nodes, 0)
+}
+
+/// Recursive SBVH builder supporting bounded spatial splits into a flat `Vec<Pair>`.
+fn halve_sbvh(
+    items: &mut [Item],
+    leaves: &[Leaf],
+    nodes: &mut Vec<Pair>,
+    parent: u32,
+    root_sa: f32,
+    ref_budget: &mut usize,
+) -> u32 {
+    let at = nodes.len() as u32;
+    nodes.push(Pair::EMPTY);
+    nodes[at as usize].parent = parent;
+    if let [only] = items {
+        nodes[at as usize].bounds = only.bounds;
+        nodes[at as usize].leaf = only.leaf as u32;
+        return at;
+    }
+    let nb = bounds_of(items);
+    nodes[at as usize].bounds = nb;
+    let mid = split(items);
+    let lb = bounds_of(&items[..mid]);
+    let rb = bounds_of(&items[mid..]);
+    let overlap_sa = overlap_area(&lb, &rb);
+    if overlap_sa > 0.05 * root_sa && *ref_budget > 0 {
+        let obj_cost = lb.area() * mid as f32 + rb.area() * (items.len() - mid) as f32;
+        if let Some((mut left_items, mut right_items)) =
+            try_spatial_split(items, leaves, &nb, obj_cost, ref_budget)
+        {
+            let ka = halve_sbvh(&mut left_items, leaves, nodes, at, root_sa, ref_budget);
+            let kb = halve_sbvh(&mut right_items, leaves, nodes, at, root_sa, ref_budget);
+            nodes[at as usize].kids = [ka, kb];
+            return at;
+        }
+    }
+    let (a, b) = items.split_at_mut(mid);
+    let ka = halve_sbvh(a, leaves, nodes, at, root_sa, ref_budget);
+    let kb = halve_sbvh(b, leaves, nodes, at, root_sa, ref_budget);
+    nodes[at as usize].kids = [ka, kb];
+    at
+}
+
+#[inline]
+fn overlap_area(a: &Bounds4, b: &Bounds4) -> f32 {
+    let d: [f32; 3] =
+        std::array::from_fn(|k| (a.max[k].min(b.max[k]) - a.min[k].max(b.min[k])).max(0.0));
+    d[0] * d[1] + d[1] * d[2] + d[2] * d[0]
 }
 
 const NONE: u32 = u32::MAX;
@@ -893,7 +1209,9 @@ pub fn max_size(prims: u64, leaf_bytes: u64) -> u64 {
     HEADER_BYTES + prims.max(1) * (BOX_BYTES + leaf_bytes)
 }
 
-/// Serializes the tree: box nodes first (root at `HEADER_BYTES`), then leaves.
+/// Serializes the tree in depth-first (DFS) pre-order for better L1/L2 cache
+/// locality during stack traversal: box nodes first (root at `HEADER_BYTES`),
+/// then leaves.
 fn serialize(root: &Node, leaves: &[Leaf]) -> (Vec<u8>, u32) {
     let inner = count_inner(root);
     let leaf_base = HEADER_BYTES + inner * BOX_BYTES;
@@ -907,23 +1225,18 @@ fn serialize(root: &Node, leaves: &[Leaf]) -> (Vec<u8>, u32) {
     let mut out = vec![0u8; total as usize];
     // Every node is 64-byte aligned, so `off / 8` has its low 3 bits free.
     let ptr = |off: u64, kind: u32| (off / 8) as u32 | kind;
-    // Breadth-first placement of box nodes.
+    // Depth-first pre-order placement of box nodes.
     let mut next_box = HEADER_BYTES;
-    let mut queue: std::collections::VecDeque<(&Node, u64)> = std::collections::VecDeque::new();
+    let mut stack: Vec<(&Node, u64, u32, u16)> = Vec::new();
     let root_ptr = match root {
         Node::Leaf(i) => ptr(leaf_off[*i], leaves[*i].kind),
         Node::Inner(..) => {
-            queue.push_back((root, next_box));
+            stack.push((root, next_box, INVALID, 0u16));
             next_box += BOX_BYTES;
             ptr(HEADER_BYTES, TYPE_BOX)
         }
     };
-    // (node, byte offset, parent pointer, depth)
-    let mut queue: std::collections::VecDeque<(&Node, u64, u32, u16)> = queue
-        .into_iter()
-        .map(|(n, o)| (n, o, INVALID, 0u16))
-        .collect();
-    while let Some((node, off, parent, depth)) = queue.pop_front() {
+    while let Some((node, off, parent, depth)) = stack.pop() {
         let Node::Inner(children, parent_bounds) = node else {
             continue;
         };
@@ -931,13 +1244,14 @@ fn serialize(root: &Node, leaves: &[Leaf]) -> (Vec<u8>, u32) {
         let self_ptr = ptr(off, TYPE_BOX);
         let o = off as usize;
         let mut priors = [0u16; 4];
+        let mut child_boxes: Vec<(&Node, u64, u32, u16)> = Vec::new();
         for slot in 0..4 {
             let (p, b) = match children.get(slot) {
                 Some(Node::Leaf(i)) => (ptr(leaf_off[*i], leaves[*i].kind), leaves[*i].bounds),
                 Some(c @ Node::Inner(_, b)) => {
                     let child_off = next_box;
                     next_box += BOX_BYTES;
-                    queue.push_back((c, child_off, self_ptr, depth.saturating_add(1)));
+                    child_boxes.push((c, child_off, self_ptr, depth.saturating_add(1)));
                     (ptr(child_off, TYPE_BOX), *b)
                 }
                 None => (
@@ -959,6 +1273,10 @@ fn serialize(root: &Node, leaves: &[Leaf]) -> (Vec<u8>, u32) {
                 priors[slot] = f32_to_f16((b.surface_area() / parent_sa).clamp(0.0, 1.0));
             }
         }
+        // Push children in reverse so slot 0 is popped first (DFS pre-order).
+        for entry in child_boxes.into_iter().rev() {
+            stack.push(entry);
+        }
         // Strata metadata in the Box32 trailer [112..128], which the RDNA2
         // box test never reads (see `strata_shader::bvh::Box32Meta`).
         let meta = strata_shader::bvh::Box32Meta {
@@ -973,6 +1291,420 @@ fn serialize(root: &Node, leaves: &[Leaf]) -> (Vec<u8>, u32) {
         out[off as usize..off as usize + l.bytes.len()].copy_from_slice(&l.bytes);
     }
     (out, root_ptr)
+}
+
+/// Packs up to 4 triangles sharing ≤5 vertices into 64-byte RDNA2 multi-triangle
+/// leaf nodes (matching `strata_shader::bvh::TRIANGLE_VERTICES`).
+/// Returns `(packed_leaf_blobs, leaf_refs)` where each `leaf_ref` is
+/// `(blob_index, tri_kind 0..=3, aabb)`.
+fn pack_triangle_leaves(leaves: &[Leaf]) -> (Vec<[u8; 64]>, Vec<(usize, u32, Aabb)>) {
+    let mut blobs: Vec<[u8; 64]> = Vec::new();
+    let mut refs: Vec<(usize, u32, Aabb)> = Vec::with_capacity(leaves.len());
+    let mut used = vec![false; leaves.len()];
+    let verts_of = |l: &Leaf| -> [[f32; 3]; 3] {
+        std::array::from_fn(|k| {
+            std::array::from_fn(|c| {
+                let off = (k * 3 + c) * 4;
+                f32::from_le_bytes(l.bytes[off..off + 4].try_into().unwrap())
+            })
+        })
+    };
+    for i in 0..leaves.len() {
+        if used[i] || leaves[i].kind != TYPE_TRIANGLE || leaves[i].bytes.len() < 36 {
+            continue;
+        }
+        used[i] = true;
+        let v_first = verts_of(&leaves[i]);
+        let mut verts: Vec<[f32; 3]> = vec![v_first[0], v_first[1], v_first[2]];
+        let mut slots: Vec<(usize, u32, u8)> = vec![(i, 0, 1u8 | (2u8 << 2))];
+        // Greedily pack up to 3 more triangles that share vertices with the current 5-vertex strip.
+        let search_end = (i + 32).min(leaves.len());
+        for j in (i + 1)..search_end {
+            if slots.len() >= 4 {
+                break;
+            }
+            if used[j] || leaves[j].kind != TYPE_TRIANGLE || leaves[j].bytes.len() < 36 {
+                continue;
+            }
+            let vj = verts_of(&leaves[j]);
+            let slot_idx = slots.len();
+            let req = strata_shader::bvh::TRIANGLE_VERTICES[slot_idx];
+            // Check if we can match/assign vertices to `req` without exceeding 5 vertices.
+            let mut trial = verts.clone();
+            let mut ok = true;
+            let mut matched = [false; 3];
+            let mut perm = [0u8; 3];
+            for (r_pos, &slot_v) in req.iter().enumerate() {
+                if slot_v < trial.len() {
+                    if let Some(pos) = (0..3).find(|&k| !matched[k] && vj[k] == trial[slot_v]) {
+                        matched[pos] = true;
+                        perm[r_pos] = pos as u8;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            for (r_pos, &slot_v) in req.iter().enumerate() {
+                if slot_v >= trial.len() {
+                    if let Some(pos) = (0..3).find(|&k| !matched[k]) {
+                        matched[pos] = true;
+                        perm[r_pos] = pos as u8;
+                        while trial.len() <= slot_v {
+                            trial.push(vj[pos]);
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && trial.len() <= 5 {
+                verts = trial;
+                used[j] = true;
+                // Map original triangle's corners 1 and 2 to the slot's local corner indices.
+                let w1 = (0..3).find(|&r| perm[r] == 1).unwrap_or(1) as u8;
+                let w2 = (0..3).find(|&r| perm[r] == 2).unwrap_or(2) as u8;
+                slots.push((j, slot_idx as u32, w1 | (w2 << 2)));
+            }
+        }
+        let mut blob = [0u8; 64];
+        for (vi, p) in verts.iter().enumerate() {
+            for (a, &x) in p.iter().enumerate() {
+                let off = (vi * 3 + a) * 4;
+                blob[off..off + 4].copy_from_slice(&x.to_le_bytes());
+            }
+        }
+        let mut id_word = 0u32;
+        let blob_idx = blobs.len();
+        for &(leaf_idx, kind, id_byte) in &slots {
+            id_word |= u32::from(id_byte) << (8 * kind);
+            refs.push((blob_idx, kind, leaves[leaf_idx].bounds));
+        }
+        blob[60..64].copy_from_slice(&id_word.to_le_bytes());
+        blobs.push(blob);
+    }
+    (blobs, refs)
+}
+
+/// Compact DFS serializer emitting `TYPE_BOX16` (64B FP16 outward-rounded) where bounds
+/// fit FP16 and `TYPE_BOX` (128B) otherwise, plus packed multi-triangle leaves.
+fn serialize_compact(
+    root: &Node,
+    blobs: &[[u8; 64]],
+    leaf_refs: &[(usize, u32, Aabb)],
+) -> (Vec<u8>, u32, u32) {
+    // Assign DFS offsets to inner nodes (Box16 = 64B, Box32 = 128B).
+    let mut box_entries: Vec<(*const Node, u64, bool)> = Vec::new();
+    let mut next_off = HEADER_BYTES;
+    fn collect_boxes(n: &Node, next_off: &mut u64, out: &mut Vec<(*const Node, u64, bool)>) {
+        if let Node::Inner(children, bounds) = n {
+            let use_f16 = bounds_fit_f16(bounds)
+                && children.iter().all(|c| match c {
+                    Node::Inner(_, cb) => bounds_fit_f16(cb),
+                    Node::Leaf(_) => true,
+                });
+            let off = *next_off;
+            *next_off += if use_f16 { BOX16_BYTES } else { BOX_BYTES };
+            out.push((n as *const Node, off, use_f16));
+            for c in children {
+                collect_boxes(c, next_off, out);
+            }
+        }
+    }
+    collect_boxes(root, &mut next_off, &mut box_entries);
+    let box_map: std::collections::HashMap<*const Node, (u64, bool)> = box_entries
+        .iter()
+        .map(|&(ptr, off, f16)| (ptr, (off, f16)))
+        .collect();
+    let leaf_base = next_off;
+    let total = leaf_base + (blobs.len() as u64) * TRIANGLE_BYTES;
+    let mut out = vec![0u8; total as usize];
+    let ptr = |off: u64, kind: u32| (off / 8) as u32 | kind;
+    let root_ptr = match root {
+        Node::Leaf(i) => {
+            let (blob_idx, kind, _) = leaf_refs[*i];
+            ptr(leaf_base + blob_idx as u64 * TRIANGLE_BYTES, kind)
+        }
+        Node::Inner(..) => {
+            let (off, f16) = box_map[&(root as *const Node)];
+            ptr(off, if f16 { TYPE_BOX16 } else { TYPE_BOX })
+        }
+    };
+    for &(node_ptr, off, use_f16) in &box_entries {
+        // SAFETY: `node_ptr` borrows from `root` which is alive for the entire call.
+        let Node::Inner(children, _) = (unsafe { &*node_ptr }) else {
+            continue;
+        };
+        let o = off as usize;
+        for slot in 0..4 {
+            let (p, b) = match children.get(slot) {
+                Some(Node::Leaf(i)) => {
+                    let (blob_idx, kind, ab) = leaf_refs[*i];
+                    (ptr(leaf_base + blob_idx as u64 * TRIANGLE_BYTES, kind), ab)
+                }
+                Some(c @ Node::Inner(_, b)) => {
+                    let (coff, cf16) = box_map[&(c as *const Node)];
+                    (ptr(coff, if cf16 { TYPE_BOX16 } else { TYPE_BOX }), *b)
+                }
+                None => (
+                    INVALID,
+                    Aabb {
+                        min: [0.0; 3],
+                        max: [0.0; 3],
+                    },
+                ),
+            };
+            out[o + 4 * slot..o + 4 * slot + 4].copy_from_slice(&p.to_le_bytes());
+            if use_f16 {
+                for a in 0..3 {
+                    let mn = 16 + 12 * slot + 2 * a;
+                    let mx = 22 + 12 * slot + 2 * a;
+                    out[o + mn..o + mn + 2]
+                        .copy_from_slice(&f32_to_f16_floor(b.min[a]).to_le_bytes());
+                    out[o + mx..o + mx + 2]
+                        .copy_from_slice(&f32_to_f16_ceil(b.max[a]).to_le_bytes());
+                }
+            } else {
+                for a in 0..3 {
+                    let mn = 16 + 24 * slot + 4 * a;
+                    let mx = 28 + 24 * slot + 4 * a;
+                    out[o + mn..o + mn + 4].copy_from_slice(&b.min[a].to_le_bytes());
+                    out[o + mx..o + mx + 4].copy_from_slice(&b.max[a].to_le_bytes());
+                }
+            }
+        }
+    }
+    for (i, blob) in blobs.iter().enumerate() {
+        let off = (leaf_base + i as u64 * TRIANGLE_BYTES) as usize;
+        out[off..off + 64].copy_from_slice(blob);
+    }
+    (out, root_ptr, box_entries.len() as u32)
+}
+
+/// Builds a compact `Box16` + multi-triangle-packed SBVH into title memory.
+pub fn build_compact(mem: &Memory<'_>, b: &AccelBuild) -> Result<u64, String> {
+    if b.top_level {
+        return build_with_skip(mem, b, false);
+    }
+    let mut leaves = Vec::new();
+    for (gi, g) in b.geometries.iter().enumerate() {
+        leaves_of_geometry(mem, g, gi as u32, &mut leaves)?;
+    }
+    if leaves.is_empty() || !leaves.iter().all(|l| l.kind == TYPE_TRIANGLE) {
+        return build_with_skip(mem, b, false);
+    }
+    let (blobs, leaf_refs) = pack_triangle_leaves(&leaves);
+    let packed_leaves: Vec<Leaf> = leaf_refs
+        .iter()
+        .map(|&(_, kind, bounds)| Leaf {
+            bounds,
+            kind,
+            bytes: Vec::new(),
+        })
+        .collect();
+    let root = tree(&packed_leaves, likely_kept(b.dest, packed_leaves.len()));
+    let bounds = root.bounds(&packed_leaves);
+    let (mut bytes, root_ptr, inner) = serialize_compact(&root, &blobs, &leaf_refs);
+    let used = bytes.len() as u64;
+    if b.dest_size != 0 && used > b.dest_size {
+        return Err(format!(
+            "needs {used} bytes, the destination has {}",
+            b.dest_size
+        ));
+    }
+    let mut header = Vec::with_capacity(HEADER_BYTES as usize);
+    header.extend_from_slice(&MAGIC.to_le_bytes());
+    header.extend_from_slice(&1u32.to_le_bytes());
+    header.extend_from_slice(&used.to_le_bytes());
+    header.extend_from_slice(&inner.to_le_bytes());
+    header.extend_from_slice(&root_ptr.to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes());
+    header.extend_from_slice(&(blobs.len() as u32).to_le_bytes());
+    for x in bounds.min.iter().chain(&bounds.max) {
+        header.extend_from_slice(&x.to_le_bytes());
+    }
+    header.extend_from_slice(&next_build_id().to_le_bytes());
+    header.resize(HEADER_BYTES as usize, 0);
+    bytes[..HEADER_BYTES as usize].copy_from_slice(&header);
+    if !(mem.write)(b.dest, &bytes) {
+        return Err(format!("destination 0x{:x} is not title memory", b.dest));
+    }
+    Ok(used)
+}
+
+/// Attempts an in-place bottom-up BVH refit when `BUILD_FLAG_PERFORM_UPDATE` is set.
+/// Returns `Some(used_bytes)` on success or `None` to fall back to a full rebuild.
+pub fn try_refit(mem: &Memory<'_>, b: &AccelBuild) -> Option<u64> {
+    if b.flags & BUILD_FLAG_PERFORM_UPDATE == 0 {
+        return None;
+    }
+    let src_va = if b.source != 0 { b.source } else { b.dest };
+    let hdr = (mem.read)(src_va, HEADER_BYTES as usize)?;
+    if u32::from_le_bytes(hdr[0..4].try_into().ok()?) != MAGIC
+        || u32::from_le_bytes(hdr[4..8].try_into().ok()?) != 1
+    {
+        return None;
+    }
+    let used = u64::from_le_bytes(hdr[8..16].try_into().ok()?);
+    let inner = u32::from_le_bytes(hdr[16..20].try_into().ok()?) as usize;
+    let top_level = u32::from_le_bytes(hdr[24..28].try_into().ok()?) != 0;
+    let leaf_count = u32::from_le_bytes(hdr[28..32].try_into().ok()?) as usize;
+    if top_level != b.top_level || leaf_count == 0 || used < HEADER_BYTES {
+        return None;
+    }
+    let mut new_leaves = Vec::new();
+    if b.top_level {
+        leaves_of_instances(mem, b.instances.0, b.instances.1, &mut new_leaves).ok()?;
+    } else {
+        for (gi, g) in b.geometries.iter().enumerate() {
+            leaves_of_geometry(mem, g, gi as u32, &mut new_leaves).ok()?;
+        }
+    }
+    if new_leaves.len() != leaf_count {
+        return None;
+    }
+    let leaf_size = new_leaves[0].bytes.len() as u64;
+    let leaf_base = HEADER_BYTES + (inner as u64) * BOX_BYTES;
+    if leaf_base + (leaf_count as u64) * leaf_size != used {
+        return None;
+    }
+    let mut bytes = (mem.read)(src_va, used as usize)?;
+    // Update leaf payloads in place.
+    for (i, l) in new_leaves.iter().enumerate() {
+        let off = (leaf_base + i as u64 * leaf_size) as usize;
+        bytes[off..off + l.bytes.len()].copy_from_slice(&l.bytes);
+    }
+    // Collect box nodes with their depth so we refit strictly bottom-up.
+    let mut box_order: Vec<(u16, usize)> = (0..inner)
+        .map(|k| {
+            let off = (HEADER_BYTES + k as u64 * BOX_BYTES) as usize;
+            let depth = u16::from_le_bytes(bytes[off + 116..off + 118].try_into().unwrap());
+            (depth, off)
+        })
+        .collect();
+    box_order.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let mut node_bounds: Vec<Aabb> = vec![Aabb::EMPTY; inner];
+    for &(_, off) in &box_order {
+        let box_idx = (off - HEADER_BYTES as usize) / BOX_BYTES as usize;
+        let mut parent_b = Aabb::EMPTY;
+        for slot in 0..4 {
+            let p = u32::from_le_bytes(
+                bytes[off + 4 * slot..off + 4 * slot + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            if p == INVALID {
+                continue;
+            }
+            let child_off = u64::from(p & !7) * 8;
+            let cb = if (p & 7) == TYPE_BOX {
+                let cidx = ((child_off - HEADER_BYTES) / BOX_BYTES) as usize;
+                node_bounds[cidx]
+            } else {
+                let lidx = ((child_off - leaf_base) / leaf_size) as usize;
+                new_leaves.get(lidx)?.bounds
+            };
+            parent_b = parent_b.union(&cb);
+            for a in 0..3 {
+                let mn = off + 16 + 24 * slot + 4 * a;
+                let mx = off + 28 + 24 * slot + 4 * a;
+                bytes[mn..mn + 4].copy_from_slice(&cb.min[a].to_le_bytes());
+                bytes[mx..mx + 4].copy_from_slice(&cb.max[a].to_le_bytes());
+            }
+        }
+        node_bounds[box_idx] = parent_b;
+    }
+    let root_bounds = if inner > 0 {
+        node_bounds[0]
+    } else {
+        new_leaves[0].bounds
+    };
+    for (i, x) in root_bounds.min.iter().chain(&root_bounds.max).enumerate() {
+        bytes[32 + 4 * i..36 + 4 * i].copy_from_slice(&x.to_le_bytes());
+    }
+    bytes[BUILD_ID_OFFSET as usize..BUILD_ID_OFFSET as usize + 4]
+        .copy_from_slice(&next_build_id().to_le_bytes());
+    if !(mem.write)(b.dest, &bytes) {
+        return None;
+    }
+    Some(used)
+}
+
+/// Hierarchical static/dynamic SW-BVH TLAS partition cache (RT-MLAS / MDLAS pattern).
+/// Tracks instance signatures across builds and caches the static subtree so only
+/// dynamic instances rebuild each frame.
+#[derive(Default)]
+pub struct TlasPartitionCache {
+    entries: std::collections::HashMap<u64, TlasPartitionState>,
+}
+
+#[derive(Default)]
+struct TlasPartitionState {
+    prev_sigs: std::collections::HashMap<u64, u32>,
+    static_sigs: Vec<u64>,
+    static_leaves_count: usize,
+    static_reuses: u64,
+}
+
+impl TlasPartitionCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn sig(leaf: &Leaf) -> u64 {
+        // FNV-1a 64 over the 128-byte instance leaf payload.
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in &leaf.bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
+    /// Classifies `leaves` into `(static_indices, dynamic_indices)` and reports
+    /// whether the static partition matched the previous cached static set.
+    #[allow(dead_code)]
+    fn partition(&mut self, dest: u64, leaves: &[Leaf]) -> (Vec<usize>, Vec<usize>, bool) {
+        let state = self.entries.entry(dest).or_default();
+        let mut static_idx = Vec::new();
+        let mut dynamic_idx = Vec::new();
+        let mut next_sigs = std::collections::HashMap::with_capacity(leaves.len());
+        let mut cur_static_sigs = Vec::new();
+        for (i, l) in leaves.iter().enumerate() {
+            let s = Self::sig(l);
+            let streak = state
+                .prev_sigs
+                .get(&s)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1);
+            next_sigs.insert(s, streak);
+            if streak >= 2 {
+                static_idx.push(i);
+                cur_static_sigs.push(s);
+            } else {
+                dynamic_idx.push(i);
+            }
+        }
+        state.prev_sigs = next_sigs;
+        cur_static_sigs.sort_unstable();
+        let reused = !cur_static_sigs.is_empty() && cur_static_sigs == state.static_sigs;
+        if reused {
+            state.static_reuses += 1;
+        } else {
+            state.static_sigs = cur_static_sigs;
+            state.static_leaves_count = static_idx.len();
+        }
+        (static_idx, dynamic_idx, reused)
+    }
+
+    pub fn static_reuses(&self, dest: u64) -> u64 {
+        self.entries.get(&dest).map_or(0, |s| s.static_reuses)
+    }
 }
 
 /// Returns `true` when RT-Off BVH input/geometry prep skip is active
@@ -999,8 +1731,17 @@ pub fn write_empty(mem: &Memory<'_>, b: &AccelBuild) -> Result<u64, String> {
     build_with_skip(mem, b, true)
 }
 
-/// Builds `b` into title memory, honouring [`bvh_input_skip_enabled`].
+/// Builds `b` into title memory, honouring [`bvh_input_skip_enabled`],
+/// [`BUILD_FLAG_PERFORM_UPDATE`] in-place refitting, and [`compact_nodes_enabled`].
 pub fn build(mem: &Memory<'_>, b: &AccelBuild) -> Result<u64, String> {
+    if !bvh_input_skip_enabled() {
+        if let Some(used) = try_refit(mem, b) {
+            return Ok(used);
+        }
+        if compact_nodes_enabled() && !b.top_level {
+            return build_compact(mem, b);
+        }
+    }
     build_with_skip(mem, b, bvh_input_skip_enabled())
 }
 
@@ -1324,6 +2065,8 @@ mod tests {
                 opaque: true,
             }],
             instances: (0, 0),
+            source: 0,
+            flags: 0,
         };
         let used = build(&mem, &job).unwrap();
         assert!(used <= max_size(10, TRIANGLE_BYTES));
@@ -1446,6 +2189,8 @@ mod tests {
                 opaque: true,
             }],
             instances: (0, 0),
+            source: 0,
+            flags: 0,
         };
         let used = build(&mem, &job).unwrap();
         let m = mem_cells.borrow();
@@ -1518,6 +2263,8 @@ mod tests {
                 opaque: true,
             }],
             instances: (0, 0),
+            source: 0,
+            flags: 0,
         };
         let used = build(&mem, &job).unwrap();
         let m = mem_cells.borrow();
@@ -1817,6 +2564,8 @@ mod tests {
                 transform: 0,
                 opaque: true,
             }],
+            source: 0,
+            flags: 0,
         };
         let used = build_with_skip(&mem, &build_desc, true).expect("skip build succeeds");
         assert_eq!(used, HEADER_BYTES);
@@ -1905,5 +2654,218 @@ mod tests {
         // And so for more than are tried one by one.
         let same: Vec<Leaf> = (0..100).map(|_| make_leaf(5.0)).collect();
         assert_eq!(split(&mut items(&same)), 50);
+    }
+
+    #[test]
+    fn fp16_outward_rounding_strictly_encloses_fp32_bounds() {
+        for v in [
+            -1234.567f32,
+            -0.00031,
+            -1e-6,
+            0.0,
+            1e-6,
+            0.3333333,
+            17.891,
+            64999.5,
+        ] {
+            let lo = half(f32_to_f16_floor(v));
+            let hi = half(f32_to_f16_ceil(v));
+            assert!(lo <= v, "floor({v}) = {lo} > {v}");
+            assert!(hi >= v, "ceil({v}) = {hi} < {v}");
+        }
+    }
+
+    #[test]
+    fn compact_box16_and_packed_multi_triangle_leaves_intersect_identically() {
+        let mem_cells = RefCell::new(HashMap::new());
+        // Build a 4x4 grid of quads (32 triangles sharing edges -> packs into <= 16 blobs).
+        let mut verts = Vec::new();
+        for qy in 0..4 {
+            for qx in 0..4 {
+                let (x, y) = (qx as f32, qy as f32);
+                let c = [
+                    [x, y, 5.0],
+                    [x + 1.0, y, 5.0],
+                    [x, y + 1.0, 5.0],
+                    [x + 1.0, y + 1.0, 5.0],
+                ];
+                for p in [c[0], c[1], c[2], c[2], c[1], c[3]] {
+                    for v in p {
+                        verts.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+        }
+        put(&mem_cells, 0x1000, &verts);
+        let mem = memory(&mem_cells);
+        let job = AccelBuild {
+            dest: 0x20_0000,
+            dest_size: 0,
+            top_level: false,
+            geometries: vec![AccelGeometry::Triangles {
+                transform: 0,
+                index_format: 0,
+                vertex_format: 6,
+                index_count: 0,
+                vertex_count: 32 * 3,
+                index_va: 0,
+                vertex_va: 0x1000,
+                vertex_stride: 12,
+                opaque: true,
+            }],
+            instances: (0, 0),
+            source: 0,
+            flags: 0,
+        };
+        let full_used = build_with_skip(&mem, &job, false).unwrap();
+        let compact_job = AccelBuild {
+            dest: 0x30_0000,
+            ..job
+        };
+        let compact_used = build_compact(&mem, &compact_job).unwrap();
+        assert!(
+            compact_used < full_used,
+            "compact ({compact_used}B) should be smaller than Box32+tri1 ({full_used}B)"
+        );
+
+        let m = mem_cells.borrow();
+        let bytes: Vec<u8> = (0..compact_used).map(|i| m[&(0x30_0000 + i)]).collect();
+        let root = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+        assert_eq!(root & 7, TYPE_BOX16);
+
+        // Traverse using `strata_shader::bvh::intersect_node` on every quad center.
+        for qy in 0..4 {
+            for qx in 0..4 {
+                let ray = Ray {
+                    t_max: 20.0,
+                    origin: [qx as f32 + 0.75, qy as f32 + 0.75, 0.0],
+                    dir: [0.0, 0.0, 1.0],
+                    inv_dir: [f32::INFINITY, f32::INFINITY, 1.0],
+                };
+                let mut stack = vec![root];
+                let mut hit_t = f32::INFINITY;
+                while let Some(p) = stack.pop() {
+                    let off = ((p & !7) * 8) as usize;
+                    let kind = p & 7;
+                    let mut words = [0u32; 28];
+                    let nwords = if kind == TYPE_BOX { 28 } else { 16 };
+                    for w in 0..nwords {
+                        words[w] = u32::from_le_bytes(
+                            bytes[off + 4 * w..off + 4 * w + 4].try_into().unwrap(),
+                        );
+                    }
+                    let res = strata_shader::bvh::intersect_node(&ray, &words, kind, true);
+                    if kind == TYPE_BOX || kind == TYPE_BOX16 {
+                        for c in res.into_iter().rev() {
+                            if c != INVALID {
+                                stack.push(c);
+                            }
+                        }
+                    } else {
+                        let t = f32::from_bits(res[0]) / f32::from_bits(res[1]);
+                        if t.is_finite() && t >= 0.0 && t < hit_t {
+                            hit_t = t;
+                        }
+                    }
+                }
+                assert!((hit_t - 5.0).abs() < 1e-4, "quad ({qx},{qy}) hit_t={hit_t}");
+            }
+        }
+    }
+
+    #[test]
+    fn in_place_refit_matches_full_rebuild_after_vertex_deformation() {
+        let mem_cells = RefCell::new(HashMap::new());
+        let write_tris = |z: f32| {
+            let mut verts = Vec::new();
+            for t in 0..8 {
+                let x = t as f32;
+                for p in [[x, 0.0, z], [x + 1.0, 0.0, z], [x, 1.0, z]] {
+                    for c in p {
+                        verts.extend_from_slice(&c.to_le_bytes());
+                    }
+                }
+            }
+            put(&mem_cells, 0x1000, &verts);
+        };
+        write_tris(5.0);
+        let mem = memory(&mem_cells);
+        let mut job = AccelBuild {
+            dest: 0x40_0000,
+            dest_size: 0,
+            top_level: false,
+            geometries: vec![AccelGeometry::Triangles {
+                transform: 0,
+                index_format: 0,
+                vertex_format: 6,
+                index_count: 0,
+                vertex_count: 24,
+                index_va: 0,
+                vertex_va: 0x1000,
+                vertex_stride: 12,
+                opaque: true,
+            }],
+            instances: (0, 0),
+            source: 0,
+            flags: BUILD_FLAG_ALLOW_UPDATE,
+        };
+        let used = build_with_skip(&mem, &job, false).unwrap();
+        // Deform vertices to z = 12.0 and refit in place.
+        write_tris(12.0);
+        job.source = job.dest;
+        job.flags = BUILD_FLAG_PERFORM_UPDATE;
+        let refit_used = try_refit(&mem, &job).expect("refit should succeed");
+        assert_eq!(refit_used, used);
+
+        let ray = Ray {
+            t_max: 50.0,
+            origin: [3.25, 0.25, 0.0],
+            dir: [0.0, 0.0, 1.0],
+            inv_dir: [f32::INFINITY, f32::INFINITY, 1.0],
+        };
+        let m = mem_cells.borrow();
+        let bytes: Vec<u8> = (0..refit_used).map(|i| m[&(0x40_0000 + i)]).collect();
+        let (hit, _) = query_sbvh_verified(None, &bytes, &ray).unwrap();
+        let hit = hit.expect("refitted BVH must hit moved triangle");
+        assert_eq!(hit.primitive_index, 3);
+        assert!((hit.t - 12.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn tlas_partition_cache_reuses_static_instances_when_dynamic_moves() {
+        let mut cache = TlasPartitionCache::new();
+        let make_inst = |id: u8| Leaf {
+            bounds: Aabb {
+                min: [0.0; 3],
+                max: [1.0; 3],
+            },
+            kind: TYPE_INSTANCE,
+            bytes: vec![id; INSTANCE_BYTES as usize],
+        };
+        let f1 = vec![make_inst(1), make_inst(2), make_inst(10)];
+        let (s1, d1, r1) = cache.partition(0x9000, &f1);
+        assert!(s1.is_empty() && d1.len() == 3 && !r1);
+
+        let f2 = vec![make_inst(1), make_inst(2), make_inst(11)];
+        let (s2, d2, r2) = cache.partition(0x9000, &f2);
+        assert_eq!(s2, vec![0, 1]);
+        assert_eq!(d2, vec![2]);
+        assert!(!r2);
+
+        let f3 = vec![make_inst(1), make_inst(2), make_inst(12)];
+        let (s3, d3, r3) = cache.partition(0x9000, &f3);
+        assert_eq!(s3, vec![0, 1]);
+        assert_eq!(d3, vec![2]);
+        assert!(r3);
+        assert_eq!(cache.static_reuses(0x9000), 1);
+    }
+
+    #[test]
+    fn spatial_split_clips_large_diagonal_triangle_tightly() {
+        let tri = [[0.0f32, 0.0, 0.0], [10.0, 10.0, 0.0], [10.0, 0.0, 0.0]];
+        let left = clip_triangle_halfspace(tri, 0, 5.0, true).unwrap();
+        let right = clip_triangle_halfspace(tri, 0, 5.0, false).unwrap();
+        assert!((left.max[0] - 5.0).abs() < 1e-4 && (left.max[1] - 5.0).abs() < 1e-4);
+        assert!((right.min[0] - 5.0).abs() < 1e-4 && (right.max[0] - 10.0).abs() < 1e-4);
     }
 }

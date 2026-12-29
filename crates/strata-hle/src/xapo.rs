@@ -118,16 +118,16 @@ fn float_format(channels: usize, rate: u32) -> FloatFormat {
     }
 }
 
-type Qi = unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
-type Rel = unsafe extern "system" fn(*mut c_void) -> u32;
-type GetReg = unsafe extern "system" fn(*mut c_void, *mut *mut Registration) -> i32;
+type Qi = unsafe extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
+type Rel = unsafe extern "win64" fn(*mut c_void) -> u32;
+type GetReg = unsafe extern "win64" fn(*mut c_void, *mut *mut Registration) -> i32;
 type LockFn =
-    unsafe extern "system" fn(*mut c_void, u32, *const LockParams, u32, *const LockParams) -> i32;
-type UnlockFn = unsafe extern "system" fn(*mut c_void);
+    unsafe extern "win64" fn(*mut c_void, u32, *const LockParams, u32, *const LockParams) -> i32;
+type UnlockFn = unsafe extern "win64" fn(*mut c_void);
 type ProcessFn =
-    unsafe extern "system" fn(*mut c_void, u32, *const BufferParams, u32, *mut BufferParams, i32);
-type SetParams = unsafe extern "system" fn(*mut c_void, *const c_void, u32);
-type GetParams = unsafe extern "system" fn(*mut c_void, *mut c_void, u32);
+    unsafe extern "win64" fn(*mut c_void, u32, *const BufferParams, u32, *mut BufferParams, i32);
+type SetParams = unsafe extern "win64" fn(*mut c_void, *const c_void, u32);
+type GetParams = unsafe extern "win64" fn(*mut c_void, *mut c_void, u32);
 
 unsafe fn slot<T: Copy>(obj: *mut c_void, index: usize) -> T {
     // SAFETY: caller guarantees `obj` is a COM object with a vtable of at
@@ -502,7 +502,7 @@ unsafe fn builtin_from_params(this: *mut c_void) -> *mut BuiltinXapoCom {
     }
 }
 
-unsafe extern "system" fn builtin_qi(
+unsafe extern "win64" fn builtin_qi(
     this: *mut c_void,
     riid: *const Guid,
     out: *mut *mut c_void,
@@ -533,12 +533,12 @@ unsafe extern "system" fn builtin_qi(
     }
 }
 
-unsafe extern "system" fn builtin_add_ref(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn builtin_add_ref(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const BuiltinXapoCom) };
     obj.refs.fetch_add(1, Ordering::AcqRel) + 1
 }
 
-unsafe extern "system" fn builtin_release(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn builtin_release(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const BuiltinXapoCom) };
     let prev = obj.refs.fetch_sub(1, Ordering::AcqRel);
     if prev == 1 {
@@ -549,7 +549,7 @@ unsafe extern "system" fn builtin_release(this: *mut c_void) -> u32 {
     }
 }
 
-unsafe extern "system" fn builtin_params_qi(
+unsafe extern "win64" fn builtin_params_qi(
     this: *mut c_void,
     riid: *const Guid,
     out: *mut *mut c_void,
@@ -557,15 +557,15 @@ unsafe extern "system" fn builtin_params_qi(
     unsafe { builtin_qi(builtin_from_params(this).cast(), riid, out) }
 }
 
-unsafe extern "system" fn builtin_params_add_ref(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn builtin_params_add_ref(this: *mut c_void) -> u32 {
     unsafe { builtin_add_ref(builtin_from_params(this).cast()) }
 }
 
-unsafe extern "system" fn builtin_params_release(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn builtin_params_release(this: *mut c_void) -> u32 {
     unsafe { builtin_release(builtin_from_params(this).cast()) }
 }
 
-unsafe extern "system" fn builtin_get_reg_props(
+unsafe extern "win64" fn builtin_get_reg_props(
     this: *mut c_void,
     out: *mut *mut Registration,
 ) -> i32 {
@@ -609,7 +609,7 @@ unsafe extern "system" fn builtin_get_reg_props(
     S_OK
 }
 
-unsafe extern "system" fn builtin_is_format_supported(
+unsafe extern "win64" fn builtin_is_format_supported(
     _this: *mut c_void,
     _a: *const c_void,
     _b: *const c_void,
@@ -621,7 +621,7 @@ unsafe extern "system" fn builtin_is_format_supported(
     S_OK
 }
 
-unsafe extern "system" fn builtin_initialize(
+unsafe extern "win64" fn builtin_initialize(
     _this: *mut c_void,
     _data: *const c_void,
     _bytes: u32,
@@ -629,7 +629,7 @@ unsafe extern "system" fn builtin_initialize(
     S_OK
 }
 
-unsafe extern "system" fn builtin_reset(this: *mut c_void) {
+unsafe extern "win64" fn builtin_reset(this: *mut c_void) {
     let obj = unsafe { &*(this as *const BuiltinXapoCom) };
     let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
     st.peak = [0.0; 8];
@@ -638,7 +638,7 @@ unsafe extern "system" fn builtin_reset(this: *mut c_void) {
     st.delay_pos = 0;
 }
 
-unsafe extern "system" fn builtin_lock_for_process(
+unsafe extern "win64" fn builtin_lock_for_process(
     this: *mut c_void,
     in_count: u32,
     in_params: *const LockParams,
@@ -659,9 +659,9 @@ unsafe extern "system" fn builtin_lock_for_process(
     S_OK
 }
 
-unsafe extern "system" fn builtin_unlock_for_process(_this: *mut c_void) {}
+unsafe extern "win64" fn builtin_unlock_for_process(_this: *mut c_void) {}
 
-unsafe extern "system" fn builtin_process(
+unsafe extern "win64" fn builtin_process(
     this: *mut c_void,
     in_count: u32,
     in_bufs: *const BufferParams,
@@ -745,11 +745,11 @@ unsafe extern "system" fn builtin_process(
     }
 }
 
-unsafe extern "system" fn builtin_calc_frames(_this: *mut c_void, frames: u32) -> u32 {
+unsafe extern "win64" fn builtin_calc_frames(_this: *mut c_void, frames: u32) -> u32 {
     frames
 }
 
-unsafe extern "system" fn builtin_set_parameters(
+unsafe extern "win64" fn builtin_set_parameters(
     this: *mut c_void,
     params: *const c_void,
     byte_size: u32,
@@ -792,7 +792,7 @@ unsafe extern "system" fn builtin_set_parameters(
     }
 }
 
-unsafe extern "system" fn builtin_get_parameters(
+unsafe extern "win64" fn builtin_get_parameters(
     this: *mut c_void,
     params: *mut c_void,
     byte_size: u32,
@@ -902,11 +902,7 @@ mod tests {
         enabled_seen: AtomicU32,
     }
 
-    unsafe extern "system" fn qi(
-        this: *mut c_void,
-        iid: *const Guid,
-        out: *mut *mut c_void,
-    ) -> i32 {
+    unsafe extern "win64" fn qi(this: *mut c_void, iid: *const Guid, out: *mut *mut c_void) -> i32 {
         let iid = unsafe { *iid };
         if iid == IID_IXAPO || iid == IID_IXAPO_PARAMETERS {
             unsafe { *out = this };
@@ -916,20 +912,20 @@ mod tests {
             E_NOINTERFACE
         }
     }
-    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+    unsafe extern "win64" fn add_ref(this: *mut c_void) -> u32 {
         unsafe { (*(this as *mut Fake)).refs.fetch_add(1, Ordering::SeqCst) + 1 }
     }
-    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+    unsafe extern "win64" fn release(this: *mut c_void) -> u32 {
         unsafe { (*(this as *mut Fake)).refs.fetch_sub(1, Ordering::SeqCst) - 1 }
     }
-    unsafe extern "system" fn get_reg(this: *mut c_void, out: *mut *mut Registration) -> i32 {
+    unsafe extern "win64" fn get_reg(this: *mut c_void, out: *mut *mut Registration) -> i32 {
         let p = unsafe { CoTaskMemAlloc(std::mem::size_of::<Registration>()) } as *mut Registration;
         unsafe { std::ptr::write_bytes(p, 0, 1) };
         unsafe { (*p).flags = (*(this as *mut Fake)).flags };
         unsafe { *out = p };
         S_OK
     }
-    unsafe extern "system" fn lock(
+    unsafe extern "win64" fn lock(
         this: *mut c_void,
         _: u32,
         input: *const LockParams,
@@ -945,11 +941,11 @@ mod tests {
         f.locks.fetch_add(1, Ordering::SeqCst);
         S_OK
     }
-    unsafe extern "system" fn unlock(this: *mut c_void) {
+    unsafe extern "win64" fn unlock(this: *mut c_void) {
         unsafe { (*(this as *mut Fake)).locks.fetch_sub(1, Ordering::SeqCst) };
     }
     /// Scales each input channel into the output (mono -> stereo when asked).
-    unsafe extern "system" fn process(
+    unsafe extern "win64" fn process(
         this: *mut c_void,
         _: u32,
         input: *const BufferParams,
@@ -977,14 +973,14 @@ mod tests {
         }
         unsafe { (*output).flags = BUFFER_VALID };
     }
-    unsafe extern "system" fn set_params(this: *mut c_void, data: *const c_void, size: u32) {
+    unsafe extern "win64" fn set_params(this: *mut c_void, data: *const c_void, size: u32) {
         assert_eq!(size, 4);
         unsafe { (*(this as *mut Fake)).gain = *(data as *const f32) };
     }
-    unsafe extern "system" fn get_params(this: *mut c_void, data: *mut c_void, _size: u32) {
+    unsafe extern "win64" fn get_params(this: *mut c_void, data: *mut c_void, _size: u32) {
         unsafe { *(data as *mut f32) = (*(this as *mut Fake)).gain };
     }
-    unsafe extern "system" fn nop() {}
+    unsafe extern "win64" fn nop() {}
 
     fn vtable() -> &'static [usize; 13] {
         use std::sync::OnceLock;

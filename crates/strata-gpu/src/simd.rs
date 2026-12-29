@@ -76,7 +76,7 @@ const PAGE_BITS: usize = 1 << 12;
 const PAGES_ASKED: u64 = 4;
 
 #[derive(Clone, Debug)]
-struct PageBits([u64; PAGE_BITS / 64]);
+pub struct PageBits([u64; PAGE_BITS / 64]);
 
 impl Default for PageBits {
     fn default() -> Self {
@@ -96,7 +96,17 @@ impl PageBits {
         (h / 64, 1 << (h % 64))
     }
 
-    fn add(&mut self, start: u64, end: u64) {
+    pub fn clear(&mut self) {
+        self.0 = [0; PAGE_BITS / 64];
+    }
+
+    pub fn union_with(&mut self, other: &Self) {
+        for (a, &b) in self.0.iter_mut().zip(&other.0) {
+            *a |= b;
+        }
+    }
+
+    pub fn add(&mut self, start: u64, end: u64) {
         let (first, last) = pages_of(start.min(u64::MAX - 1), end);
         if last - first >= PAGE_BITS as u64 {
             self.0 = [!0; PAGE_BITS / 64];
@@ -108,7 +118,7 @@ impl PageBits {
         }
     }
 
-    fn may_hold(&self, start: u64, end: u64) -> bool {
+    pub fn may_hold(&self, start: u64, end: u64) -> bool {
         let (first, last) = pages_of(start.min(u64::MAX - 1), end);
         last - first >= PAGES_ASKED
             || (first..=last).any(|page| {
@@ -137,6 +147,14 @@ impl Spans {
 
     pub fn get(&self, i: usize) -> (u64, u64) {
         (self.starts[i], self.ends[i])
+    }
+
+    pub fn bounds(&self) -> Option<(u64, u64)> {
+        (!self.starts.is_empty()).then_some((self.low, self.high))
+    }
+
+    pub fn page_bits(&self) -> &PageBits {
+        &self.pages
     }
 
     fn widen(&mut self, start: u64, end: u64) {

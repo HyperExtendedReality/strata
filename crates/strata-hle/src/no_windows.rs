@@ -60,12 +60,32 @@ pub(crate) unsafe fn FreeLibrary(_module: *mut c_void) -> i32 {
     failed(0)
 }
 
-pub(crate) unsafe fn VirtualProtect(
-    _at: *mut c_void,
-    _len: usize,
-    _new: u32,
-    _old: *mut u32,
-) -> i32 {
+pub(crate) unsafe fn VirtualProtect(at: *mut c_void, len: usize, new: u32, old: *mut u32) -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        let prot = match new & 0xff {
+            0x01 => 0,        // PROT_NONE
+            0x02 => 1,        // PROT_READ
+            0x04 | 0x08 => 3, // PROT_READ | PROT_WRITE
+            0x10 => 4,        // PROT_EXEC
+            0x20 => 5,        // PROT_READ | PROT_EXEC
+            0x40 | 0x80 => 7, // PROT_READ | PROT_WRITE | PROT_EXEC
+            _ => 3,
+        };
+        unsafe extern "C" {
+            fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+        }
+        if !old.is_null() {
+            unsafe { *old = 0x04 };
+        }
+        let page = 4096usize;
+        let base = (at as usize) & !(page - 1);
+        let end = (at as usize).saturating_add(len).next_multiple_of(page);
+        if unsafe { mprotect(base as *mut c_void, end.saturating_sub(base), prot) } == 0 {
+            return 1;
+        }
+    }
+    let _ = (at, len, new, old);
     failed(0)
 }
 
@@ -196,7 +216,7 @@ fn parse_proc_maps_query(maps: &str, addr: usize) -> Option<Mbi> {
 /// Queries memory mapping information at `at` (via `/proc/self/maps` on Linux).
 // SAFETY: no other `VirtualQuery` exists where this is built.
 #[unsafe(no_mangle)]
-unsafe extern "system" fn VirtualQuery(at: *const c_void, info: *mut c_void, len: usize) -> usize {
+unsafe extern "win64" fn VirtualQuery(at: *const c_void, info: *mut c_void, len: usize) -> usize {
     #[cfg(target_os = "linux")]
     {
         let need = std::mem::size_of::<Mbi>();
@@ -252,6 +272,6 @@ mod tests {
 /// Strata only ever ends itself, and then at once: no locks, no clean-up.
 // SAFETY: as above.
 #[unsafe(no_mangle)]
-unsafe extern "system" fn TerminateProcess(_process: isize, _code: u32) -> i32 {
+unsafe extern "win64" fn TerminateProcess(_process: isize, _code: u32) -> i32 {
     std::process::abort()
 }

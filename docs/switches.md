@@ -10,11 +10,15 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_FPS_LIMIT`: Upper FPS limiter override.
 - `STRATA_FPS_UNLOCK`: Unlock guest framerate cap (`1`/`0`).
 - `STRATA_FRAME_INTERVAL_MS`: Target frame pacing interval in milliseconds.
+- `STRATA_FRAME_START`: Frame-start pacing mode (`off`, `present_timed`, `anti_lag`, `gpu_wait`; default `off`).
+- `STRATA_MENU_FPS`: Optional frame-rate cap in menus (`off`, `30`, `60`; default `off`).
 - `STRATA_UNCAPPED_PRESENT`: Disable present-rate capping (`1`/`0`).
 - `STRATA_VSYNC`: Override vertical sync (`1`/`0`).
 - `STRATA_OUTPUT`: Override output resolution (`WIDTHxHEIGHT`).
+- `STRATA_WINDOW_SYSTEM`: Select Linux window system (`auto`, `wayland`, `x11`; default `auto`, selecting `x11` under Gamescope for HDR10 WSI).
 - `STRATA_BLACK_WATCH`: Reports single black frames with the exposure, planes and skipped draws (default on; `0`: off).
 - `STRATA_PRESENT_AHEAD`: The title records its next frame while the card draws the last one (default on; `0`: each Present waits for the card).
+- `STRATA_ASYNC_POST_PASSES`: Submit HUD/ambient/banner post-passes asynchronously with a persistent scratch ring instead of stalling on a per-frame CPU fence wait (default on; `0` reverts to synchronous `one_shot`).
 - `STRATA_FRAMES_AHEAD`: Maximum swapchain frames in flight.
 - `STRATA_UPSCALE`: Enable/select temporal upscaling mode.
 - `STRATA_UPSCALER`: Select upscaler backend (`dlss`, `fsr`, `xess`, `slang`).
@@ -49,6 +53,11 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_MODS_DIR`: Directory for VFS/texture/Lua mods.
 - `STRATA_LOCALE`: Override title/launcher locale (e.g. `en-US`).
 - `STRATA_LOD_SCALE`: Model detail scale the title is held to on the low and performance settings (`0.1`-`1`, default `0.5`); lower loads faster and shows simpler models.
+- `STRATA_VIGNETTE`: Toggle screen vignette post-process (`1`/`0`, default `1`).
+- `STRATA_HEAT_HAZE`: Toggle atmospheric heat-haze distortion (`1`/`0`, default `1`).
+- `STRATA_DEPTH_OF_FIELD`: Toggle camera depth-of-field blur (`1`/`0`, default `1`).
+- `STRATA_FOG_SMOOTHING`: Fog/smoke smoothing quality (`off`, `filter`, `full`; default `filter`).
+- `STRATA_WATER_FILTER`: Toggle water reflection filtering (`1`/`0`, default `1`).
 - `STRATA_USERS`: Override active user profile list.
 - `STRATA_NETWORK`: Network mode (`offline`/`online`).
 - `STRATA_NO_PC_GDK`: Disable PC GDK fallback shims.
@@ -150,6 +159,12 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_CARD_BATCH`: Enable single-dispatch card compare/rehash batching.
 - `STRATA_CARD_STEPS`: Enable GPU-side `CARD_STEPS` fill/copy execution.
 - `STRATA_GPU_DETILE`: Enable GPU compute texture detiling.
+- `STRATA_ZERO_FILL_COALESCE`: Coalesce modified >=64 KiB all-zero spans into `vkCmdFillBuffer` (default on; `0` disables).
+- `STRATA_DESCRIPTOR_BUFFER`: Enable `VK_EXT_descriptor_buffer` hardware descriptor buffer path when supported (`auto`, `1`, `0`; default `auto`).
+- `STRATA_SHADER_OBJECT`: Enable `VK_EXT_shader_object` stage-object compilation when supported (`auto`, `1`, `0`; default `auto`).
+- `STRATA_WARM_OBJECTS`: Pre-warm cached shader-object binaries at startup within a RAM budget (default on; `0` disables).
+- `STRATA_FUSE_WATERFALLS`: Fuse redundant `WaveReadFirstLane` waterfall broadcasts during SSA optimization (default on; `0` disables).
+- `STRATA_FAST_SHADERS`: Control native SPIR-V shader replacement policy (`auto`, `1`, `0`; default `auto`).
 - `STRATA_GPU_HASH`: Look for changes in large textures (8 MiB and more, tiled ones 1 MiB) per 64 bytes, not as a whole, and upload the parts that changed (`0`: off).
 - `STRATA_GPU_MIRROR_DIFF`: Enable GPU compute mirror diffing.
 - `STRATA_GPU_ONLY_COPYBACK`: Enable GPU-only disjoint-range copy-back elision.
@@ -158,6 +173,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_INDIRECT_MAX_GROUPS`: Maximum dispatch groups allowed by indirect guard.
 - `STRATA_SUBMIT_SPLIT`: Enable submission pipelining split.
 - `STRATA_RECORD_THREAD`: Vulkan's recording calls are made on a core of their own (default on; `0`: on the thread that replays the title's lists).
+- `STRATA_RECORD_SPIN`: Adaptive short spin + yield before sleeping on the recording thread (default on; `0` reverts to pure sleep).
 - `STRATA_SERIAL_LISTS`: Force serial command list execution.
 - `STRATA_BURY_LAG`: How many submissions later than it could a freed import or large buffer is destroyed (default 16; suits 32 GB of RAM or less). Lower values give memory back sooner and risk losing the device in memory still in use.
 - `STRATA_BATCH_SUBMIT`: Batch eligible draws and dispatches during command-list replay (default off). Direct compute-only lists with at least two image-free dispatches can use one command buffer and one descriptor set. Mixed lists submit multiple command buffers together and can reuse completed buffers. Replay waits before CPU reads of indirect arguments, predicates and descriptor tables, before wrapping the scratch arena for root spills or vertex tables, and at list completion.
@@ -167,6 +183,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_PERSISTENT_SETS`: Keep each written image/sampler descriptor set (set 0) and hand it back to every later draw or dispatch that binds the same views, samplers and image classes, instead of allocating and writing about 200 descriptors per draw (default on, `0` writes one per use; up to 192 sets are kept, least recently used unused sets are evicted, and destroying a view or sampler drops the sets naming it).
 - `STRATA_DEFER_WRITE_BACK`: Defer render-target and storage-image copies to title memory (default on; `0` disables). Replay settles overlapping image writes before a different texture view, a known vertex or index range, or CPU reads of descriptor tables, indirect arguments and predicates, and `ID3D12Resource::Map` settles the range it may read. A title that reads a render target through a pointer it mapped earlier, after only a fence wait, is not settled. Replay settles all deferred images before a shader that can access raw memory, because shader addresses may be dynamic. Write-back publishes the written range to any overlapping VRAM mirror. Raw shader stores to mirrors still need explicit CPU readback.
 - `STRATA_GUARDED_MIRRORS`: Give committed XMem reservation chunks a VRAM copy whose title writes are found by 64 KiB blocks left read-only after each upload (a write fault reopens a block), instead of shaders reading them over the bus (default off; needs the console exception handler, falls back to Tier 1 past the mirror quota; `ReadFile`/`ReadFileEx` open their target blocks first, other system calls writing into armed blocks fail, and CPU reads of shader-written bytes need a readback).
+- `STRATA_FAR_PAGES`: Enable read-through RAM cache for write-combined VRAM CPU reads (`auto`, `1`, `0`; default `auto` on Linux).
 - `STRATA_RELAY_EACH`: Relay each command list individually.
 - `STRATA_JOIN_CAP`: Maximum joined copy-back piece runs.
 - `STRATA_FBT_TWO_PASS`: Enable two-pass FBT handling.
@@ -214,6 +231,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_OPUS_DEBUG`: Enable Opus decoder debug logging.
 - `STRATA_OPUS_DIR`: Directory for external Opus libraries.
 - `STRATA_DSTORAGE_CACHE_MB`: DirectStorage read cache size in MiB.
+- `STRATA_DSTORAGE_DRAW_THROTTLE`: Throttle background DirectStorage decode workers during active GPU draw submission (default on; `0` disables).
 - `STRATA_DSTORAGE_FAILURE_DETAILS`: Log detailed DirectStorage failure info.
 - `STRATA_DIRECTSTORAGE_PAYLOAD_1234`: DirectStorage test payload selector.
 - `STRATA_DS_TRIPWIRE`: Enable DirectStorage tripwire diagnostics.

@@ -32,6 +32,10 @@ if command -v wine >/dev/null 2>&1; then
     fi
 fi
 
+export RADV_PERFTEST="${RADV_PERFTEST:-localbos,gpl,nggc}"
+export RADV_EXPERIMENTAL="${RADV_EXPERIMENTAL:-transfer_queue}"
+export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-32G}"
+
 echo "[strata] Launching with 1 GiB desktop VRAM headroom & offline-by-default networking..." >&2
 if [ -x "$repo/strata-cli" ]; then
     exec "$repo/strata-cli" run "$@" --offline

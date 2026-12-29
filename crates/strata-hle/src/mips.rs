@@ -151,25 +151,25 @@ unsafe fn put<T>(at: usize, value: T) {
 /// # Safety
 /// `rva` is a title function of no argument.
 unsafe fn call0(rva: usize) -> u64 {
-    let f: extern "system" fn() -> u64 = unsafe { std::mem::transmute(g(rva)) };
+    let f: extern "win64" fn() -> u64 = unsafe { std::mem::transmute(g(rva)) };
     f()
 }
 /// # Safety
 /// `rva` is a title function of these arguments.
 unsafe fn call1(rva: usize, a: u64) -> u64 {
-    let f: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(g(rva)) };
+    let f: extern "win64" fn(u64) -> u64 = unsafe { std::mem::transmute(g(rva)) };
     f(a)
 }
 /// # Safety
 /// As [`call1`].
 unsafe fn call2(rva: usize, a: u64, b: u64) -> u64 {
-    let f: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(g(rva)) };
+    let f: extern "win64" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(g(rva)) };
     f(a, b)
 }
 /// # Safety
 /// As [`call1`].
 unsafe fn call3(rva: usize, a: u64, b: u64, c: u64) -> u64 {
-    let f: extern "system" fn(u64, u64, u64) -> u64 = unsafe { std::mem::transmute(g(rva)) };
+    let f: extern "win64" fn(u64, u64, u64) -> u64 = unsafe { std::mem::transmute(g(rva)) };
     f(a, b, c)
 }
 
@@ -195,7 +195,7 @@ fn read(texinfo: usize, entry: u32, extra: u32, destination: u64, size: u32) {
         let offset =
             call2(FILE_OFFSET, texinfo as u64, u64::from(entry)).wrapping_add(u64::from(extra));
         let file = call1(FILE_OBJECT, u64::from(get::<u8>(texinfo + 4)));
-        let f: extern "system" fn(u64, u64, u64, u64, u64) -> u64 = std::mem::transmute(g(READ));
+        let f: extern "win64" fn(u64, u64, u64, u64, u64) -> u64 = std::mem::transmute(g(READ));
         f(file, offset, destination, 0, u64::from(size));
     }
 }
@@ -282,7 +282,7 @@ fn create_texture(owner: u64, class: Class, address: u64, view_size: u64) -> u64
     // SAFETY: the title's function of ten arguments; the blocks live
     // through the call.
     unsafe {
-        let f: extern "system" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
+        let f: extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
             std::mem::transmute(g(CREATE_TEXTURE));
         f(
             owner,
@@ -597,15 +597,12 @@ fn hand_out_whole(size: u32, counter: &mut i32) -> u64 {
     hand_out(u64::from(size), 0, counted, false)
 }
 
-/// An in-place handle for the class with `levels` levels: a range for those,
-/// the handle at the class's base (+48), as the title placed it.
-fn hand_out_in_place(class: Class, levels: u32) -> u64 {
-    hand_out(
-        in_place_bytes(class, levels),
-        u64::from(class.base()),
-        None,
-        true,
-    )
+/// An in-place handle for the class with `levels` levels: reserves the full
+/// layout's VA (uncommitted, so no two textures ever overlap in VA) while
+/// physical pages are committed only for loaded levels (`mip_commit`) and
+/// decommitted when levels drop (`shrink`).
+fn hand_out_in_place(class: Class, _levels: u32) -> u64 {
+    hand_out(u64::from(class.size()), u64::from(class.base()), None, true)
 }
 
 /// The bytes of an in-place range with `levels` levels.
@@ -718,18 +715,18 @@ fn left(token: u64) -> bool {
     true
 }
 
-/// An in-place texture dropped to `w` levels: the end of its range past them
-/// goes back. The title waited for the frames that read those levels.
+/// An in-place texture dropped to `w` levels: decommit the physical pages past
+/// them while keeping the full VA range exclusive so neighboring textures
+/// never overlap this texture's T# footprint.
 fn shrink(texture: u64, class: Class, w: u32) {
     let handle = memory(texture);
     let need = in_place_bytes(class, w);
-    let mut held = held();
-    let Some(h) = held.get_mut(&handle) else {
+    let held = held();
+    let Some(h) = held.get(&handle) else {
         return;
     };
-    if need < h.bytes && crate::pager::mip_range_shrink(h.range, h.bytes, need) {
-        FLOW[3].fetch_add((h.bytes - need) as usize, Ordering::Relaxed);
-        h.bytes = need;
+    if need < h.bytes {
+        let _ = crate::pager::mip_decommit_tail(h.range, h.bytes, need);
     }
 }
 
@@ -804,7 +801,7 @@ fn read_for(handle: u64, texinfo: usize, entry: u32, extra: u32, offset: u32, si
 /// In place of `tex_mip_residency_update_q(job) -> issued seq` 0x140122CE0,
 /// with `tex_mip_drop_levels_q`, `tex_mip_commit_levels_q` and
 /// `tex_mip_create_texture_fresh_range_q`, which only it calls.
-extern "system" fn residency_update(job: u64) -> u64 {
+extern "win64" fn residency_update(job: u64) -> u64 {
     let job = job as usize;
     let mut counter: i32 = 0;
     // SAFETY: the title's job, its ring and entries, its lists; under the
@@ -1127,7 +1124,7 @@ fn free_texture_va(texture: u64) {
 /// In place of `tex_mip_release_levels_q(texinfo, entry)` 0x140121C70: a
 /// job whose memory changed gives the old memory back (entry +8) after its
 /// swap-in; the slot's counters and view as the title's.
-extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
+extern "win64" fn release_levels(texinfo: u64, entry: u64) -> u64 {
     let (texinfo, entry) = (texinfo as usize, Entry(entry as usize));
     let cur = entry.cur();
     if cur == 0 {
@@ -1193,7 +1190,7 @@ extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
 /// In place of `tex_mip_release_ready_q(class key, levels, old memory)`
 /// 0x144FD2620: whether the old memory of a releasing job has no read
 /// still to land.
-extern "system" fn release_ready(key: u64, levels: u64, old: u64) -> u64 {
+extern "win64" fn release_ready(key: u64, levels: u64, old: u64) -> u64 {
     let cur = (levels & 7) as u32;
     if leaving(old) {
         // Given back here: the title calls its release only for jobs with a
@@ -1220,7 +1217,7 @@ extern "system" fn release_ready(key: u64, levels: u64, old: u64) -> u64 {
 
 /// In place of `tex_mip_drop_ready_q(texinfo, levels)` 0x144FD26E0:
 /// whether the slot texture's range has no read still to land.
-extern "system" fn drop_ready(texinfo: u64, levels: u64) -> u64 {
+extern "win64" fn drop_ready(texinfo: u64, levels: u64) -> u64 {
     let texinfo = texinfo as usize;
     let (cur, w) = ((levels & 7) as u32, (levels >> 61) as u32);
     if cur == 0 && w == 0 {
@@ -1256,7 +1253,7 @@ extern "system" fn drop_ready(texinfo: u64, levels: u64) -> u64 {
 /// set: the texture's memory becomes the job's range and the job keeps the
 /// old one for its release (the title rounded an old in-place address down
 /// to 64 KiB; the handle is kept as it is, for its release here).
-extern "system" fn swap_in(texinfo: u64, entry: u64) -> u64 {
+extern "win64" fn swap_in(texinfo: u64, entry: u64) -> u64 {
     let (texinfo, entry) = (texinfo as usize, Entry(entry as usize));
     let slot = slot_of(texinfo);
     let texture = slot.texture();
@@ -1330,7 +1327,7 @@ extern "system" fn swap_in(texinfo: u64, entry: u64) -> u64 {
 /// texture` 0x14516B5D0, with `tex_mip_free_fresh_range_q`: the slot
 /// texture's range given back and the count with it, the slot returned to
 /// the free list.
-extern "system" fn slot_free_memory(texinfo: u64, at_texture: u64) -> u64 {
+extern "win64" fn slot_free_memory(texinfo: u64, at_texture: u64) -> u64 {
     let texinfo = texinfo as usize;
     // SAFETY: the title's slot field.
     let texture = unsafe { get::<u64>(at_texture as usize) };

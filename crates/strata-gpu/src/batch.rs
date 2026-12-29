@@ -2232,6 +2232,11 @@ impl ComputeRunner {
             if let Err(e) = self.wait_submissions_before(submission_id) {
                 eprintln!("[strata-gpu] waiting for the work before it: {e}");
             }
+            if tries == 1
+                && let Some(on_oom) = crate::runner::ON_SUBMIT_OOM.get()
+            {
+                on_oom();
+            }
             self.emergency_reclaim();
             if tries != 0 {
                 std::thread::sleep(std::time::Duration::from_millis(25));

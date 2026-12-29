@@ -21,7 +21,7 @@ const REPORTS: u32 = 16;
 static IMAGE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static FOUND: AtomicU32 = AtomicU32::new(0);
 
-type Destructor = unsafe extern "system" fn(*mut usize, u32) -> usize;
+type Destructor = unsafe extern "win64" fn(*mut usize, u32) -> usize;
 
 /// Whether `vtable` can be one: in the title's image, or in other memory
 /// that can be read (another module's).
@@ -29,7 +29,7 @@ fn usable(vtable: usize, image: std::ops::Range<usize>, readable: impl Fn(usize)
     vtable % 8 == 0 && (image.contains(&vtable) || (vtable >= 0x1_0000 && readable(vtable)))
 }
 
-unsafe extern "system" fn delete(_: usize, object: *mut usize) -> usize {
+unsafe extern "win64" fn delete(_: usize, object: *mut usize) -> usize {
     if object.is_null() {
         return 0;
     }
@@ -89,7 +89,7 @@ pub fn hook(base: usize, size: usize) {
 mod tests {
     use super::*;
 
-    unsafe extern "system" fn gone(object: *mut usize, flag: u32) -> usize {
+    unsafe extern "win64" fn gone(object: *mut usize, flag: u32) -> usize {
         // SAFETY: the test's object of two words.
         unsafe { object.add(1).write(flag as usize) };
         7

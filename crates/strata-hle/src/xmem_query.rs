@@ -70,7 +70,7 @@ mod host {
 }
 
 /// `BOOL XMemVirtualQuery(HANDLE process, LPCVOID address, XMEM_BASIC_INFORMATION* out)`.
-pub unsafe extern "system" fn xmem_virtual_query(
+pub unsafe extern "win64" fn xmem_virtual_query(
     process: *mut c_void,
     address: *const c_void,
     out: *mut XmemBasicInformation,
@@ -109,13 +109,13 @@ static HYSTERESIS: Mutex<BTreeMap<(u32, bool), usize>> = Mutex::new(BTreeMap::ne
 
 /// `SIZE_T XMemGetAllocationHysteresis(UINT type, BOOL large)`: what the
 /// title set, 0 until it does.
-pub unsafe extern "system" fn xmem_get_allocation_hysteresis(kind: u32, large: i32) -> usize {
+pub unsafe extern "win64" fn xmem_get_allocation_hysteresis(kind: u32, large: i32) -> usize {
     let map = HYSTERESIS.lock().unwrap_or_else(|e| e.into_inner());
     map.get(&(kind, large != 0)).copied().unwrap_or(0)
 }
 
 /// `BOOL XMemSetAllocationHysteresis(UINT type, BOOL large, SIZE_T size)`.
-pub unsafe extern "system" fn xmem_set_allocation_hysteresis(
+pub unsafe extern "win64" fn xmem_set_allocation_hysteresis(
     kind: u32,
     large: i32,
     size: usize,
@@ -129,12 +129,12 @@ pub unsafe extern "system" fn xmem_set_allocation_hysteresis(
 
 /// `BOOL XMemPreallocateFreeSpace(UINT type, BOOL large)`: allocations are
 /// served as they come, so there is no pool to fill ahead of time.
-pub unsafe extern "system" fn xmem_preallocate_free_space(_kind: u32, _large: i32) -> i32 {
+pub unsafe extern "win64" fn xmem_preallocate_free_space(_kind: u32, _large: i32) -> i32 {
     1
 }
 
 /// `HANDLE XMemGetTitleHeap()`: the process heap.
-pub unsafe extern "system" fn xmem_get_title_heap() -> *mut c_void {
+pub unsafe extern "win64" fn xmem_get_title_heap() -> *mut c_void {
     #[cfg(windows)]
     {
         unsafe { host::GetProcessHeap() }

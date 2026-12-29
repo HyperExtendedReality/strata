@@ -272,12 +272,12 @@ static LOCK_OBJECT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 static LOCK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static UNLOCK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-type SlotEnsureFn = unsafe extern "system" fn(usize, u32, usize) -> usize;
-type LockFn = unsafe extern "system" fn(usize);
+type SlotEnsureFn = unsafe extern "win64" fn(usize, u32, usize) -> usize;
+type LockFn = unsafe extern "win64" fn(usize);
 
 /// The slot ensure as it was, under the allocator's lock (recursive: the
 /// helpers' own lock and unlock nest inside).
-unsafe extern "system" fn slot_ensure_locked(this: usize, size: u32, slot: usize) -> usize {
+unsafe extern "win64" fn slot_ensure_locked(this: usize, size: u32, slot: usize) -> usize {
     use std::sync::atomic::Ordering::{Acquire, Relaxed};
     // SAFETY: stored before the jump to here was written; never changed.
     unsafe {

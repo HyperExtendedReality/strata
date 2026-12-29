@@ -156,11 +156,11 @@ pub(crate) fn note_unimplemented_call() {
 #[repr(C)]
 pub struct BlobVTable {
     pub query_interface:
-        unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32,
-    pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
-    pub release: unsafe extern "system" fn(*mut c_void) -> u32,
-    pub get_buffer_pointer: unsafe extern "system" fn(*mut c_void) -> *mut c_void,
-    pub get_buffer_size: unsafe extern "system" fn(*mut c_void) -> usize,
+        unsafe extern "win64" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32,
+    pub add_ref: unsafe extern "win64" fn(*mut c_void) -> u32,
+    pub release: unsafe extern "win64" fn(*mut c_void) -> u32,
+    pub get_buffer_pointer: unsafe extern "win64" fn(*mut c_void) -> *mut c_void,
+    pub get_buffer_size: unsafe extern "win64" fn(*mut c_void) -> usize,
 }
 
 #[repr(C)]
@@ -188,7 +188,7 @@ impl ComBlob {
     }
 }
 
-unsafe extern "system" fn blob_qi(
+unsafe extern "win64" fn blob_qi(
     this: *mut c_void,
     _riid: *const c_void,
     out: *mut *mut c_void,
@@ -203,12 +203,12 @@ unsafe extern "system" fn blob_qi(
     0
 }
 
-unsafe extern "system" fn blob_add_ref(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn blob_add_ref(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const ComBlob) };
     obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-unsafe extern "system" fn blob_release(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn blob_release(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const ComBlob) };
     let prev = obj.ref_count.fetch_sub(1, Ordering::Release);
     if prev == 1 {
@@ -220,12 +220,12 @@ unsafe extern "system" fn blob_release(this: *mut c_void) -> u32 {
     }
 }
 
-unsafe extern "system" fn blob_get_ptr(this: *mut c_void) -> *mut c_void {
+unsafe extern "win64" fn blob_get_ptr(this: *mut c_void) -> *mut c_void {
     let obj = unsafe { &mut *(this as *mut ComBlob) };
     obj.data.as_mut_ptr() as *mut c_void
 }
 
-unsafe extern "system" fn blob_get_size(this: *mut c_void) -> usize {
+unsafe extern "win64" fn blob_get_size(this: *mut c_void) -> usize {
     let obj = unsafe { &*(this as *const ComBlob) };
     obj.data.len()
 }
@@ -264,7 +264,7 @@ pub(crate) unsafe fn promote_host_execute_readwrite(addr: u64, len: usize) {
         let _ = unsafe {
             std::mem::transmute::<
                 usize,
-                unsafe extern "system" fn(*mut c_void, usize, u32, *mut u32) -> i32,
+                unsafe extern "win64" fn(*mut c_void, usize, u32, *mut u32) -> i32,
             >(real)(addr as *mut c_void, len, PAGE_EXECUTE_READWRITE, &mut old)
         };
     }
@@ -631,7 +631,7 @@ fn describe_import_regions(base: u64, len: u64) -> String {
             return "no VirtualQuery".into();
         }
         // SAFETY: kernel32's `VirtualQuery`.
-        let f: unsafe extern "system" fn(*const c_void, *mut Mbi, usize) -> usize =
+        let f: unsafe extern "win64" fn(*const c_void, *mut Mbi, usize) -> usize =
             unsafe { std::mem::transmute(vq) };
         let end = base.saturating_add(len);
         let mut cur = base;
@@ -713,7 +713,7 @@ pub(crate) fn import_before_use(va: u64, len: u64) -> bool {
 
 /// `PVOID XMemVirtualAlloc(PVOID address, SIZE_T size, ULONG allocation_type,
 /// XALLOC_ATTRIBUTES attributes, ULONG protect)`
-pub(crate) unsafe extern "system" fn xmem_virtual_alloc(
+pub(crate) unsafe extern "win64" fn xmem_virtual_alloc(
     address: *mut c_void,
     size: usize,
     alloc_type: u32,
@@ -1009,7 +1009,7 @@ fn set_last_error(code: u32) {
     let f = crate::loader::host_export("kernel32.dll", "SetLastError");
     if f != 0 {
         // SAFETY: kernel32's `SetLastError(DWORD)`.
-        unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(u32)>(f)(code) };
+        unsafe { std::mem::transmute::<usize, unsafe extern "win64" fn(u32)>(f)(code) };
     }
 }
 
@@ -1191,7 +1191,7 @@ pub(crate) fn forget_views_in(address: u64, len: u64) {
     }
 }
 
-pub(crate) unsafe extern "system" fn kernel_virtual_free(
+pub(crate) unsafe extern "win64" fn kernel_virtual_free(
     address: *mut c_void,
     size: usize,
     free_type: u32,
@@ -1248,9 +1248,9 @@ pub(crate) unsafe extern "system" fn kernel_virtual_free(
     );
     // SAFETY: kernel32's `VirtualFree`, with the title's arguments.
     unsafe {
-        std::mem::transmute::<usize, unsafe extern "system" fn(*mut c_void, usize, u32) -> i32>(
-            real,
-        )(address, size, free_type)
+        std::mem::transmute::<usize, unsafe extern "win64" fn(*mut c_void, usize, u32) -> i32>(real)(
+            address, size, free_type,
+        )
     }
 }
 
@@ -1305,7 +1305,7 @@ mod virtual_alloc_sanitize_tests {
 /// reservations are handled here so host `VirtualAlloc` never rejects a
 /// tracked placeholder with `ERROR_INVALID_ADDRESS`; anything else goes to
 /// Windows.
-pub(crate) unsafe extern "system" fn kernel_virtual_alloc(
+pub(crate) unsafe extern "win64" fn kernel_virtual_alloc(
     address: *mut c_void,
     size: usize,
     alloc_type: u32,
@@ -1352,7 +1352,7 @@ pub(crate) unsafe extern "system" fn kernel_virtual_alloc(
     unsafe {
         std::mem::transmute::<
             usize,
-            unsafe extern "system" fn(*mut c_void, usize, u32, u32) -> *mut c_void,
+            unsafe extern "win64" fn(*mut c_void, usize, u32, u32) -> *mut c_void,
         >(real)(address, size, host_type, host_protect)
     }
 }
@@ -1375,7 +1375,7 @@ struct MemExtendedParameter {
 /// The title's `VirtualAlloc2` (kernelbase and `api-ms-win-core-memory`):
 /// routes current-process placeholder reservations/replacements and commits
 /// inside XMem reservations to the placeholder/reservation tables.
-pub(crate) unsafe extern "system" fn kernel_virtual_alloc2(
+pub(crate) unsafe extern "win64" fn kernel_virtual_alloc2(
     process: *mut c_void,
     base_address: *mut c_void,
     size: usize,
@@ -1465,7 +1465,7 @@ pub(crate) unsafe extern "system" fn kernel_virtual_alloc2(
     unsafe {
         std::mem::transmute::<
             usize,
-            unsafe extern "system" fn(
+            unsafe extern "win64" fn(
                 *mut c_void,
                 *mut c_void,
                 usize,
@@ -1488,7 +1488,7 @@ pub(crate) unsafe extern "system" fn kernel_virtual_alloc2(
 
 /// The title's `VirtualAllocEx`: delegates current-process calls to
 /// [`kernel_virtual_alloc`] and forwards other process handles to kernel32.
-pub(crate) unsafe extern "system" fn kernel_virtual_alloc_ex(
+pub(crate) unsafe extern "win64" fn kernel_virtual_alloc_ex(
     process: *mut c_void,
     address: *mut c_void,
     size: usize,
@@ -1508,14 +1508,14 @@ pub(crate) unsafe extern "system" fn kernel_virtual_alloc_ex(
     unsafe {
         std::mem::transmute::<
             usize,
-            unsafe extern "system" fn(*mut c_void, *mut c_void, usize, u32, u32) -> *mut c_void,
+            unsafe extern "win64" fn(*mut c_void, *mut c_void, usize, u32, u32) -> *mut c_void,
         >(real)(process, address, size, alloc_type, protect)
     }
 }
 
 /// The title's `VirtualFreeEx`: delegates current-process calls to
 /// [`kernel_virtual_free`] and forwards other process handles to kernel32.
-pub(crate) unsafe extern "system" fn kernel_virtual_free_ex(
+pub(crate) unsafe extern "win64" fn kernel_virtual_free_ex(
     process: *mut c_void,
     address: *mut c_void,
     size: usize,
@@ -1534,7 +1534,7 @@ pub(crate) unsafe extern "system" fn kernel_virtual_free_ex(
     unsafe {
         std::mem::transmute::<
             usize,
-            unsafe extern "system" fn(*mut c_void, *mut c_void, usize, u32) -> i32,
+            unsafe extern "win64" fn(*mut c_void, *mut c_void, usize, u32) -> i32,
         >(real)(process, address, size, free_type)
     }
 }
@@ -1542,7 +1542,7 @@ pub(crate) unsafe extern "system" fn kernel_virtual_free_ex(
 /// The title's `VirtualProtect` / `VirtualProtectFromApp`: delegates ranges
 /// owned by XMem to [`xmem_virtual_protect`] and forwards everything else to
 /// kernel32.
-pub(crate) unsafe extern "system" fn kernel_virtual_protect(
+pub(crate) unsafe extern "win64" fn kernel_virtual_protect(
     address: *mut c_void,
     size: usize,
     new_protect: u32,
@@ -1580,7 +1580,7 @@ pub(crate) unsafe extern "system" fn kernel_virtual_protect(
                 let n = unsafe {
                     std::mem::transmute::<
                         usize,
-                        unsafe extern "system" fn(
+                        unsafe extern "win64" fn(
                             *const c_void,
                             *mut MemoryBasicInformation,
                             usize,
@@ -1607,7 +1607,7 @@ pub(crate) unsafe extern "system" fn kernel_virtual_protect(
     unsafe {
         std::mem::transmute::<
             usize,
-            unsafe extern "system" fn(*mut c_void, usize, u32, *mut u32) -> i32,
+            unsafe extern "win64" fn(*mut c_void, usize, u32, *mut u32) -> i32,
         >(real)(address, size, cpu, old_protect)
     }
 }
@@ -1692,7 +1692,7 @@ fn zero_decommitted(at: usize, len: usize) {
     }
 }
 
-pub(crate) unsafe extern "system" fn xmem_virtual_free(
+pub(crate) unsafe extern "win64" fn xmem_virtual_free(
     address: *mut c_void,
     size: usize,
     free_type: u32,
@@ -2128,7 +2128,7 @@ fn title_clock() -> Option<String> {
 /// PULONG old_protect)`. Protections are tracked logically per 4 KiB page
 /// (the host mapping stays read/write: GPU sync and write-watch access it
 /// directly); `old_protect` reports the page's real previous protection.
-unsafe extern "system" fn xmem_virtual_protect(
+unsafe extern "win64" fn xmem_virtual_protect(
     address: *mut c_void,
     size: usize,
     new_protect: u32,
@@ -2173,7 +2173,7 @@ unsafe extern "system" fn xmem_virtual_protect(
     1
 }
 
-unsafe extern "system" fn xmem_unmap_physical_pages(
+unsafe extern "win64" fn xmem_unmap_physical_pages(
     base_address: *mut c_void,
     num_pages: usize,
 ) -> i32 {
@@ -2208,7 +2208,7 @@ unsafe extern "system" fn xmem_unmap_physical_pages(
     .unwrap_or(0)
 }
 
-unsafe extern "system" fn xmem_get_physical_page_count() -> usize {
+unsafe extern "win64" fn xmem_get_physical_page_count() -> usize {
     with_hle(|g| g.runtime.phys_pool.active_pages()).unwrap_or(0)
 }
 
@@ -2218,7 +2218,7 @@ static XMEM_FREE_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 #[cfg(test)]
 pub(crate) static XMEM_HOOK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-unsafe extern "system" fn xmem_alloc_default(size: usize, attrs: u64) -> *mut c_void {
+unsafe extern "win64" fn xmem_alloc_default(size: usize, attrs: u64) -> *mut c_void {
     // Everything is cacheable host memory the GPU reads in place, so memory
     // types change nothing; a 32-bit request (attribute bit 33) is the one
     // thing that constrains the address. Alignments past the host's 64 KiB
@@ -2231,7 +2231,7 @@ unsafe extern "system" fn xmem_alloc_default(size: usize, attrs: u64) -> *mut c_
     unsafe { xmem_virtual_alloc(std::ptr::null_mut(), size.max(64), 0x3000, low, 0x04) }
 }
 
-unsafe extern "system" fn xmem_free_default(ptr: *mut c_void, _attrs: u64) {
+unsafe extern "win64" fn xmem_free_default(ptr: *mut c_void, _attrs: u64) {
     if ptr.is_null() {
         return;
     }
@@ -2290,7 +2290,7 @@ pub(crate) unsafe fn xmem_title_hook_alloc(size: usize, attrs: u64) -> Option<*m
     if hook == 0 {
         return None;
     }
-    let f: unsafe extern "system" fn(usize, u64) -> *mut c_void =
+    let f: unsafe extern "win64" fn(usize, u64) -> *mut c_void =
         unsafe { std::mem::transmute(hook) };
     Some(unsafe { f(size, attrs) })
 }
@@ -2302,25 +2302,25 @@ pub(crate) unsafe fn xmem_title_hook_free(ptr: *mut c_void, attrs: u64) -> bool 
     if hook == 0 {
         return false;
     }
-    let f: unsafe extern "system" fn(*mut c_void, u64) = unsafe { std::mem::transmute(hook) };
+    let f: unsafe extern "win64" fn(*mut c_void, u64) = unsafe { std::mem::transmute(hook) };
     unsafe { f(ptr, attrs) };
     true
 }
 
-unsafe extern "system" fn xmem_alloc(size: usize, attrs: u64) -> *mut c_void {
+unsafe extern "win64" fn xmem_alloc(size: usize, attrs: u64) -> *mut c_void {
     let hook = xmem_alloc_routine();
     if hook != 0 {
-        let f: unsafe extern "system" fn(usize, u64) -> *mut c_void =
+        let f: unsafe extern "win64" fn(usize, u64) -> *mut c_void =
             unsafe { std::mem::transmute(hook) };
         return unsafe { f(size, attrs) };
     }
     unsafe { xmem_alloc_default(size, attrs) }
 }
 
-unsafe extern "system" fn xmem_free(ptr: *mut c_void, attrs: u64) {
+unsafe extern "win64" fn xmem_free(ptr: *mut c_void, attrs: u64) {
     let hook = xmem_free_routine();
     if hook != 0 {
-        let f: unsafe extern "system" fn(*mut c_void, u64) = unsafe { std::mem::transmute(hook) };
+        let f: unsafe extern "win64" fn(*mut c_void, u64) = unsafe { std::mem::transmute(hook) };
         unsafe { f(ptr, attrs) };
         return;
     }
@@ -2339,7 +2339,7 @@ static XMEM_WIN32_HEAP_NAMES: std::sync::Mutex<std::collections::BTreeMap<usize,
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// `HANDLE XMemCreateWin32Heap(UINT64 flags, PVOID base)`.
-pub(crate) unsafe extern "system" fn xmem_create_win32_heap(
+pub(crate) unsafe extern "win64" fn xmem_create_win32_heap(
     flags: u64,
     _base: *mut c_void,
 ) -> *mut c_void {
@@ -2364,7 +2364,7 @@ pub(crate) unsafe extern "system" fn xmem_create_win32_heap(
 }
 
 /// `HANDLE XMemGetTitleHeap()`.
-pub(crate) unsafe extern "system" fn xmem_get_title_heap() -> *mut c_void {
+pub(crate) unsafe extern "win64" fn xmem_get_title_heap() -> *mut c_void {
     #[cfg(windows)]
     {
         unsafe extern "system" {
@@ -2379,7 +2379,7 @@ pub(crate) unsafe extern "system" fn xmem_get_title_heap() -> *mut c_void {
 }
 
 /// `BOOL XMemSetWin32HeapName(HANDLE heap, PCSTR name, SIZE_T size)`.
-pub(crate) unsafe extern "system" fn xmem_set_win32_heap_name(
+pub(crate) unsafe extern "win64" fn xmem_set_win32_heap_name(
     heap: *mut c_void,
     name: *const u8,
     size: usize,
@@ -2398,7 +2398,7 @@ pub(crate) unsafe extern "system" fn xmem_set_win32_heap_name(
 }
 
 /// `BOOL XMemGetWin32HeapName(HANDLE heap, PSTR buffer, SIZE_T size, SIZE_T* length)`.
-pub(crate) unsafe extern "system" fn xmem_get_win32_heap_name(
+pub(crate) unsafe extern "win64" fn xmem_get_win32_heap_name(
     heap: *mut c_void,
     buffer: *mut u8,
     size: usize,
@@ -2425,12 +2425,12 @@ pub(crate) unsafe extern "system" fn xmem_get_win32_heap_name(
 }
 
 /// `void XMemSetOption(XMEM_OPTION option)`: ignored (host allocator used).
-pub(crate) unsafe extern "system" fn xmem_set_option(option: XMemOption) {
+pub(crate) unsafe extern "win64" fn xmem_set_option(option: XMemOption) {
     let _ = (option.option, option.value);
 }
 
 /// `UINT XMemGetWriteWatch(...)`: forwards to host `GetWriteWatch`.
-pub(crate) unsafe extern "system" fn xmem_get_write_watch(
+pub(crate) unsafe extern "win64" fn xmem_get_write_watch(
     flags: u32,
     base: *mut c_void,
     size: usize,
@@ -2460,7 +2460,7 @@ pub(crate) unsafe extern "system" fn xmem_get_write_watch(
 }
 
 /// `UINT XMemResetWriteWatch(PVOID base, SIZE_T size)`: forwards to host `ResetWriteWatch`.
-pub(crate) unsafe extern "system" fn xmem_reset_write_watch(base: *mut c_void, size: usize) -> u32 {
+pub(crate) unsafe extern "win64" fn xmem_reset_write_watch(base: *mut c_void, size: usize) -> u32 {
     #[cfg(windows)]
     {
         unsafe extern "system" {
@@ -2477,7 +2477,7 @@ pub(crate) unsafe extern "system" fn xmem_reset_write_watch(base: *mut c_void, s
 
 /// `void XMemSetAllocationHooks(alloc, free)`. It is kept: harmless for a title that never imports
 /// it. A null `alloc` clears both; a null `free` alone leaves frees to the default.
-unsafe extern "system" fn xmem_set_allocation_hooks(alloc: usize, free: usize) {
+unsafe extern "win64" fn xmem_set_allocation_hooks(alloc: usize, free: usize) {
     if alloc == 0 {
         XMEM_ALLOC_HOOK.store(0, std::sync::atomic::Ordering::Release);
         XMEM_FREE_HOOK.store(0, std::sync::atomic::Ordering::Release);
@@ -2487,12 +2487,12 @@ unsafe extern "system" fn xmem_set_allocation_hooks(alloc: usize, free: usize) {
     }
 }
 
-unsafe extern "system" fn xmem_is_tools_mem_available() -> i32 {
+unsafe extern "win64" fn xmem_is_tools_mem_available() -> i32 {
     0 // Retail console profile (no devkit tools memory)
 }
 
 /// `BOOL XMemAllocatePhysicalPages(XALLOC_ATTRIBUTES attrs, SIZE_T* num_pages, ULONG64* page_array)`
-unsafe extern "system" fn xmem_allocate_physical_pages(
+unsafe extern "win64" fn xmem_allocate_physical_pages(
     _attrs: u64,
     num_pages_ptr: *mut usize,
     page_array: *mut u64,
@@ -2539,10 +2539,7 @@ unsafe extern "system" fn xmem_allocate_physical_pages(
     .unwrap_or(0)
 }
 
-unsafe extern "system" fn xmem_free_physical_pages(
-    num_pages: usize,
-    page_array: *const u64,
-) -> i32 {
+unsafe extern "win64" fn xmem_free_physical_pages(num_pages: usize, page_array: *const u64) -> i32 {
     if page_array.is_null() || num_pages == 0 {
         return 1;
     }
@@ -2756,7 +2753,7 @@ fn renew_imports_now(g: &mut GlobalHle, bases: std::collections::BTreeSet<u64>) 
 
 /// `PVOID XMemMapPhysicalPages(PVOID base_address, SIZE_T num_pages, const ULONG64* page_array)`
 /// Passing a null `page_array` unmaps `num_pages` at `base_address`.
-unsafe extern "system" fn xmem_map_physical_pages(
+unsafe extern "win64" fn xmem_map_physical_pages(
     base_address: *mut c_void,
     num_pages: usize,
     page_array: *const u64,
@@ -2874,7 +2871,7 @@ unsafe extern "system" fn xmem_map_physical_pages(
 /// `BOOL XMemMapPhysicalPagesScatter(PVOID* addresses, SIZE_T num_pages, const ULONG64* page_array)`
 /// Maps one 64 KiB physical page at each virtual address in `addresses`.
 /// A null `page_array` or a zero entry in `page_array[i]` unmaps `addresses[i]`.
-unsafe extern "system" fn xmem_map_physical_pages_scatter(
+unsafe extern "win64" fn xmem_map_physical_pages_scatter(
     addresses: *const *mut c_void,
     num_pages: usize,
     page_array: *const u64,
@@ -2996,7 +2993,7 @@ unsafe extern "system" fn xmem_map_physical_pages_scatter(
 /// `BOOL XMemGetWorkingSetStatistics(DWORD flags, XMEM_WORKING_SET_STATISTICS* stats)`
 /// Writes only the first two `u64` fields (`+0` memory limit, `+8` active bytes)
 /// because GDK versions vary in struct size (0x50..0x78 bytes).
-unsafe extern "system" fn xmem_get_working_set_statistics(_flags: u32, out_stats: *mut u8) -> i32 {
+unsafe extern "win64" fn xmem_get_working_set_statistics(_flags: u32, out_stats: *mut u8) -> i32 {
     if out_stats.is_null() {
         return 0;
     }
@@ -3058,7 +3055,7 @@ fn xmem_transfer_apply(transferred: u64, active: u64, direction: u32, size: usiz
 /// `BOOL XMemTransferMemory(DWORD direction, SIZE_T size_bytes)` Moves title
 /// memory to or from the system pool within the title budget; there is no tools
 /// pool on a retail profile, so those transfers fail.
-unsafe extern "system" fn xmem_transfer_memory(direction: u32, size_bytes: usize) -> i32 {
+unsafe extern "win64" fn xmem_transfer_memory(direction: u32, size_bytes: usize) -> i32 {
     if size_bytes == 0 {
         return i32::from(direction <= 1);
     }
@@ -3096,7 +3093,7 @@ const _: () = assert!(std::mem::size_of::<VirtualMemoryConfig>() == 0x20);
 /// `D3D12ConfigureVirtualMemoryX(config)`, called before any graphics
 /// allocation: GPU addresses are CPU addresses, so the range is all of user
 /// space.
-unsafe extern "system" fn d3d12_configure_virtual_memory_x(cfg: *mut VirtualMemoryConfig) -> i32 {
+unsafe extern "win64" fn d3d12_configure_virtual_memory_x(cfg: *mut VirtualMemoryConfig) -> i32 {
     // SAFETY: the title's configuration (null tolerated).
     let Some(cfg) = (unsafe { cfg.as_mut() }) else {
         return 0x8007_0057u32 as i32; // E_INVALIDARG
@@ -3126,7 +3123,7 @@ const MAX_PAGE_TABLE_4MB_PAGES: u32 = 33;
 /// `D3D12CreateDevice(adapter, minimum feature level, riid, device)` of
 /// `d3d12_xs`: the console device, without creation parameters. A level above
 /// the console's 12_2 fails as on PC.
-unsafe extern "system" fn d3d12_create_device(
+unsafe extern "win64" fn d3d12_create_device(
     adapter: *mut c_void,
     minimum_level: u32,
     riid: *const c_void,
@@ -3150,18 +3147,18 @@ static D3D12_DEBUG_FLAGS: AtomicU32 = AtomicU32::new(0);
 
 /// `D3D12XboxSetProcessDebugFlags(flags)`: kept for the getter; there is no
 /// debug layer to act on them.
-unsafe extern "system" fn d3d12_set_process_debug_flags(flags: u32) -> i32 {
+unsafe extern "win64" fn d3d12_set_process_debug_flags(flags: u32) -> i32 {
     D3D12_DEBUG_FLAGS.store(flags, Ordering::Relaxed);
     0
 }
 
 /// `D3D12XboxGetProcessDebugFlags()`.
-unsafe extern "system" fn d3d12_get_process_debug_flags() -> u32 {
+unsafe extern "win64" fn d3d12_get_process_debug_flags() -> u32 {
     D3D12_DEBUG_FLAGS.load(Ordering::Relaxed)
 }
 
 /// `D3D12GetDebugInterface(riid, out)`: there is no debug layer.
-unsafe extern "system" fn d3d12_get_debug_interface(
+unsafe extern "win64" fn d3d12_get_debug_interface(
     _riid: *const c_void,
     out: *mut *mut c_void,
 ) -> i32 {
@@ -3173,7 +3170,7 @@ unsafe extern "system" fn d3d12_get_debug_interface(
 }
 
 /// `D3D12XboxUnloadDriverModule()`: there is no driver module to unload.
-unsafe extern "system" fn d3d12_unload_driver_module() {}
+unsafe extern "win64" fn d3d12_unload_driver_module() {}
 
 /// The lowest and highest addresses of user space on x64 Windows (what
 /// `GetSystemInfo` reports for a 64-bit process).
@@ -3208,7 +3205,7 @@ fn with_frame_clock<R>(f: impl FnOnce(&mut strata_gpu::present::FramePacingClock
 /// device is the process's one console device (console table layouts, see
 /// [`crate::d3d12_abi::CONSOLE_DEVICE_VTABLE`]); a null `device` only
 /// validates the call (`S_FALSE`).
-unsafe extern "system" fn d3d12_xbox_create_device(
+unsafe extern "win64" fn d3d12_xbox_create_device(
     _adapter: *mut c_void,
     params: *const c_void,
     riid: *const c_void,
@@ -4371,7 +4368,7 @@ static BOTTOM_OF_PIPE_CPU_WRITES: crate::d3d12_abi::BottomOfPipeCpuWrites =
 
 /// Console `ID3D12CommandQueue::ExecuteCommandListsX(count, lists, value, flags)`:
 /// executes the submitted lists and flushes any queued CPU-side bottom-of-pipe writes.
-unsafe extern "system" fn d3d12_execute_command_lists_x(
+unsafe extern "win64" fn d3d12_execute_command_lists_x(
     _queue: *mut c_void,
     _count: u32,
     _lists: *const *mut c_void,
@@ -4386,7 +4383,7 @@ unsafe extern "system" fn d3d12_execute_command_lists_x(
 
 /// Console `Write64BitValueBottomOfPipeX(gpu_va, value, flags)`: queues 64-bit writes
 /// targeting non-UMA CPU memory so they become visible after queue completion.
-unsafe extern "system" fn d3d12_write_64bit_value_bottom_of_pipe_x(
+unsafe extern "win64" fn d3d12_write_64bit_value_bottom_of_pipe_x(
     _list_or_queue: *mut c_void,
     dst_va: u64,
     value: u64,
@@ -4395,7 +4392,7 @@ unsafe extern "system" fn d3d12_write_64bit_value_bottom_of_pipe_x(
     BOTTOM_OF_PIPE_CPU_WRITES.enqueue(dst_va as usize, value);
 }
 
-unsafe extern "system" fn d3d12_present_x(
+unsafe extern "win64" fn d3d12_present_x(
     plane_count: u32,
     planes: *const c_void,
     _params: *const c_void,
@@ -4404,7 +4401,7 @@ unsafe extern "system" fn d3d12_present_x(
     unsafe { present_frame(plane_count, planes) }
 }
 
-unsafe extern "system" fn d3d12_register_frame_event_x(
+unsafe extern "win64" fn d3d12_register_frame_event_x(
     event_type: u32,
     _period_us: u64,
     _offset_us: i64,
@@ -4427,7 +4424,7 @@ unsafe extern "system" fn d3d12_register_frame_event_x(
     0 // S_OK
 }
 
-unsafe extern "system" fn d3d12_wait_frame_event_x(
+unsafe extern "win64" fn d3d12_wait_frame_event_x(
     _event_type: u32,
     _timeout_ms: u32,
     _reserved: *const c_void,
@@ -4447,7 +4444,7 @@ unsafe extern "system" fn d3d12_wait_frame_event_x(
 /// `D3D12_VERSIONED_ROOT_SIGNATURE_DESC` (version dword, then the 1.0 or
 /// 1.1 desc at offset 8) serialized as D3D12 does (a DXBC container with an
 /// `RTS0` part), which `CreateRootSignature` parses back.
-unsafe extern "system" fn d3d12_serialize_versioned_root_signature(
+unsafe extern "win64" fn d3d12_serialize_versioned_root_signature(
     desc: *const c_void,
     out_blob: *mut *mut c_void,
     out_err: *mut *mut c_void,
@@ -4473,7 +4470,7 @@ unsafe extern "system" fn d3d12_serialize_versioned_root_signature(
 }
 
 /// `D3D12SerializeRootSignature(desc, version, blob, error)`.
-unsafe extern "system" fn d3d12_serialize_root_signature(
+unsafe extern "win64" fn d3d12_serialize_root_signature(
     desc: *const c_void,
     version: u32,
     out_blob: *mut *mut c_void,
@@ -4498,11 +4495,11 @@ unsafe extern "system" fn d3d12_serialize_root_signature(
 // ============================================================================
 
 /// Offline-by-design network refusal (`E_ACCESSDENIED`) for `libHttpClient.GDK.dll`.
-unsafe extern "system" fn offline_net_denied() -> i32 {
+unsafe extern "win64" fn offline_net_denied() -> i32 {
     0x8007_0005u32 as i32
 }
 
-unsafe extern "system" fn dstorage_get_factory(
+unsafe extern "win64" fn dstorage_get_factory(
     _riid: *const c_void,
     out_factory: *mut *mut c_void,
 ) -> i32 {
@@ -4514,13 +4511,13 @@ unsafe extern "system" fn dstorage_get_factory(
 }
 
 /// Audio subsystem (`xapu.dll` / `AcpHal.dll`) offline/silent fallback with call tracking.
-unsafe extern "system" fn audio_stub_silent() -> i32 {
+unsafe extern "win64" fn audio_stub_silent() -> i32 {
     AUDIO_STUB_CALLS.fetch_add(1, Ordering::Relaxed);
     0 // S_OK
 }
 
 /// `CreateAudioReverb(IUnknown**)` — real built-in `IXAPO` + `IXAPOParameters` reverb.
-unsafe extern "system" fn xaudio2_create_reverb(out: *mut *mut c_void) -> i32 {
+unsafe extern "win64" fn xaudio2_create_reverb(out: *mut *mut c_void) -> i32 {
     if out.is_null() {
         return 0x8007_0057u32 as i32; // E_INVALIDARG
     }
@@ -4529,7 +4526,7 @@ unsafe extern "system" fn xaudio2_create_reverb(out: *mut *mut c_void) -> i32 {
 }
 
 /// `CreateAudioVolumeMeter(IUnknown**)` — real built-in `IXAPO` + `IXAPOParameters` volume meter.
-unsafe extern "system" fn xaudio2_create_volume_meter(out: *mut *mut c_void) -> i32 {
+unsafe extern "win64" fn xaudio2_create_volume_meter(out: *mut *mut c_void) -> i32 {
     if out.is_null() {
         return 0x8007_0057u32 as i32; // E_INVALIDARG
     }
@@ -4538,7 +4535,7 @@ unsafe extern "system" fn xaudio2_create_volume_meter(out: *mut *mut c_void) -> 
 }
 
 /// `CreateFX(REFCLSID, IUnknown**, const void* pInitData, UINT32 InitDataByteSize)`.
-unsafe extern "system" fn xaudio2_create_fx(clsid: *const c_void, out: *mut *mut c_void) -> i32 {
+unsafe extern "win64" fn xaudio2_create_fx(clsid: *const c_void, out: *mut *mut c_void) -> i32 {
     if out.is_null() {
         return 0x8007_0057u32 as i32; // E_INVALIDARG
     }
@@ -4547,7 +4544,7 @@ unsafe extern "system" fn xaudio2_create_fx(clsid: *const c_void, out: *mut *mut
 }
 
 /// `X3DAudioInitialize(UINT32 SpeakerChannelMask, FLOAT32 SpeedOfSound, X3DAUDIO_HANDLE Instance)`.
-unsafe extern "system" fn x3daudio_initialize(
+unsafe extern "win64" fn x3daudio_initialize(
     speaker_channel_mask: u32,
     speed_of_sound: f32,
     instance: *mut u8,
@@ -4565,7 +4562,7 @@ unsafe extern "system" fn x3daudio_initialize(
 /// `X3DAudioCalculate(Instance, pListener, pEmitter, Flags, pDSPSettings)`.
 /// Computes 3D distance, inverse-distance attenuation, and stereo/multi-channel
 /// matrix coefficients when `pDSPSettings` is provided.
-unsafe extern "system" fn x3daudio_calculate(
+unsafe extern "win64" fn x3daudio_calculate(
     _instance: *const u8,
     listener: *const f32,
     emitter: *const f32,
@@ -4641,12 +4638,12 @@ fn xa2v<'a>(this: *mut c_void) -> &'a ComXAudio2Voice {
     unsafe { &*(this as *const ComXAudio2Voice) }
 }
 
-unsafe extern "system" fn xa2_voice_stub_void(_this: *mut c_void) {}
-unsafe extern "system" fn xa2_voice_stub_ok(_this: *mut c_void) -> i32 {
+unsafe extern "win64" fn xa2_voice_stub_void(_this: *mut c_void) {}
+unsafe extern "win64" fn xa2_voice_stub_ok(_this: *mut c_void) -> i32 {
     0
 }
 
-unsafe extern "system" fn xa2_voice_get_details(this: *mut c_void, out: *mut [u32; 4]) {
+unsafe extern "win64" fn xa2_voice_get_details(this: *mut c_void, out: *mut [u32; 4]) {
     let v = xa2v(this);
     if !out.is_null() {
         unsafe { *out = [0, 0, v.input_channels, v.input_rate] };
@@ -4698,7 +4695,7 @@ unsafe fn read_voice_sends(sends: *const [u64; 2]) -> Result<Option<Vec<u32>>, i
 /// listed destination (submix chains are mixed deepest first). Send flags
 /// (`XAUDIO2_SEND_USEFILTER`) are not applied: per-send filters are
 /// unsupported, see `SetOutputFilterParameters`.
-unsafe extern "system" fn xa2_voice_set_output_voices(
+unsafe extern "win64" fn xa2_voice_set_output_voices(
     this: *mut c_void,
     sends: *const [u64; 2],
 ) -> i32 {
@@ -4718,7 +4715,7 @@ unsafe extern "system" fn xa2_voice_set_output_voices(
     0
 }
 
-unsafe extern "system" fn xa2_voice_set_volume(this: *mut c_void, volume: f32, op: u32) -> i32 {
+unsafe extern "win64" fn xa2_voice_set_volume(this: *mut c_void, volume: f32, op: u32) -> i32 {
     if !valid_volume(volume) {
         return E_INVALIDARG;
     }
@@ -4732,7 +4729,7 @@ unsafe extern "system" fn xa2_voice_set_volume(this: *mut c_void, volume: f32, o
     0
 }
 
-unsafe extern "system" fn xa2_voice_get_volume(this: *mut c_void, out: *mut f32) {
+unsafe extern "win64" fn xa2_voice_get_volume(this: *mut c_void, out: *mut f32) {
     let id = xa2v(this).voice_id;
     let v = with_audio(|a| {
         a.xaudio2
@@ -4751,7 +4748,7 @@ unsafe extern "system" fn xa2_voice_get_volume(this: *mut c_void, out: *mut f32)
 /// channel; `Channels` must match the voice. The mixer carries up to 8
 /// source channels; submix and mastering voices mix on a stereo bus, where
 /// channels 0 and 1 scale left and right.
-unsafe extern "system" fn xa2_voice_set_channel_volumes(
+unsafe extern "win64" fn xa2_voice_set_channel_volumes(
     this: *mut c_void,
     n: u32,
     volumes: *const f32,
@@ -4775,7 +4772,7 @@ unsafe extern "system" fn xa2_voice_set_channel_volumes(
     0
 }
 
-unsafe extern "system" fn xa2_voice_get_channel_volumes(this: *mut c_void, n: u32, out: *mut f32) {
+unsafe extern "win64" fn xa2_voice_get_channel_volumes(this: *mut c_void, n: u32, out: *mut f32) {
     if out.is_null() {
         return;
     }
@@ -4798,7 +4795,7 @@ unsafe extern "system" fn xa2_voice_get_channel_volumes(this: *mut c_void, n: u3
 /// pLevelMatrix, OperationSet)`. The mixer has one matrix per voice, applied
 /// to all of its sends, and stereo buses: destination rows past the first two
 /// are dropped (see `stereo_rows_from_level_matrix`).
-unsafe extern "system" fn xa2_voice_set_output_matrix(
+unsafe extern "win64" fn xa2_voice_set_output_matrix(
     this: *mut c_void,
     _destination: *mut c_void,
     src_channels: u32,
@@ -4839,7 +4836,7 @@ unsafe extern "system" fn xa2_voice_set_output_matrix(
 /// `GetOutputMatrix(pDestinationVoice, SourceChannels, DestinationChannels,
 /// pLevelMatrix)`: the gains the mixer applies (rows past the stereo buses
 /// read as zero).
-unsafe extern "system" fn xa2_voice_get_output_matrix(
+unsafe extern "win64" fn xa2_voice_get_output_matrix(
     this: *mut c_void,
     _destination: *mut c_void,
     src_channels: u32,
@@ -4945,7 +4942,7 @@ fn voice_fx_format(v: &ComXAudio2Voice) -> (usize, u32, bool) {
 
 /// `SetEffectChain(const XAUDIO2_EFFECT_CHAIN*)`: hosts the title's XAPOs
 /// (a null or empty chain removes them). On failure the old chain stays.
-unsafe extern "system" fn xa2_voice_set_effect_chain(
+unsafe extern "win64" fn xa2_voice_set_effect_chain(
     this: *mut c_void,
     chain: *const c_void,
 ) -> i32 {
@@ -4982,16 +4979,16 @@ unsafe fn set_effect_enabled(this: *mut c_void, index: u32, op: u32, enabled: bo
     })
 }
 
-unsafe extern "system" fn xa2_voice_enable_effect(this: *mut c_void, index: u32, op: u32) -> i32 {
+unsafe extern "win64" fn xa2_voice_enable_effect(this: *mut c_void, index: u32, op: u32) -> i32 {
     unsafe { set_effect_enabled(this, index, op, true) }
 }
 
-unsafe extern "system" fn xa2_voice_disable_effect(this: *mut c_void, index: u32, op: u32) -> i32 {
+unsafe extern "win64" fn xa2_voice_disable_effect(this: *mut c_void, index: u32, op: u32) -> i32 {
     unsafe { set_effect_enabled(this, index, op, false) }
 }
 
 /// `GetEffectState(EffectIndex, BOOL* pEnabled)`.
-unsafe extern "system" fn xa2_voice_get_effect_state(this: *mut c_void, index: u32, out: *mut i32) {
+unsafe extern "win64" fn xa2_voice_get_effect_state(this: *mut c_void, index: u32, out: *mut i32) {
     if out.is_null() {
         return;
     }
@@ -5006,7 +5003,7 @@ unsafe extern "system" fn xa2_voice_get_effect_state(this: *mut c_void, index: u
 
 /// `SetEffectParameters(EffectIndex, const void*, UINT32 size, OperationSet)`:
 /// forwarded to the effect's `IXAPOParameters::SetParameters`.
-unsafe extern "system" fn xa2_voice_set_effect_parameters(
+unsafe extern "win64" fn xa2_voice_set_effect_parameters(
     this: *mut c_void,
     index: u32,
     data: *const u8,
@@ -5035,7 +5032,7 @@ unsafe extern "system" fn xa2_voice_set_effect_parameters(
 }
 
 /// `GetEffectParameters(EffectIndex, void*, UINT32 size)`.
-unsafe extern "system" fn xa2_voice_get_effect_parameters(
+unsafe extern "win64" fn xa2_voice_get_effect_parameters(
     this: *mut c_void,
     index: u32,
     data: *mut u8,
@@ -5070,7 +5067,7 @@ unsafe fn read_filter(params: *const [u32; 3]) -> Option<crate::audio::VoiceFilt
 /// `SetFilterParameters(const XAUDIO2_FILTER_PARAMETERS*, OperationSet)`:
 /// a state-variable or one-pole filter on a source voice (at the source
 /// rate) or a submix voice (on its bus). The mastering voice has none.
-unsafe extern "system" fn xa2_voice_set_filter(
+unsafe extern "win64" fn xa2_voice_set_filter(
     this: *mut c_void,
     params: *const [u32; 3],
     op: u32,
@@ -5096,7 +5093,7 @@ unsafe extern "system" fn xa2_voice_set_filter(
 
 /// `SetOutputFilterParameters(pDestinationVoice, const XAUDIO2_FILTER_PARAMETERS*,
 /// OperationSet)`: a filter on the send from this voice to `pDestinationVoice`.
-unsafe extern "system" fn xa2_voice_set_output_filter(
+unsafe extern "win64" fn xa2_voice_set_output_filter(
     this: *mut c_void,
     destination: *mut c_void,
     params: *const [u32; 3],
@@ -5136,7 +5133,7 @@ fn filter_words(f: crate::audio::VoiceFilter) -> [u32; 3] {
 const XAUDIO2_PASS_THROUGH_FILTER: [u32; 3] = [0, 0x3F80_0000, 0x3F80_0000];
 
 /// `GetFilterParameters(XAUDIO2_FILTER_PARAMETERS*)`.
-unsafe extern "system" fn xa2_voice_get_filter(this: *mut c_void, out: *mut [u32; 3]) {
+unsafe extern "win64" fn xa2_voice_get_filter(this: *mut c_void, out: *mut [u32; 3]) {
     if out.is_null() {
         return;
     }
@@ -5157,7 +5154,7 @@ unsafe extern "system" fn xa2_voice_get_filter(this: *mut c_void, out: *mut [u32
 }
 
 /// `GetOutputFilterParameters(pDestinationVoice, XAUDIO2_FILTER_PARAMETERS*)`.
-unsafe extern "system" fn xa2_voice_get_output_filter(
+unsafe extern "win64" fn xa2_voice_get_output_filter(
     this: *mut c_void,
     destination: *mut c_void,
     out: *mut [u32; 3],
@@ -5183,7 +5180,7 @@ unsafe extern "system" fn xa2_voice_get_output_filter(
     unsafe { out.write_unaligned(reported) };
 }
 
-unsafe extern "system" fn xa2_voice_destroy(this: *mut c_void) {
+unsafe extern "win64" fn xa2_voice_destroy(this: *mut c_void) {
     if this.is_null() {
         return;
     }
@@ -5197,7 +5194,7 @@ unsafe extern "system" fn xa2_voice_destroy(this: *mut c_void) {
     unsafe { drop(Box::from_raw(this as *mut ComXAudio2Voice)) };
 }
 
-unsafe extern "system" fn xa2_voice_start(this: *mut c_void, _flags: u32, op: u32) -> i32 {
+unsafe extern "win64" fn xa2_voice_start(this: *mut c_void, _flags: u32, op: u32) -> i32 {
     let voice_id = xa2v(this).voice_id;
     with_audio(|a| {
         a.xaudio2
@@ -5206,7 +5203,7 @@ unsafe extern "system" fn xa2_voice_start(this: *mut c_void, _flags: u32, op: u3
     0
 }
 
-unsafe extern "system" fn xa2_voice_stop(this: *mut c_void, _flags: u32, op: u32) -> i32 {
+unsafe extern "win64" fn xa2_voice_stop(this: *mut c_void, _flags: u32, op: u32) -> i32 {
     let voice_id = xa2v(this).voice_id;
     with_audio(|a| {
         a.xaudio2
@@ -5230,7 +5227,7 @@ struct XAudio2Buffer {
     context: *mut c_void,
 }
 
-unsafe extern "system" fn xa2_voice_submit_buffer(
+unsafe extern "win64" fn xa2_voice_submit_buffer(
     this: *mut c_void,
     buf: *const XAudio2Buffer,
     _wma: *const c_void,
@@ -5262,7 +5259,7 @@ unsafe extern "system" fn xa2_voice_submit_buffer(
     0
 }
 
-unsafe extern "system" fn xa2_voice_flush(this: *mut c_void) -> i32 {
+unsafe extern "win64" fn xa2_voice_flush(this: *mut c_void) -> i32 {
     let id = xa2v(this).voice_id;
     with_audio(|a| {
         let mut ev = Vec::new();
@@ -5275,7 +5272,7 @@ unsafe extern "system" fn xa2_voice_flush(this: *mut c_void) -> i32 {
     0
 }
 
-unsafe extern "system" fn xa2_voice_discontinuity(this: *mut c_void) -> i32 {
+unsafe extern "win64" fn xa2_voice_discontinuity(this: *mut c_void) -> i32 {
     let id = xa2v(this).voice_id;
     with_audio(|a| {
         if let Some(v) = a.xaudio2.sources.get_mut(&id) {
@@ -5285,7 +5282,7 @@ unsafe extern "system" fn xa2_voice_discontinuity(this: *mut c_void) -> i32 {
     0
 }
 
-unsafe extern "system" fn xa2_voice_exit_loop(this: *mut c_void, op: u32) -> i32 {
+unsafe extern "win64" fn xa2_voice_exit_loop(this: *mut c_void, op: u32) -> i32 {
     let voice_id = xa2v(this).voice_id;
     with_audio(|a| {
         a.xaudio2
@@ -5296,7 +5293,7 @@ unsafe extern "system" fn xa2_voice_exit_loop(this: *mut c_void, op: u32) -> i32
 
 /// `GetState(XAUDIO2_VOICE_STATE*, Flags)`: current buffer context, buffers
 /// queued, samples played.
-unsafe extern "system" fn xa2_voice_get_state(
+unsafe extern "win64" fn xa2_voice_get_state(
     this: *mut c_void,
     out_state: *mut [u64; 3],
     _flags: u32,
@@ -5317,7 +5314,7 @@ unsafe extern "system" fn xa2_voice_get_state(
     unsafe { *out_state = st };
 }
 
-unsafe extern "system" fn xa2_voice_set_frequency_ratio(
+unsafe extern "win64" fn xa2_voice_set_frequency_ratio(
     this: *mut c_void,
     ratio: f32,
     op: u32,
@@ -5332,7 +5329,7 @@ unsafe extern "system" fn xa2_voice_set_frequency_ratio(
     0
 }
 
-unsafe extern "system" fn xa2_voice_get_frequency_ratio(this: *mut c_void, out: *mut f32) {
+unsafe extern "win64" fn xa2_voice_get_frequency_ratio(this: *mut c_void, out: *mut f32) {
     let id = xa2v(this).voice_id;
     let r = with_audio(|a| a.xaudio2.sources.get(&id).map_or(1.0, |v| v.pitch_ratio));
     if !out.is_null() {
@@ -5340,7 +5337,7 @@ unsafe extern "system" fn xa2_voice_get_frequency_ratio(this: *mut c_void, out: 
     }
 }
 
-unsafe extern "system" fn xa2_voice_set_source_sample_rate(this: *mut c_void, rate: u32) -> i32 {
+unsafe extern "win64" fn xa2_voice_set_source_sample_rate(this: *mut c_void, rate: u32) -> i32 {
     let id = xa2v(this).voice_id;
     with_audio(|a| {
         if let Some(v) = a.xaudio2.sources.get_mut(&id) {
@@ -5382,7 +5379,7 @@ unsafe extern "system" fn xa2_voice_set_source_sample_rate(this: *mut c_void, ra
     0
 }
 
-unsafe extern "system" fn xa2_master_get_channel_mask(_this: *mut c_void, out: *mut u32) -> i32 {
+unsafe extern "win64" fn xa2_master_get_channel_mask(_this: *mut c_void, out: *mut u32) -> i32 {
     if !out.is_null() {
         unsafe { *out = 3 }; // SPEAKER_STEREO
     }
@@ -5460,7 +5457,7 @@ pub struct ComXAudio2 {
     pub ref_count: AtomicU32,
 }
 
-unsafe extern "system" fn xa2_qi(
+unsafe extern "win64" fn xa2_qi(
     this: *mut c_void,
     _riid: *const c_void,
     out: *mut *mut c_void,
@@ -5475,12 +5472,12 @@ unsafe extern "system" fn xa2_qi(
     0
 }
 
-unsafe extern "system" fn xa2_add_ref(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn xa2_add_ref(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const ComXAudio2) };
     obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-unsafe extern "system" fn xa2_release(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn xa2_release(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const ComXAudio2) };
     let prev = obj.ref_count.fetch_sub(1, Ordering::Release);
     if prev == 1 {
@@ -5492,7 +5489,7 @@ unsafe extern "system" fn xa2_release(this: *mut c_void) -> u32 {
     }
 }
 
-unsafe extern "system" fn xa2_register_for_callbacks(_this: *mut c_void, cb: *mut c_void) -> i32 {
+unsafe extern "win64" fn xa2_register_for_callbacks(_this: *mut c_void, cb: *mut c_void) -> i32 {
     if cb.is_null() {
         return 0x8007_0057u32 as i32;
     }
@@ -5500,11 +5497,11 @@ unsafe extern "system" fn xa2_register_for_callbacks(_this: *mut c_void, cb: *mu
     0
 }
 
-unsafe extern "system" fn xa2_unregister_for_callbacks(_this: *mut c_void, cb: *mut c_void) {
+unsafe extern "win64" fn xa2_unregister_for_callbacks(_this: *mut c_void, cb: *mut c_void) {
     with_audio(|a| a.engine_callbacks.retain(|&c| c != cb as usize));
 }
 
-unsafe extern "system" fn xa2_create_source_voice(
+unsafe extern "win64" fn xa2_create_source_voice(
     _this: *mut c_void,
     out_voice: *mut *mut c_void,
     source_format: *const u8,
@@ -5562,7 +5559,7 @@ unsafe extern "system" fn xa2_create_source_voice(
     0
 }
 
-unsafe extern "system" fn xa2_create_submix_voice(
+unsafe extern "win64" fn xa2_create_submix_voice(
     _this: *mut c_void,
     out_voice: *mut *mut c_void,
     input_channels: u32,
@@ -5599,7 +5596,7 @@ unsafe extern "system" fn xa2_create_submix_voice(
     0
 }
 
-unsafe extern "system" fn xa2_create_mastering_voice(
+unsafe extern "win64" fn xa2_create_mastering_voice(
     _this: *mut c_void,
     out_voice: *mut *mut c_void,
     input_channels: u32,
@@ -5646,26 +5643,26 @@ unsafe extern "system" fn xa2_create_mastering_voice(
     0
 }
 
-unsafe extern "system" fn xa2_start_engine(_this: *mut c_void) -> i32 {
+unsafe extern "win64" fn xa2_start_engine(_this: *mut c_void) -> i32 {
     with_audio(|a| a.xaudio2.running = true);
     0
 }
 
-unsafe extern "system" fn xa2_stop_engine(_this: *mut c_void) {
+unsafe extern "win64" fn xa2_stop_engine(_this: *mut c_void) {
     with_audio(|a| a.xaudio2.running = false);
 }
 
 /// `CommitChanges(OperationSet)`: applies the deferred volume, channel
 /// volume and matrix changes queued under that set (`XAUDIO2_COMMIT_ALL`,
 /// 0, applies every set).
-unsafe extern "system" fn xa2_commit_changes(_this: *mut c_void, op_set: u32) -> i32 {
+unsafe extern "win64" fn xa2_commit_changes(_this: *mut c_void, op_set: u32) -> i32 {
     with_audio(|a| a.xaudio2.commit_changes(op_set));
     0
 }
 
 /// `GetPerformanceData(XAUDIO2_PERFORMANCE_DATA*)`: zeroed but for the
 /// active voice count (field 8 of 15 dword/qword fields).
-unsafe extern "system" fn xa2_get_performance_data(_this: *mut c_void, out: *mut [u32; 20]) {
+unsafe extern "win64" fn xa2_get_performance_data(_this: *mut c_void, out: *mut [u32; 20]) {
     if out.is_null() {
         return;
     }
@@ -5715,16 +5712,16 @@ fn deliver(events: &[crate::audio::CallbackEvent]) {
             let slot = |n: usize| (*vt.add(n)).0;
             match e.event {
                 VoiceEvent::PassStart { bytes_required } => {
-                    let f: unsafe extern "system" fn(*mut c_void, u32) =
+                    let f: unsafe extern "win64" fn(*mut c_void, u32) =
                         std::mem::transmute(slot(0));
                     f(cb, bytes_required);
                 }
                 VoiceEvent::PassEnd => {
-                    let f: unsafe extern "system" fn(*mut c_void) = std::mem::transmute(slot(1));
+                    let f: unsafe extern "win64" fn(*mut c_void) = std::mem::transmute(slot(1));
                     f(cb);
                 }
                 VoiceEvent::StreamEnd => {
-                    let f: unsafe extern "system" fn(*mut c_void) = std::mem::transmute(slot(2));
+                    let f: unsafe extern "win64" fn(*mut c_void) = std::mem::transmute(slot(2));
                     f(cb);
                 }
                 VoiceEvent::BufferStart(c) | VoiceEvent::BufferEnd(c) | VoiceEvent::LoopEnd(c) => {
@@ -5733,7 +5730,7 @@ fn deliver(events: &[crate::audio::CallbackEvent]) {
                         VoiceEvent::BufferEnd(_) => 4,
                         _ => 5,
                     };
-                    let f: unsafe extern "system" fn(*mut c_void, *mut c_void) =
+                    let f: unsafe extern "win64" fn(*mut c_void, *mut c_void) =
                         std::mem::transmute(slot(n));
                     f(cb, c as *mut c_void);
                 }
@@ -5747,7 +5744,7 @@ fn engine_callbacks(cbs: &[usize], n: usize) {
     for &cb in cbs {
         unsafe {
             let vt = *(cb as *const *const ComSlot);
-            let f: unsafe extern "system" fn(*mut c_void) = std::mem::transmute((*vt.add(n)).0);
+            let f: unsafe extern "win64" fn(*mut c_void) = std::mem::transmute((*vt.add(n)).0);
             f(cb as *mut c_void);
         }
     }
@@ -5862,8 +5859,8 @@ unsafe fn try_host_xaudio2_create(
 ) -> Option<i32> {
     use std::ffi::CString;
     use std::sync::OnceLock;
-    type Xa2CreateFn = unsafe extern "system" fn(*mut *mut c_void, u32, u32) -> i32;
-    type CoInitExFn = unsafe extern "system" fn(*mut c_void, u32) -> i32;
+    type Xa2CreateFn = unsafe extern "win64" fn(*mut *mut c_void, u32, u32) -> i32;
+    type CoInitExFn = unsafe extern "win64" fn(*mut c_void, u32) -> i32;
     unsafe extern "system" {
         fn LoadLibraryA(name: *const i8) -> *mut c_void;
         fn GetProcAddress(module: *mut c_void, name: *const i8) -> *const c_void;
@@ -5904,7 +5901,7 @@ unsafe fn try_host_xaudio2_create(
 
 /// Real HLE `XAudio2Create` / `XAPUCreate` returning a valid COM `IXAudio2*`.
 /// When `STRATA_XAUDIO2_HOST=1` is set on Windows, forwards directly to host `xaudio2_9.dll`.
-unsafe extern "system" fn xaudio2_create(
+unsafe extern "win64" fn xaudio2_create(
     out_engine: *mut *mut c_void,
     flags: u32,
     processor: u32,
@@ -5957,7 +5954,7 @@ pub struct ComAcpHal {
     state: Mutex<ComAcpState>,
 }
 
-unsafe extern "system" fn acp_qi(
+unsafe extern "win64" fn acp_qi(
     this: *mut c_void,
     _riid: *const c_void,
     out: *mut *mut c_void,
@@ -5972,12 +5969,12 @@ unsafe extern "system" fn acp_qi(
     0
 }
 
-unsafe extern "system" fn acp_add_ref(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn acp_add_ref(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const ComAcpHal) };
     obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-unsafe extern "system" fn acp_release(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn acp_release(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const ComAcpHal) };
     let prev = obj.ref_count.fetch_sub(1, Ordering::Release);
     if prev == 1 {
@@ -5989,7 +5986,7 @@ unsafe extern "system" fn acp_release(this: *mut c_void) -> u32 {
     }
 }
 
-unsafe extern "system" fn acp_connect(this: *mut c_void, _cmd_cap: u32, _msg_cap: u32) -> i32 {
+unsafe extern "win64" fn acp_connect(this: *mut c_void, _cmd_cap: u32, _msg_cap: u32) -> i32 {
     if this.is_null() {
         return 0x8007_0057u32 as i32;
     }
@@ -6001,7 +5998,7 @@ unsafe extern "system" fn acp_connect(this: *mut c_void, _cmd_cap: u32, _msg_cap
     0
 }
 
-unsafe extern "system" fn acp_disconnect(this: *mut c_void) -> i32 {
+unsafe extern "win64" fn acp_disconnect(this: *mut c_void) -> i32 {
     if this.is_null() {
         return 0x8007_0057u32 as i32;
     }
@@ -6015,7 +6012,7 @@ unsafe extern "system" fn acp_disconnect(this: *mut c_void) -> i32 {
     0
 }
 
-unsafe extern "system" fn acp_submit_command(
+unsafe extern "win64" fn acp_submit_command(
     this: *mut c_void,
     cmd_type: u32,
     cmd_id: u64,
@@ -6036,7 +6033,7 @@ unsafe extern "system" fn acp_submit_command(
     0
 }
 
-unsafe extern "system" fn acp_get_message(this: *mut c_void, out_msg: *mut u64) -> i32 {
+unsafe extern "win64" fn acp_get_message(this: *mut c_void, out_msg: *mut u64) -> i32 {
     if this.is_null() || out_msg.is_null() {
         return 0x8007_0057u32 as i32;
     }
@@ -6061,7 +6058,7 @@ unsafe extern "system" fn acp_get_message(this: *mut c_void, out_msg: *mut u64) 
     }
 }
 
-unsafe extern "system" fn acp_submit_with_fence(
+unsafe extern "win64" fn acp_submit_with_fence(
     this: *mut c_void,
     cmd_type: u32,
     cmd_id: u64,
@@ -6080,7 +6077,7 @@ unsafe extern "system" fn acp_submit_with_fence(
     hr
 }
 
-unsafe extern "system" fn acp_wait_on_fence(this: *mut c_void, fence: u64) -> i32 {
+unsafe extern "win64" fn acp_wait_on_fence(this: *mut c_void, fence: u64) -> i32 {
     if this.is_null() {
         return 0x8007_0057u32 as i32;
     }
@@ -6115,7 +6112,7 @@ impl ComAcpHal {
     }
 }
 
-unsafe extern "system" fn legacy_xapu_create(out_hal: *mut *mut c_void) -> i32 {
+unsafe extern "win64" fn legacy_xapu_create(out_hal: *mut *mut c_void) -> i32 {
     if out_hal.is_null() {
         return 0x8007_0057u32 as i32; // E_INVALIDARG
     }
@@ -6130,28 +6127,28 @@ unsafe extern "system" fn legacy_xapu_create(out_hal: *mut *mut c_void) -> i32 {
 // xgameruntime.dll Real GDK Thunks
 // ============================================================================
 
-unsafe extern "system" fn xgame_runtime_initialize() -> i32 {
+unsafe extern "win64" fn xgame_runtime_initialize() -> i32 {
     with_gdk(|_| 0)
 }
 
 /// `XGameRuntimeInitializeWithOptions(const void* options)`: Strata has no
 /// runtime options to apply, so it initialises as the plain entry does.
-unsafe extern "system" fn xgame_runtime_initialize_with_options(_options: *const c_void) -> i32 {
+unsafe extern "win64" fn xgame_runtime_initialize_with_options(_options: *const c_void) -> i32 {
     unsafe { xgame_runtime_initialize() }
 }
 
-unsafe extern "system" fn xgame_runtime_uninitialize() {}
+unsafe extern "win64" fn xgame_runtime_uninitialize() {}
 
-unsafe extern "system" fn gdk_initialize_impl(version: u64, build: u64) -> i32 {
+unsafe extern "win64" fn gdk_initialize_impl(version: u64, build: u64) -> i32 {
     unsafe { gdk_initialize_impl_ex2(version, build, 0, std::ptr::null()) }
 }
 
-unsafe extern "system" fn gdk_initialize_impl_ex(version: u64, build: u64, flags: u64) -> i32 {
+unsafe extern "win64" fn gdk_initialize_impl_ex(version: u64, build: u64, flags: u64) -> i32 {
     unsafe { gdk_initialize_impl_ex2(version, build, flags, std::ptr::null()) }
 }
 
 /// Initialises Strata's runtime and, for the classes it forwards, the PC's.
-unsafe extern "system" fn gdk_initialize_impl_ex2(
+unsafe extern "win64" fn gdk_initialize_impl_ex2(
     version: u64,
     build: u64,
     flags: u64,
@@ -6161,18 +6158,18 @@ unsafe extern "system" fn gdk_initialize_impl_ex2(
     unsafe { xgame_runtime_initialize() }
 }
 
-unsafe extern "system" fn xsystem_get_device_type() -> u32 {
+unsafe extern "win64" fn xsystem_get_device_type() -> u32 {
     crate::config::runtime().console.model.xsystem_device_type()
 }
 
-unsafe extern "system" fn xnetworking_query_connectivity_hint(out_hint: *mut [u32; 4]) -> i32 {
+unsafe extern "win64" fn xnetworking_query_connectivity_hint(out_hint: *mut [u32; 4]) -> i32 {
     if !out_hint.is_null() {
         unsafe { *out_hint = [0, 0, 0, 0] }; // Offline / None
     }
     0
 }
 
-unsafe extern "system" fn xtask_queue_create(
+unsafe extern "win64" fn xtask_queue_create(
     work_mode: u32,
     completion_mode: u32,
     out_queue: *mut *mut c_void,
@@ -6194,7 +6191,7 @@ unsafe extern "system" fn xtask_queue_create(
     0
 }
 
-unsafe extern "system" fn xtask_queue_dispatch(
+unsafe extern "win64" fn xtask_queue_dispatch(
     queue: *mut c_void,
     port: u32,
     _timeout_ms: u32,
@@ -6233,7 +6230,7 @@ fn complete_async_later(
         });
 }
 
-unsafe extern "system" fn xasync_get_status(async_block: *mut c_void, wait: u8) -> i32 {
+unsafe extern "win64" fn xasync_get_status(async_block: *mut c_void, wait: u8) -> i32 {
     crate::gdk_services::status(async_block, wait != 0)
 }
 
@@ -6242,7 +6239,7 @@ fn async_status(block: *mut c_void) -> i32 {
     crate::gdk_services::result(block).map_or(crate::gdk_services::S_OK, |r| r.0)
 }
 
-unsafe extern "system" fn xgameui_show_message_dialog_async(
+unsafe extern "win64" fn xgameui_show_message_dialog_async(
     async_block: *mut c_void,
     title: *const u8,
     content: *const u8,
@@ -6267,7 +6264,7 @@ unsafe extern "system" fn xgameui_show_message_dialog_async(
     0
 }
 
-unsafe extern "system" fn xgameui_show_message_dialog_result(
+unsafe extern "win64" fn xgameui_show_message_dialog_result(
     async_block: *mut c_void,
     out: *mut u32,
 ) -> i32 {
@@ -6281,7 +6278,7 @@ unsafe extern "system" fn xgameui_show_message_dialog_result(
     status
 }
 
-unsafe extern "system" fn xgameui_show_error_dialog_async(
+unsafe extern "win64" fn xgameui_show_error_dialog_async(
     async_block: *mut c_void,
     hr: i32,
     context: *const u8,
@@ -6296,13 +6293,13 @@ unsafe extern "system" fn xgameui_show_error_dialog_async(
 }
 
 /// `…Result(async)` of UIs that report only a status.
-unsafe extern "system" fn xgameui_status_result(async_block: *mut c_void) -> i32 {
+unsafe extern "win64" fn xgameui_status_result(async_block: *mut c_void) -> i32 {
     let s = async_status(async_block);
     crate::gdk_services::finish(async_block);
     s
 }
 
-unsafe extern "system" fn xgameui_show_text_entry_async(
+unsafe extern "win64" fn xgameui_show_text_entry_async(
     async_block: *mut c_void,
     _title: *const u8,
     _description: *const u8,
@@ -6318,7 +6315,7 @@ unsafe extern "system" fn xgameui_show_text_entry_async(
     0
 }
 
-unsafe extern "system" fn xgameui_show_text_entry_result_size(
+unsafe extern "win64" fn xgameui_show_text_entry_result_size(
     async_block: *mut c_void,
     out: *mut u32,
 ) -> i32 {
@@ -6331,7 +6328,7 @@ unsafe extern "system" fn xgameui_show_text_entry_result_size(
     status
 }
 
-unsafe extern "system" fn xgameui_show_text_entry_result(
+unsafe extern "win64" fn xgameui_show_text_entry_result(
     async_block: *mut c_void,
     size: u32,
     buf: *mut u8,
@@ -6356,20 +6353,20 @@ unsafe extern "system" fn xgameui_show_text_entry_result(
 
 /// Overlay UIs with nothing to show offline (achievements, profile cards):
 /// they open and close at once.
-unsafe extern "system" fn xgameui_show_overlay_async(async_block: *mut c_void) -> i32 {
+unsafe extern "win64" fn xgameui_show_overlay_async(async_block: *mut c_void) -> i32 {
     crate::gdk_services::begin(async_block);
     complete_async(async_block, 0, Vec::new());
     0
 }
 
 /// Online-only UIs (invites, web sign-in): cancelled, as a user would.
-unsafe extern "system" fn xgameui_show_online_async(async_block: *mut c_void) -> i32 {
+unsafe extern "win64" fn xgameui_show_online_async(async_block: *mut c_void) -> i32 {
     crate::gdk_services::begin(async_block);
     complete_async(async_block, crate::gdk_services::E_ABORT, Vec::new());
     0
 }
 
-unsafe extern "system" fn xlaunch_uri(_user: *mut c_void, uri: *const u8) -> i32 {
+unsafe extern "win64" fn xlaunch_uri(_user: *mut c_void, uri: *const u8) -> i32 {
     // Offline by design: logged, not opened.
     crate::crash::log_line(&format!(
         "XLaunchUri: {}",
@@ -6378,7 +6375,7 @@ unsafe extern "system" fn xlaunch_uri(_user: *mut c_void, uri: *const u8) -> i32
     0
 }
 
-unsafe extern "system" fn xlaunch_new_game(exe: *const u8, args: *const u8, _user: *mut c_void) {
+unsafe extern "win64" fn xlaunch_new_game(exe: *const u8, args: *const u8, _user: *mut c_void) {
     crate::crash::log_line(&format!(
         "XLaunchNewGame: {} {} (the running title ends)",
         crate::gdk_services::c_string(exe),
@@ -6388,11 +6385,11 @@ unsafe extern "system" fn xlaunch_new_game(exe: *const u8, args: *const u8, _use
     std::process::exit(0);
 }
 
-unsafe extern "system" fn xlaunch_restart_on_crash(_args: *const u8, _reserved: u32) -> i32 {
+unsafe extern "win64" fn xlaunch_restart_on_crash(_args: *const u8, _reserved: u32) -> i32 {
     0
 }
 
-unsafe extern "system" fn xuser_add_async(_options: u32, async_block: *mut c_void) -> i32 {
+unsafe extern "win64" fn xuser_add_async(_options: u32, async_block: *mut c_void) -> i32 {
     with_gdk(|g| {
         let _ = g.users.get(1);
     });
@@ -6402,7 +6399,7 @@ unsafe extern "system" fn xuser_add_async(_options: u32, async_block: *mut c_voi
     0
 }
 
-unsafe extern "system" fn xuser_add_result(
+unsafe extern "win64" fn xuser_add_result(
     _async_block: *mut c_void,
     out_user: *mut *mut c_void,
 ) -> i32 {
@@ -6413,7 +6410,7 @@ unsafe extern "system" fn xuser_add_result(
     0
 }
 
-unsafe extern "system" fn xuser_get_id(user: *mut c_void, out_xuid: *mut u64) -> i32 {
+unsafe extern "win64" fn xuser_get_id(user: *mut c_void, out_xuid: *mut u64) -> i32 {
     if !out_xuid.is_null() {
         let h = user as usize as u64;
         let xuid = with_gdk(|g| {
@@ -6427,7 +6424,7 @@ unsafe extern "system" fn xuser_get_id(user: *mut c_void, out_xuid: *mut u64) ->
     0
 }
 
-unsafe extern "system" fn xgame_save_initialize_provider_async(
+unsafe extern "win64" fn xgame_save_initialize_provider_async(
     _user: *mut c_void,
     _scid: *const u8,
     _sync_on_demand: u8,
@@ -6441,7 +6438,7 @@ unsafe extern "system" fn xgame_save_initialize_provider_async(
     0
 }
 
-unsafe extern "system" fn xgame_save_initialize_provider_result(
+unsafe extern "win64" fn xgame_save_initialize_provider_result(
     _async_block: *mut c_void,
     out_provider: *mut *mut c_void,
 ) -> i32 {
@@ -6451,7 +6448,7 @@ unsafe extern "system" fn xgame_save_initialize_provider_result(
     0
 }
 
-unsafe extern "system" fn xpackage_get_current_process_package_identifier(
+unsafe extern "win64" fn xpackage_get_current_process_package_identifier(
     buf_size: usize,
     buf: *mut u8,
 ) -> i32 {
@@ -6462,7 +6459,7 @@ unsafe extern "system" fn xpackage_get_current_process_package_identifier(
     0
 }
 
-unsafe extern "system" fn xstore_create_context(
+unsafe extern "win64" fn xstore_create_context(
     _user: *mut c_void,
     out_ctx: *mut *mut c_void,
 ) -> i32 {
@@ -6487,7 +6484,7 @@ pub struct ComGameInputReading {
     pub reading: crate::gameinput::InputReading,
 }
 
-unsafe extern "system" fn gir_qi(
+unsafe extern "win64" fn gir_qi(
     this: *mut c_void,
     _riid: *const c_void,
     out: *mut *mut c_void,
@@ -6502,12 +6499,12 @@ unsafe extern "system" fn gir_qi(
     0
 }
 
-unsafe extern "system" fn gir_add_ref(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn gir_add_ref(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const ComGameInputReading) };
     obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-unsafe extern "system" fn gir_release(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn gir_release(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const ComGameInputReading) };
     let prev = obj.ref_count.fetch_sub(1, Ordering::Release);
     if prev == 1 {
@@ -6524,49 +6521,49 @@ fn gir<'a>(this: *mut c_void) -> &'a crate::gameinput::InputReading {
     unsafe { &(*(this as *const ComGameInputReading)).reading }
 }
 
-unsafe extern "system" fn gir_get_input_kind(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn gir_get_input_kind(this: *mut c_void) -> u32 {
     gir(this).kind
 }
 
-unsafe extern "system" fn gir_get_sequence_number(this: *mut c_void, _kind: u32) -> u64 {
+unsafe extern "win64" fn gir_get_sequence_number(this: *mut c_void, _kind: u32) -> u64 {
     gir(this).id
 }
 
-unsafe extern "system" fn gir_get_timestamp(this: *mut c_void) -> u64 {
+unsafe extern "win64" fn gir_get_timestamp(this: *mut c_void) -> u64 {
     gir(this).timestamp_us
 }
 
 /// The device that produced the reading (the gamepad or the host keyboard
 /// and mouse); null for a reading from no device Strata exposes.
-unsafe extern "system" fn gir_get_device(this: *mut c_void, out: *mut *mut c_void) {
+unsafe extern "win64" fn gir_get_device(this: *mut c_void, out: *mut *mut c_void) {
     if !out.is_null() {
         let device = game_input_device_for(gir(this).device_id).unwrap_or(std::ptr::null_mut());
         unsafe { *out = device };
     }
 }
 
-unsafe extern "system" fn gir_zero_u32(_this: *mut c_void) -> u32 {
+unsafe extern "win64" fn gir_zero_u32(_this: *mut c_void) -> u32 {
     0
 }
 
-unsafe extern "system" fn gir_false(_this: *mut c_void) -> u8 {
+unsafe extern "win64" fn gir_false(_this: *mut c_void) -> u8 {
     0
 }
 
-unsafe extern "system" fn gir_get_raw_report(_this: *mut c_void, out: *mut *mut c_void) -> u8 {
+unsafe extern "win64" fn gir_get_raw_report(_this: *mut c_void, out: *mut *mut c_void) -> u8 {
     if !out.is_null() {
         unsafe { *out = std::ptr::null_mut() };
     }
     0
 }
 
-unsafe extern "system" fn gir_get_key_count(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn gir_get_key_count(this: *mut c_void) -> u32 {
     gir(this).keys_down.len() as u32
 }
 
 /// `GetKeyState(count, GameInputKeyState*)`: scan code, code point, virtual
 /// key, dead-key flag (12 bytes each).
-unsafe extern "system" fn gir_get_key_state(
+unsafe extern "win64" fn gir_get_key_state(
     this: *mut c_void,
     count: u32,
     out: *mut [u32; 3],
@@ -6583,7 +6580,7 @@ unsafe extern "system" fn gir_get_key_state(
     n as u32
 }
 
-unsafe extern "system" fn gir_get_mouse_state(
+unsafe extern "win64" fn gir_get_mouse_state(
     this: *mut c_void,
     out: *mut crate::gameinput::MouseState,
 ) -> u8 {
@@ -6595,7 +6592,7 @@ unsafe extern "system" fn gir_get_mouse_state(
     1
 }
 
-unsafe extern "system" fn gir_get_gamepad_state(
+unsafe extern "win64" fn gir_get_gamepad_state(
     this: *mut c_void,
     out_state: *mut crate::gameinput::GamepadState,
 ) -> u8 {
@@ -6629,7 +6626,7 @@ fn ui_navigation_from_gamepad(buttons: u32) -> u32 {
 
 /// `GetUiNavigationState(GameInputUiNavigationState*)`, derived from the
 /// gamepad state of a gamepad reading.
-unsafe extern "system" fn gir_get_ui_navigation_state(this: *mut c_void, out: *mut u32) -> u8 {
+unsafe extern "win64" fn gir_get_ui_navigation_state(this: *mut c_void, out: *mut u32) -> u8 {
     let r = gir(this);
     if out.is_null() || r.kind & crate::gameinput::GAME_INPUT_KIND_GAMEPAD == 0 {
         return 0;
@@ -6689,7 +6686,7 @@ pub struct ComGameInputDevice {
 unsafe impl Sync for ComGameInputDevice {}
 unsafe impl Send for ComGameInputDevice {}
 
-unsafe extern "system" fn gid_qi(
+unsafe extern "win64" fn gid_qi(
     this: *mut c_void,
     _riid: *const c_void,
     out: *mut *mut c_void,
@@ -6701,11 +6698,11 @@ unsafe extern "system" fn gid_qi(
     0
 }
 
-unsafe extern "system" fn gid_ref(_this: *mut c_void) -> u32 {
+unsafe extern "win64" fn gid_ref(_this: *mut c_void) -> u32 {
     1
 }
 
-unsafe extern "system" fn gid_get_device_info(this: *mut c_void) -> *const u8 {
+unsafe extern "win64" fn gid_get_device_info(this: *mut c_void) -> *const u8 {
     unsafe { (*(this as *const ComGameInputDevice)).info.as_ptr() }
 }
 
@@ -6713,19 +6710,19 @@ unsafe extern "system" fn gid_get_device_info(this: *mut c_void) -> *const u8 {
 const GAME_INPUT_DEVICE_STATUS: u32 =
     crate::gameinput::DEVICE_STATUS_CONNECTED | crate::gameinput::DEVICE_STATUS_INPUT_ENABLED;
 
-unsafe extern "system" fn gid_get_device_status(_this: *mut c_void) -> u32 {
+unsafe extern "win64" fn gid_get_device_status(_this: *mut c_void) -> u32 {
     GAME_INPUT_DEVICE_STATUS
 }
 
 /// `GetBatteryState(GameInputBatteryState*)`: four floats and a status,
 /// 20 bytes. Status 0 is `GameInputBatteryNotPresent` (wired).
-unsafe extern "system" fn gid_get_battery_state(_this: *mut c_void, out: *mut [u32; 5]) {
+unsafe extern "win64" fn gid_get_battery_state(_this: *mut c_void, out: *mut [u32; 5]) {
     if !out.is_null() {
         unsafe { *out = [0; 5] };
     }
 }
 
-unsafe extern "system" fn gid_set_rumble_state(this: *mut c_void, params: *const [f32; 4]) {
+unsafe extern "win64" fn gid_set_rumble_state(this: *mut c_void, params: *const [f32; 4]) {
     // Only the gamepad has rumble motors.
     if unsafe { (*(this as *const ComGameInputDevice)).device_id } != GAMEPAD_DEVICE_ID {
         return;
@@ -6738,11 +6735,11 @@ unsafe extern "system" fn gid_set_rumble_state(this: *mut c_void, params: *const
     with_gdk(|g| g.gameinput.set_rumble(p[0], p[1], p[2], p[3]));
 }
 
-unsafe extern "system" fn gid_unsupported(_this: *mut c_void) -> i32 {
+unsafe extern "win64" fn gid_unsupported(_this: *mut c_void) -> i32 {
     0x8000_4001u32 as i32 // E_NOTIMPL
 }
 
-unsafe extern "system" fn gid_void(_this: *mut c_void) {}
+unsafe extern "win64" fn gid_void(_this: *mut c_void) {}
 
 static GAME_INPUT_DEVICE_VTABLE: [ComSlot; 22] = [
     ComSlot(gid_qi as *const ()),                // 0 QueryInterface
@@ -6904,7 +6901,7 @@ pub struct ComGameInput {
     pub ref_count: AtomicU32,
 }
 
-unsafe extern "system" fn gi_qi(
+unsafe extern "win64" fn gi_qi(
     this: *mut c_void,
     _riid: *const c_void,
     out: *mut *mut c_void,
@@ -6919,12 +6916,12 @@ unsafe extern "system" fn gi_qi(
     0
 }
 
-unsafe extern "system" fn gi_add_ref(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn gi_add_ref(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const ComGameInput) };
     obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-unsafe extern "system" fn gi_release(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn gi_release(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const ComGameInput) };
     let prev = obj.ref_count.fetch_sub(1, Ordering::Release);
     if prev == 1 {
@@ -6936,7 +6933,7 @@ unsafe extern "system" fn gi_release(this: *mut c_void) -> u32 {
     }
 }
 
-unsafe extern "system" fn gi_get_current_timestamp(_this: *mut c_void) -> u64 {
+unsafe extern "win64" fn gi_get_current_timestamp(_this: *mut c_void) -> u64 {
     with_gdk(|g| g.gameinput.current_timestamp_us())
 }
 
@@ -7037,7 +7034,7 @@ fn trace_gi_reading(
     }
 }
 
-unsafe extern "system" fn gi_get_current_reading(
+unsafe extern "win64" fn gi_get_current_reading(
     _this: *mut c_void,
     input_kind: u32,
     device: *mut c_void,
@@ -7062,7 +7059,7 @@ unsafe extern "system" fn gi_get_current_reading(
     hand_out_reading(reading, out_reading)
 }
 
-unsafe extern "system" fn gi_get_next_reading(
+unsafe extern "win64" fn gi_get_next_reading(
     _this: *mut c_void,
     reference: *mut c_void,
     input_kind: u32,
@@ -7092,7 +7089,7 @@ unsafe extern "system" fn gi_get_next_reading(
     hand_out_reading(reading, out_reading)
 }
 
-unsafe extern "system" fn gi_get_previous_reading(
+unsafe extern "win64" fn gi_get_previous_reading(
     _this: *mut c_void,
     reference: *mut c_void,
     input_kind: u32,
@@ -7115,7 +7112,7 @@ unsafe extern "system" fn gi_get_previous_reading(
     hand_out_reading(reading, out_reading)
 }
 
-unsafe extern "system" fn gi_get_temporal_reading(
+unsafe extern "win64" fn gi_get_temporal_reading(
     _this: *mut c_void,
     timestamp: u64,
     device: *mut c_void,
@@ -7135,7 +7132,7 @@ unsafe extern "system" fn gi_get_temporal_reading(
 
 /// `RegisterReadingCallback`: validates arguments and registers a reading
 /// callback token with `GI_CALLBACKS` and `GameInputSubsystem`.
-unsafe extern "system" fn gi_register_reading_callback(
+unsafe extern "win64" fn gi_register_reading_callback(
     _this: *mut c_void,
     device: *mut c_void,
     kind: u32,
@@ -7172,7 +7169,7 @@ unsafe extern "system" fn gi_register_reading_callback(
                         && !reading_ptr.is_null()
                     {
                         type GameInputReadingCallback =
-                            unsafe extern "system" fn(u64, *mut c_void, *mut c_void, u8);
+                            unsafe extern "win64" fn(u64, *mut c_void, *mut c_void, u8);
                         // SAFETY: `cb_addr` is a non-null guest `GameInputReadingCallback`.
                         let cb: GameInputReadingCallback = unsafe { std::mem::transmute(cb_addr) };
                         unsafe {
@@ -7196,7 +7193,7 @@ unsafe extern "system" fn gi_register_reading_callback(
 /// `GameInputDeviceCallback(token, context, device, timestamp, currentStatus,
 /// previousStatus)`.
 type GameInputDeviceCallback =
-    unsafe extern "system" fn(u64, *mut c_void, *mut c_void, u64, u32, u32);
+    unsafe extern "win64" fn(u64, *mut c_void, *mut c_void, u64, u32, u32);
 
 /// `GAMEINPUT_CURRENT_CALLBACK_TOKEN_VALUE`: the callback running on this thread.
 const GAMEINPUT_CURRENT_CALLBACK_TOKEN: u64 = u64::MAX;
@@ -7333,7 +7330,7 @@ unsafe fn gi_enumerate_devices(
 /// as connected (previous status: none). Both blocking and asynchronous
 /// enumeration deliver on the calling thread before this returns, after the
 /// token has been written; no later connect/disconnect events exist.
-unsafe extern "system" fn gi_register_device_callback(
+unsafe extern "win64" fn gi_register_device_callback(
     _this: *mut c_void,
     device: *mut c_void,
     kind: u32,
@@ -7395,13 +7392,13 @@ unsafe extern "system" fn gi_register_device_callback(
 /// in v0, `RegisterSystemButtonCallback(device, buttons, context, callback,
 /// token)` in later GameInput versions. The token's argument position
 /// depends on the version, so it is not written; unsupported either way.
-unsafe extern "system" fn gi_register_system_button_callback(_this: *mut c_void) -> i32 {
+unsafe extern "win64" fn gi_register_system_button_callback(_this: *mut c_void) -> i32 {
     0x8000_4001u32 as i32 // E_NOTIMPL
 }
 
 /// `RegisterKeyboardLayoutCallback(device, context, callback, token)`:
 /// keyboard layout changes are not reported.
-unsafe extern "system" fn gi_register_keyboard_layout_callback(
+unsafe extern "win64" fn gi_register_keyboard_layout_callback(
     _this: *mut c_void,
     _device: *mut c_void,
     _context: *mut c_void,
@@ -7416,7 +7413,7 @@ unsafe extern "system" fn gi_register_keyboard_layout_callback(
 
 /// `StopCallback(token)`: no further invocations; the registration stays
 /// until `UnregisterCallback`.
-unsafe extern "system" fn gi_stop_callback(_this: *mut c_void, token: u64) {
+unsafe extern "win64" fn gi_stop_callback(_this: *mut c_void, token: u64) {
     let Some(token) = gi_resolve_token(token) else {
         return;
     };
@@ -7441,7 +7438,7 @@ unsafe extern "system" fn gi_stop_callback(_this: *mut c_void, token: u64) {
 /// waits up to the timeout for invocations running on other threads, then
 /// removes it. Returns `false` for unknown tokens and when the wait times
 /// out (the callback then stays stopped and registered).
-unsafe extern "system" fn gi_unregister_callback(
+unsafe extern "win64" fn gi_unregister_callback(
     _this: *mut c_void,
     token: u64,
     timeout_us: u64,
@@ -7484,7 +7481,7 @@ unsafe extern "system" fn gi_unregister_callback(
     }
 }
 
-unsafe extern "system" fn gi_find_device(
+unsafe extern "win64" fn gi_find_device(
     _this: *mut c_void,
     _id: *const c_void,
     out: *mut *mut c_void,
@@ -7498,7 +7495,7 @@ unsafe extern "system" fn gi_find_device(
 
 /// `FindDeviceFromId(const APP_LOCAL_DEVICE_ID*, IGameInputDevice**)`:
 /// matches the 32-byte ids Strata's devices report in their info blocks.
-unsafe extern "system" fn gi_find_device_from_id(
+unsafe extern "win64" fn gi_find_device_from_id(
     _this: *mut c_void,
     id: *const [u8; 32],
     out: *mut *mut c_void,
@@ -7532,7 +7529,7 @@ struct GameInputDispatcher {
     refs: AtomicU32,
 }
 
-unsafe extern "system" fn gi_disp_qi(
+unsafe extern "win64" fn gi_disp_qi(
     this: *mut c_void,
     _riid: *const c_void,
     out: *mut *mut c_void,
@@ -7547,12 +7544,12 @@ unsafe extern "system" fn gi_disp_qi(
     0
 }
 
-unsafe extern "system" fn gi_disp_add_ref(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn gi_disp_add_ref(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const GameInputDispatcher) };
     obj.refs.fetch_add(1, Ordering::AcqRel) + 1
 }
 
-unsafe extern "system" fn gi_disp_release(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn gi_disp_release(this: *mut c_void) -> u32 {
     let obj = unsafe { &*(this as *const GameInputDispatcher) };
     let prev = obj.refs.fetch_sub(1, Ordering::AcqRel);
     if prev == 1 {
@@ -7563,11 +7560,11 @@ unsafe extern "system" fn gi_disp_release(this: *mut c_void) -> u32 {
     }
 }
 
-unsafe extern "system" fn gi_disp_dispatch(_this: *mut c_void, _quota_us: u64) -> bool {
+unsafe extern "win64" fn gi_disp_dispatch(_this: *mut c_void, _quota_us: u64) -> bool {
     false
 }
 
-unsafe extern "system" fn gi_disp_open_wait_handle(
+unsafe extern "win64" fn gi_disp_open_wait_handle(
     _this: *mut c_void,
     out: *mut *mut c_void,
 ) -> i32 {
@@ -7587,7 +7584,7 @@ static GAME_INPUT_DISPATCHER_VTABLE: [ComSlot; 5] = [
 ];
 
 /// `CreateDispatcher(IGameInputDispatcher**)`.
-unsafe extern "system" fn gi_create_dispatcher(_this: *mut c_void, out: *mut *mut c_void) -> i32 {
+unsafe extern "win64" fn gi_create_dispatcher(_this: *mut c_void, out: *mut *mut c_void) -> i32 {
     if out.is_null() {
         return 0x8007_0057u32 as i32;
     }
@@ -7602,7 +7599,7 @@ unsafe extern "system" fn gi_create_dispatcher(_this: *mut c_void, out: *mut *mu
 /// `CreateAggregateDevice(GameInputKind, IGameInputDevice**)`: returns the
 /// matching virtual device for `kind` (or `GAMEINPUT_E_DEVICE_NOT_FOUND` if
 /// `kind == 0`).
-unsafe extern "system" fn gi_create_aggregate_device(
+unsafe extern "win64" fn gi_create_aggregate_device(
     _this: *mut c_void,
     kind: u32,
     out: *mut *mut c_void,
@@ -7622,7 +7619,7 @@ unsafe extern "system" fn gi_create_aggregate_device(
     }
 }
 
-unsafe extern "system" fn gi_set_focus_policy(_this: *mut c_void, _policy: u32) {}
+unsafe extern "win64" fn gi_set_focus_policy(_this: *mut c_void, _policy: u32) {}
 
 static GAME_INPUT_VTABLE: [ComSlot; 22] = [
     ComSlot(gi_qi as *const ()),                        // 0 QueryInterface
@@ -7668,7 +7665,7 @@ impl ComGameInput {
     }
 }
 
-unsafe extern "system" fn game_input_create(out_game_input: *mut *mut c_void) -> i32 {
+unsafe extern "win64" fn game_input_create(out_game_input: *mut *mut c_void) -> i32 {
     if out_game_input.is_null() {
         return 0x8007_0057u32 as i32;
     }
@@ -7680,7 +7677,7 @@ unsafe extern "system" fn game_input_create(out_game_input: *mut *mut c_void) ->
 }
 
 /// Logged fallback stub for unimplemented console functions.
-pub unsafe extern "system" fn logged_unimplemented_stub() -> i32 {
+pub unsafe extern "win64" fn logged_unimplemented_stub() -> i32 {
     UNIMPLEMENTED_STUB_CALLS.fetch_add(1, Ordering::Relaxed);
     0x8000_4001u32 as i32 // E_NOTIMPL
 }
@@ -8095,7 +8092,7 @@ mod tests {
 
     #[test]
     fn reading_callback_registration_validates_and_registers() {
-        unsafe extern "system" fn dummy_reading_cb(
+        unsafe extern "win64" fn dummy_reading_cb(
             _token: u64,
             _ctx: *mut c_void,
             _reading: *mut c_void,
@@ -8144,7 +8141,7 @@ mod tests {
         unregister_in_callback: bool,
     }
 
-    unsafe extern "system" fn record_device(
+    unsafe extern "win64" fn record_device(
         token: u64,
         ctx: *mut c_void,
         device: *mut c_void,
@@ -8692,7 +8689,7 @@ mod tests {
         unsafe {
             let release_com = |obj: *mut c_void| -> u32 {
                 let vtbl = *(obj as *const *const usize);
-                let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+                let rel: unsafe extern "win64" fn(*mut c_void) -> u32 =
                     std::mem::transmute(*vtbl.add(2));
                 rel(obj)
             };
@@ -8897,15 +8894,15 @@ mod tests {
         last_context: std::sync::atomic::AtomicU64,
     }
 
-    unsafe extern "system" fn cb_u32(_this: *mut c_void, _n: u32) {}
-    unsafe extern "system" fn cb_void(_this: *mut c_void) {}
-    unsafe extern "system" fn cb_ctx(_this: *mut c_void, _c: *mut c_void) {}
-    unsafe extern "system" fn cb_buffer_end(this: *mut c_void, c: *mut c_void) {
+    unsafe extern "win64" fn cb_u32(_this: *mut c_void, _n: u32) {}
+    unsafe extern "win64" fn cb_void(_this: *mut c_void) {}
+    unsafe extern "win64" fn cb_ctx(_this: *mut c_void, _c: *mut c_void) {}
+    unsafe extern "win64" fn cb_buffer_end(this: *mut c_void, c: *mut c_void) {
         let t = unsafe { &*(this as *const TestCallback) };
         t.last_context.store(c as u64, Ordering::SeqCst);
         t.ends.fetch_add(1, Ordering::SeqCst);
     }
-    unsafe extern "system" fn cb_error(_this: *mut c_void, _c: *mut c_void, _hr: i32) {}
+    unsafe extern "win64" fn cb_error(_this: *mut c_void, _c: *mut c_void, _hr: i32) {}
 
     static TEST_CALLBACK_VTABLE: [ComSlot; 7] = [
         ComSlot(cb_u32 as *const ()),        // OnVoiceProcessingPassStart
@@ -8923,7 +8920,7 @@ mod tests {
             let mut xa2 = std::ptr::null_mut();
             assert_eq!(xaudio2_create(&mut xa2, 0, 0), 0);
             let vt = (*(xa2 as *mut ComXAudio2)).vtable;
-            let create_mv: unsafe extern "system" fn(
+            let create_mv: unsafe extern "win64" fn(
                 *mut c_void,
                 *mut *mut c_void,
                 u32,
@@ -8962,7 +8959,7 @@ mod tests {
                 last_context: std::sync::atomic::AtomicU64::new(0),
             });
             let cb_ptr = &*callback as *const TestCallback as *mut c_void;
-            let create_sv: unsafe extern "system" fn(
+            let create_sv: unsafe extern "win64" fn(
                 *mut c_void,
                 *mut *mut c_void,
                 *const u8,
@@ -9002,14 +8999,14 @@ mod tests {
                 context: 0x5151 as *mut c_void,
             };
             let svt = (*(source as *mut ComXAudio2Voice)).vtable;
-            let submit: unsafe extern "system" fn(
+            let submit: unsafe extern "win64" fn(
                 *mut c_void,
                 *const XAudio2Buffer,
                 *const c_void,
             ) -> i32 = std::mem::transmute((*svt.add(21)).0);
-            let start: unsafe extern "system" fn(*mut c_void, u32, u32) -> i32 =
+            let start: unsafe extern "win64" fn(*mut c_void, u32, u32) -> i32 =
                 std::mem::transmute((*svt.add(19)).0);
-            let get_state: unsafe extern "system" fn(*mut c_void, *mut [u64; 3], u32) =
+            let get_state: unsafe extern "win64" fn(*mut c_void, *mut [u64; 3], u32) =
                 std::mem::transmute((*svt.add(25)).0);
             assert_eq!(submit(source, &buf, std::ptr::null()), 0);
             let mut st = [0u64; 3];
@@ -9031,14 +9028,14 @@ mod tests {
             get_state(source, &mut st, 0);
             assert_eq!((st[1], st[2]), (0, 480));
 
-            let destroy: unsafe extern "system" fn(*mut c_void) =
+            let destroy: unsafe extern "win64" fn(*mut c_void) =
                 std::mem::transmute((*svt.add(18)).0);
             destroy(source);
             let mvt = (*(master as *mut ComXAudio2Voice)).vtable;
-            let destroy_m: unsafe extern "system" fn(*mut c_void) =
+            let destroy_m: unsafe extern "win64" fn(*mut c_void) =
                 std::mem::transmute((*mvt.add(18)).0);
             destroy_m(master);
-            let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            let release: unsafe extern "win64" fn(*mut c_void) -> u32 =
                 std::mem::transmute((*vt)[2].0);
             release(xa2);
         }
@@ -9053,7 +9050,7 @@ mod tests {
             assert!(!xa2_ptr.is_null());
             let xa2 = xa2_ptr as *mut ComXAudio2;
             let vt = *(*xa2).vtable;
-            let create_mv: unsafe extern "system" fn(
+            let create_mv: unsafe extern "win64" fn(
                 *mut c_void,
                 *mut *mut c_void,
                 u32,
@@ -9079,10 +9076,10 @@ mod tests {
             );
             assert!(!mv_ptr.is_null());
             let mv = mv_ptr as *mut ComXAudio2Voice;
-            let destroy: unsafe extern "system" fn(*mut c_void) =
+            let destroy: unsafe extern "win64" fn(*mut c_void) =
                 std::mem::transmute((*(*mv).vtable.add(18)).0);
             destroy(mv_ptr);
-            let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            let release: unsafe extern "win64" fn(*mut c_void) -> u32 =
                 std::mem::transmute(vt[2].0);
             assert_eq!(release(xa2_ptr), 0);
 
@@ -9091,7 +9088,7 @@ mod tests {
             assert_eq!(legacy_xapu_create(&mut acp_ptr), 0);
             assert!(!acp_ptr.is_null());
             let acp = acp_ptr as *mut ComAcpHal;
-            let acp_rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+            let acp_rel: unsafe extern "win64" fn(*mut c_void) -> u32 =
                 std::mem::transmute((*(*acp).vtable)[2].0);
             assert_eq!(acp_rel(acp_ptr), 0);
 
@@ -9101,7 +9098,7 @@ mod tests {
             assert!(!gi_ptr.is_null());
             let gi = gi_ptr as *mut ComGameInput;
             let gi_vt = *(*gi).vtable;
-            let get_reading: unsafe extern "system" fn(
+            let get_reading: unsafe extern "win64" fn(
                 *mut c_void,
                 u32,
                 *mut c_void,
@@ -9119,10 +9116,10 @@ mod tests {
             );
             assert!(!r_ptr.is_null());
             let r_obj = r_ptr as *mut ComGameInputReading;
-            let r_rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+            let r_rel: unsafe extern "win64" fn(*mut c_void) -> u32 =
                 std::mem::transmute((*(*r_obj).vtable)[2].0);
             assert_eq!(r_rel(r_ptr), 0);
-            let gi_rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+            let gi_rel: unsafe extern "win64" fn(*mut c_void) -> u32 =
                 std::mem::transmute(gi_vt[2].0);
             assert_eq!(gi_rel(gi_ptr), 0);
 
@@ -9145,7 +9142,7 @@ mod tests {
             assert!(!ds_ptr.is_null());
             let ds = ds_ptr as *mut crate::dstorage::DStorageFactory;
             assert!(!(*ds).inner.vfs.is_empty());
-            let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            let release: unsafe extern "win64" fn(*mut c_void) -> u32 =
                 std::mem::transmute((*(*ds).vtable.add(2)).0);
             assert_eq!(release(ds_ptr), 0);
 
@@ -9173,13 +9170,13 @@ mod tests {
             assert_eq!(xuser_add_result(std::ptr::null_mut(), &mut user), 0);
             assert_eq!(user as usize, 1);
 
-            let get_local_id: unsafe extern "system" fn(*mut c_void, *mut u64) -> i32 =
+            let get_local_id: unsafe extern "win64" fn(*mut c_void, *mut u64) -> i32 =
                 std::mem::transmute(resolve_hle("xgameruntime.dll", "XUserGetLocalId").unwrap());
             let mut local_id = 0u64;
             assert_eq!(get_local_id(user, &mut local_id), 0);
             assert_eq!(local_id, 1);
 
-            let dup: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+            let dup: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> i32 =
                 std::mem::transmute(
                     resolve_hle("xgameruntime.dll", "XUserDuplicateHandle").unwrap(),
                 );
@@ -9264,15 +9261,14 @@ mod tests {
             let vt = &(*comp).vtable.0;
             // Slot 0 = AddRef, Slot 1 = Release, Slot 2 = GetResourceLayout,
             // Slot 3 = GetResourceSizeBytes, Slot 4 = GetResourceBaseAlignmentBytes.
-            let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(vt[0]);
-            let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(vt[1]);
-            let get_layout: unsafe extern "system" fn(
+            let add_ref: unsafe extern "win64" fn(*mut c_void) -> u32 = std::mem::transmute(vt[0]);
+            let release: unsafe extern "win64" fn(*mut c_void) -> u32 = std::mem::transmute(vt[1]);
+            let get_layout: unsafe extern "win64" fn(
                 *mut c_void,
                 *mut crate::xg::XgLayoutOut,
             ) -> i32 = std::mem::transmute(vt[2]);
-            let get_size: unsafe extern "system" fn(*mut c_void) -> u64 =
-                std::mem::transmute(vt[3]);
-            let get_align: unsafe extern "system" fn(*mut c_void) -> u64 =
+            let get_size: unsafe extern "win64" fn(*mut c_void) -> u64 = std::mem::transmute(vt[3]);
+            let get_align: unsafe extern "win64" fn(*mut c_void) -> u64 =
                 std::mem::transmute(vt[4]);
 
             assert_eq!(add_ref(xg_ptr), 2);
@@ -9378,11 +9374,11 @@ mod tests {
             std::sync::atomic::AtomicUsize::new(0);
         static HOOK_FREE_SEEN: std::sync::atomic::AtomicUsize =
             std::sync::atomic::AtomicUsize::new(0);
-        unsafe extern "system" fn test_alloc_hook(size: usize, _attrs: u64) -> *mut c_void {
+        unsafe extern "win64" fn test_alloc_hook(size: usize, _attrs: u64) -> *mut c_void {
             HOOK_ALLOC_SEEN.store(size, std::sync::atomic::Ordering::SeqCst);
             0xDEAD_BEEFusize as *mut c_void
         }
-        unsafe extern "system" fn test_free_hook(ptr: *mut c_void, _attrs: u64) {
+        unsafe extern "win64" fn test_free_hook(ptr: *mut c_void, _attrs: u64) {
             HOOK_FREE_SEEN.store(ptr as usize, std::sync::atomic::Ordering::SeqCst);
         }
         unsafe {

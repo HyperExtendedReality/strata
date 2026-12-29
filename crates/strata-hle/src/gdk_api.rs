@@ -195,7 +195,7 @@ fn complete_xstore_async(async_block: *mut c_void) -> i32 {
 }
 
 /// Offline store context (local owned game license, zero add-ons).
-pub unsafe extern "system" fn xstore_create_context(
+pub unsafe extern "win64" fn xstore_create_context(
     _user: *mut c_void,
     context_out: *mut *mut c_void,
 ) -> i32 {
@@ -207,10 +207,10 @@ pub unsafe extern "system" fn xstore_create_context(
 }
 
 /// Offline-safe `XStore` close handler (contexts, queries, licenses).
-pub unsafe extern "system" fn xstore_close_handle(_handle: *mut c_void) {}
+pub unsafe extern "win64" fn xstore_close_handle(_handle: *mut c_void) {}
 
 /// Starts an offline game license query (completed immediately as full active license).
-pub unsafe extern "system" fn xstore_query_game_license_async(
+pub unsafe extern "win64" fn xstore_query_game_license_async(
     _context: *mut c_void,
     async_block: *mut c_void,
 ) -> i32 {
@@ -218,7 +218,7 @@ pub unsafe extern "system" fn xstore_query_game_license_async(
 }
 
 /// Returns an active, non-trial local game license.
-pub unsafe extern "system" fn xstore_query_game_license_result(
+pub unsafe extern "win64" fn xstore_query_game_license_result(
     async_block: *mut c_void,
     license_out: *mut c_void,
 ) -> i32 {
@@ -243,7 +243,7 @@ pub unsafe extern "system" fn xstore_query_game_license_result(
     S_OK
 }
 
-pub unsafe extern "system" fn xstore_query_entitled_products_async(
+pub unsafe extern "win64" fn xstore_query_entitled_products_async(
     _context: *mut c_void,
     _kinds: u32,
     _max_items: u32,
@@ -252,7 +252,7 @@ pub unsafe extern "system" fn xstore_query_entitled_products_async(
     complete_xstore_async(async_block)
 }
 
-pub unsafe extern "system" fn xstore_query_products_result(
+pub unsafe extern "win64" fn xstore_query_products_result(
     async_block: *mut c_void,
     out_query: *mut *mut c_void,
 ) -> i32 {
@@ -264,7 +264,7 @@ pub unsafe extern "system" fn xstore_query_products_result(
     S_OK
 }
 
-pub unsafe extern "system" fn xstore_enumerate_products_query(
+pub unsafe extern "win64" fn xstore_enumerate_products_query(
     _query: *mut c_void,
     _context: *mut c_void,
     _callback: *const c_void,
@@ -272,18 +272,18 @@ pub unsafe extern "system" fn xstore_enumerate_products_query(
     S_OK
 }
 
-pub unsafe extern "system" fn xstore_has_more_pages(_query: *mut c_void) -> bool {
+pub unsafe extern "win64" fn xstore_has_more_pages(_query: *mut c_void) -> bool {
     false
 }
 
-pub unsafe extern "system" fn xstore_query_addon_licenses_async(
+pub unsafe extern "win64" fn xstore_query_addon_licenses_async(
     _context: *mut c_void,
     async_block: *mut c_void,
 ) -> i32 {
     complete_xstore_async(async_block)
 }
 
-pub unsafe extern "system" fn xstore_query_addon_licenses_result_count(
+pub unsafe extern "win64" fn xstore_query_addon_licenses_result_count(
     _async_block: *mut c_void,
     out_count: *mut u32,
 ) -> i32 {
@@ -294,7 +294,7 @@ pub unsafe extern "system" fn xstore_query_addon_licenses_result_count(
     S_OK
 }
 
-pub unsafe extern "system" fn xstore_query_addon_licenses_result(
+pub unsafe extern "win64" fn xstore_query_addon_licenses_result(
     async_block: *mut c_void,
     _count: u32,
     _out: *mut c_void,
@@ -303,7 +303,7 @@ pub unsafe extern "system" fn xstore_query_addon_licenses_result(
     S_OK
 }
 
-pub unsafe extern "system" fn xstore_acquire_license_async(
+pub unsafe extern "win64" fn xstore_acquire_license_async(
     _context: *mut c_void,
     _id: *const c_void,
     async_block: *mut c_void,
@@ -311,7 +311,7 @@ pub unsafe extern "system" fn xstore_acquire_license_async(
     complete_xstore_async(async_block)
 }
 
-pub unsafe extern "system" fn xstore_acquire_license_result(
+pub unsafe extern "win64" fn xstore_acquire_license_result(
     async_block: *mut c_void,
     out_license: *mut *mut c_void,
 ) -> i32 {
@@ -323,11 +323,11 @@ pub unsafe extern "system" fn xstore_acquire_license_result(
     S_OK
 }
 
-pub unsafe extern "system" fn xstore_is_license_valid(license: *mut c_void) -> bool {
+pub unsafe extern "win64" fn xstore_is_license_valid(license: *mut c_void) -> bool {
     !license.is_null()
 }
 
-pub unsafe extern "system" fn xstore_register_event(
+pub unsafe extern "win64" fn xstore_register_event(
     _context: *mut c_void,
     _queue: *mut c_void,
     _cb_context: *mut c_void,
@@ -340,7 +340,7 @@ pub unsafe extern "system" fn xstore_register_event(
     S_OK
 }
 
-pub unsafe extern "system" fn xstore_unregister_event(
+pub unsafe extern "win64" fn xstore_unregister_event(
     _context: *mut c_void,
     _token: u64,
     _wait: bool,
@@ -349,13 +349,13 @@ pub unsafe extern "system" fn xstore_unregister_event(
 }
 
 /// Offline-safe `XStore` stub: availability is not purchasable offline.
-pub unsafe extern "system" fn xstore_is_availability_purchasable(
+pub unsafe extern "win64" fn xstore_is_availability_purchasable(
     _availability: *const c_void,
 ) -> bool {
     false
 }
 
-pub unsafe extern "system" fn xstore_offline_stub() -> i32 {
+pub unsafe extern "win64" fn xstore_offline_stub() -> i32 {
     XSTORE_NETWORK_ERROR
 }
 
@@ -486,7 +486,7 @@ struct Obj {
 unsafe impl Sync for Obj {}
 unsafe impl Send for Obj {}
 
-unsafe extern "system" fn obj_qi(this: *const Obj, iid: *const Guid, out: *mut *mut c_void) -> i32 {
+unsafe extern "win64" fn obj_qi(this: *const Obj, iid: *const Guid, out: *mut *mut c_void) -> i32 {
     if out.is_null() || iid.is_null() {
         return E_INVALIDARG;
     }
@@ -500,7 +500,7 @@ unsafe extern "system" fn obj_qi(this: *const Obj, iid: *const Guid, out: *mut *
     E_NOINTERFACE
 }
 
-unsafe extern "system" fn obj_ref(_: *const Obj) -> u32 {
+unsafe extern "win64" fn obj_ref(_: *const Obj) -> u32 {
     1
 }
 
@@ -532,7 +532,7 @@ unsafe fn unknown_slot(this: *const Obj, slot: usize) -> usize {
     }
 }
 
-type Shim = unsafe extern "system" fn(
+type Shim = unsafe extern "win64" fn(
     *const Obj,
     usize,
     usize,
@@ -544,7 +544,7 @@ type Shim = unsafe extern "system" fn(
     usize,
     usize,
 ) -> usize;
-type Target = unsafe extern "system" fn(
+type Target = unsafe extern "win64" fn(
     usize,
     usize,
     usize,
@@ -591,14 +591,14 @@ unsafe fn call_target(this: *const Obj, slot: usize, a: [usize; 9]) -> usize {
 macro_rules! per_slot {
     ($($n:literal)*) => {
         const SHIMS: [Shim; SLOTS] = [$({
-            unsafe extern "system" fn f(this: *const Obj, a: usize, b: usize, c: usize, d: usize,
+            unsafe extern "win64" fn f(this: *const Obj, a: usize, b: usize, c: usize, d: usize,
                 e: usize, g: usize, h: usize, i: usize, j: usize) -> usize {
                 unsafe { call_target(this, $n, [a, b, c, d, e, g, h, i, j]) }
             }
             f
         }),*];
-        const STUBS: [unsafe extern "system" fn(*const Obj) -> usize; SLOTS] = [$({
-            unsafe extern "system" fn f(this: *const Obj) -> usize {
+        const STUBS: [unsafe extern "win64" fn(*const Obj) -> usize; SLOTS] = [$({
+            unsafe extern "win64" fn f(this: *const Obj) -> usize {
                 unsafe { unknown_slot(this, $n) }
             }
             f
@@ -653,7 +653,7 @@ fn strata_object(class: &Guid, iid: &Guid) -> (&'static Obj, usize) {
 // The PC runtime (Gaming Services' System32\xgameruntime.dll)
 // ---------------------------------------------------------------------------
 
-type QueryFn = unsafe extern "system" fn(*const Guid, *const Guid, *mut *mut c_void) -> i32;
+type QueryFn = unsafe extern "win64" fn(*const Guid, *const Guid, *mut *mut c_void) -> i32;
 
 struct Pc {
     query: QueryFn,
@@ -697,14 +697,14 @@ pub fn pc_initialize(version: u64, build: u64, flags: u64, options: *const c_voi
     let Some(pc) = pc() else { return };
     unsafe {
         if let Some(f) = pc.init_ex2 {
-            let f: unsafe extern "system" fn(u64, u64, u64, *const c_void) -> i32 =
+            let f: unsafe extern "win64" fn(u64, u64, u64, *const c_void) -> i32 =
                 std::mem::transmute(f);
             f(version, build, flags, options);
         } else if let Some(f) = pc.init_ex {
-            let f: unsafe extern "system" fn(u64, u64, u64) -> i32 = std::mem::transmute(f);
+            let f: unsafe extern "win64" fn(u64, u64, u64) -> i32 = std::mem::transmute(f);
             f(version, build, flags);
         } else if let Some(f) = pc.init {
-            let f: unsafe extern "system" fn(u64, u64) -> i32 = std::mem::transmute(f);
+            let f: unsafe extern "win64" fn(u64, u64) -> i32 = std::mem::transmute(f);
             f(version, build);
         }
     }
@@ -750,7 +750,7 @@ fn note(class: &Guid, iid: &Guid, how: &str) {
     }
 }
 
-pub unsafe extern "system" fn query_api_impl(
+pub unsafe extern "win64" fn query_api_impl(
     class: *const Guid,
     iid: *const Guid,
     out: *mut *mut c_void,
@@ -832,7 +832,7 @@ mod tests {
             assert_eq!(query_api_impl(&XSYSTEM, &main_iid, &mut out), S_OK);
             let obj = out as *const Obj;
             let vt = (*obj).vtbl;
-            let get: unsafe extern "system" fn(*const Obj, usize, *mut u8, *mut usize) -> i32 =
+            let get: unsafe extern "win64" fn(*const Obj, usize, *mut u8, *mut usize) -> i32 =
                 std::mem::transmute(*vt.add(3));
             let mut buf = [0u8; 64];
             let mut used = 0usize;
@@ -848,7 +848,7 @@ mod tests {
             let unused_slot = (3..SLOTS)
                 .find(|&s| (*obj).names[s].is_none() && (*obj).targets[s] == 0)
                 .expect("an unused slot");
-            let stub: unsafe extern "system" fn(*const Obj) -> usize =
+            let stub: unsafe extern "win64" fn(*const Obj) -> usize =
                 std::mem::transmute(*(*obj).vtbl.add(unused_slot));
             assert_eq!(stub(obj) as u32 as i32, E_NOTIMPL);
         }
@@ -857,7 +857,7 @@ mod tests {
     #[test]
     fn store_handlers_answer_offline_license_and_context() {
         unsafe {
-            let create: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+            let create: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> i32 =
                 std::mem::transmute(strata_impl("XStoreCreateContext").unwrap());
             let mut context = std::ptr::null_mut::<c_void>();
             assert_eq!(create(std::ptr::null_mut(), &mut context), S_OK);
@@ -867,7 +867,7 @@ mod tests {
                 E_INVALIDARG
             );
 
-            let result: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32 =
+            let result: unsafe extern "win64" fn(*mut c_void, *mut c_void) -> i32 =
                 std::mem::transmute(strata_impl("XStoreQueryGameLicenseResult").unwrap());
             let mut license = XStoreGameLicense {
                 sku_store_id: [0; 18],

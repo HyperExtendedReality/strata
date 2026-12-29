@@ -489,7 +489,7 @@ impl Locked {
     fn take() -> Locked {
         let t = title();
         // SAFETY: the title's lock function on its lock, as its pager calls it.
-        let lock: extern "system" fn(usize) = unsafe { std::mem::transmute(t.lock_fn) };
+        let lock: extern "win64" fn(usize) = unsafe { std::mem::transmute(t.lock_fn) };
         lock(t.lock);
         Locked(t)
     }
@@ -589,7 +589,7 @@ impl Locked {
 impl Drop for Locked {
     fn drop(&mut self) {
         // SAFETY: as in `take`.
-        let unlock: extern "system" fn(usize) = unsafe { std::mem::transmute(self.0.unlock_fn) };
+        let unlock: extern "win64" fn(usize) = unsafe { std::mem::transmute(self.0.unlock_fn) };
         unlock(self.0.lock);
     }
 }
@@ -1291,6 +1291,52 @@ impl State {
         true
     }
 
+    /// Decommits physical pages past the first `keep` bytes of a block while
+    /// keeping its full VA range exclusive to the owner (preventing VA overlap
+    /// with neighboring textures when mip levels are dropped).
+    fn decommit_tail(&mut self, address: usize, bytes: u64, keep: u64, kind: Kind) -> bool {
+        let Some(page) = self
+            .page_of(address)
+            .filter(|&p| self.address(p) == address)
+        else {
+            return false;
+        };
+        let keep_pages = (round64k(keep) / PAGE as u64) as u32;
+        let Some(total_pages) = self
+            .blocks
+            .get(&page)
+            .filter(|b| b.kind == kind && b.pages as u64 * PAGE as u64 == round64k(bytes))
+            .map(|b| b.pages)
+        else {
+            return false;
+        };
+        if keep_pages == 0 || keep_pages >= total_pages {
+            return false;
+        }
+        let is = |c: &[u64], p: u32| (c[p as usize / 64] >> (p % 64)) & 1 != 0;
+        let mut p = page + keep_pages;
+        let end = page + total_pages;
+        let mut decommitted_any = false;
+        while p < end {
+            if !is(&self.committed, p) {
+                p += 1;
+                continue;
+            }
+            let start = p;
+            while p < end && is(&self.committed, p) {
+                p += 1;
+            }
+            let (at, len) = (self.address(start), (p - start) as usize * PAGE);
+            if self.host.decommit(at, len) {
+                for q in start..p {
+                    self.committed[q as usize / 64] &= !(1 << (q % 64));
+                }
+                decommitted_any = true;
+            }
+        }
+        decommitted_any
+    }
+
     fn index(&mut self, page: u32, s: Small, on: bool) {
         let run = if s.used == u16::MAX {
             0
@@ -1856,6 +1902,7 @@ pub fn mip_range_in_place(bytes: u64) -> Option<usize> {
 
 /// The range at `at` of `bytes` keeps its first `keep` bytes; the pages past
 /// them go back. False where it stays as it is.
+#[allow(dead_code)]
 pub fn mip_range_shrink(at: usize, bytes: u64, keep: u64) -> bool {
     if bytes < BIG || keep < BIG {
         return false;
@@ -1863,6 +1910,17 @@ pub fn mip_range_shrink(at: usize, bytes: u64, keep: u64) -> bool {
     let mut g = state();
     g.as_mut()
         .is_some_and(|st| st.shorten(at, bytes, keep, Kind::Mip))
+}
+
+/// Decommits physical pages past `keep` bytes of an in-place mip range while
+/// keeping its full VA range reserved and exclusive to the texture.
+pub fn mip_decommit_tail(at: usize, bytes: u64, keep: u64) -> bool {
+    if bytes < BIG || keep < BIG {
+        return false;
+    }
+    let mut g = state();
+    g.as_mut()
+        .is_some_and(|st| st.decommit_tail(at, bytes, keep, Kind::Mip))
 }
 
 /// Commits the arena's pages under `[at, at + len)` not yet committed (a
@@ -1924,7 +1982,7 @@ fn global(rva: usize) -> usize {
 /// as in the title's code), in the title's window's address range (XMem
 /// attributes 0x21), published as both windows; no pool, no queue. 0 if
 /// the windows are set already, or the arena cannot be reserved.
-extern "system" fn pager_init(window_size: u64, pool_size: u64) -> u64 {
+extern "win64" fn pager_init(window_size: u64, pool_size: u64) -> u64 {
     POOL_SIZE.store(pool_size, Relaxed);
     // SAFETY: the title's globals, eight bytes each, in its mapped image.
     let read = |at: usize| unsafe { (global(at) as *const u64).read_volatile() };
@@ -1966,18 +2024,18 @@ extern "system" fn pager_init(window_size: u64, pool_size: u64) -> u64 {
     1
 }
 
-extern "system" fn pager_alloc_map(_cmds: usize, map: *mut u8) -> u64 {
+extern "win64" fn pager_alloc_map(_cmds: usize, map: *mut u8) -> u64 {
     // SAFETY: the title's resource map, alive for the call.
     u64::from(unsafe { alloc_map(map) })
 }
 
-extern "system" fn pager_free_map(_cmds: usize, map: *mut u8) {
+extern "win64" fn pager_free_map(_cmds: usize, map: *mut u8) {
     // SAFETY: as above.
     unsafe { free_map(map) }
 }
 
 /// No span of pool pages: every read names its destination by address.
-extern "system" fn pager_span_encode(_address: u64, _size: u64) -> u64 {
+extern "win64" fn pager_span_encode(_address: u64, _size: u64) -> u64 {
     0
 }
 
@@ -1997,20 +2055,20 @@ const RET: [u8; 7] = [0xC3, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90];
 /// count, +0xC the stride (low 12 bits), +0xE the bind flags, +0x10 the
 /// memory flags, +0x18 the memory, +0x20 the resource, +0x30 the attribute
 /// list, +0x38 its descriptor, whose byte +0xC (+0x44) holds the flags.
-extern "system" fn readback_dest(item: *mut u8) -> u64 {
+extern "win64" fn readback_dest(item: *mut u8) -> u64 {
     let at = global;
     // SAFETY: the title's functions at their offsets in this build, with the signatures read in
     // their disassembly.
     let (substitute, blocks, bits, getter, set_getter, copy_wanted, new16, plain_size) = unsafe {
         (
-            std::mem::transmute::<usize, extern "system" fn(u32) -> u32>(at(RB_SUBSTITUTE)),
-            std::mem::transmute::<usize, extern "system" fn(u32, u32, u32) -> u32>(at(RB_BLOCKS)),
-            std::mem::transmute::<usize, extern "system" fn(u32) -> u32>(at(RB_BITS)),
-            std::mem::transmute::<usize, extern "system" fn(*mut u8) -> usize>(at(RB_GETTER)),
-            std::mem::transmute::<usize, extern "system" fn(*mut u8, usize)>(at(RB_SET_GETTER)),
-            std::mem::transmute::<usize, extern "system" fn(usize, u8) -> u64>(at(RB_COPY_WANTED)),
-            std::mem::transmute::<usize, extern "system" fn(u64) -> u64>(at(RB_NEW16)),
-            std::mem::transmute::<usize, extern "system" fn(*mut u8) -> u32>(at(RB_PLAIN_SIZE)),
+            std::mem::transmute::<usize, extern "win64" fn(u32) -> u32>(at(RB_SUBSTITUTE)),
+            std::mem::transmute::<usize, extern "win64" fn(u32, u32, u32) -> u32>(at(RB_BLOCKS)),
+            std::mem::transmute::<usize, extern "win64" fn(u32) -> u32>(at(RB_BITS)),
+            std::mem::transmute::<usize, extern "win64" fn(*mut u8) -> usize>(at(RB_GETTER)),
+            std::mem::transmute::<usize, extern "win64" fn(*mut u8, usize)>(at(RB_SET_GETTER)),
+            std::mem::transmute::<usize, extern "win64" fn(usize, u8) -> u64>(at(RB_COPY_WANTED)),
+            std::mem::transmute::<usize, extern "win64" fn(u64) -> u64>(at(RB_NEW16)),
+            std::mem::transmute::<usize, extern "win64" fn(*mut u8) -> u32>(at(RB_PLAIN_SIZE)),
         )
     };
     // SAFETY: the item the title passed and its texture, alive for the call.
@@ -2069,7 +2127,7 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
             // The resource's GPU address (its vtable's +88).
             let resource = texture.add(0x20).cast::<*mut usize>().read_unaligned();
             let vtable = resource.read() as *const usize;
-            let gpu_address: extern "system" fn(*mut usize) -> u64 =
+            let gpu_address: extern "win64" fn(*mut usize) -> u64 =
                 std::mem::transmute(vtable.add(11).read());
             memory = gpu_address(resource);
         }

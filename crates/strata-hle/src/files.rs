@@ -88,14 +88,14 @@ const CP_ACP: u32 = 0;
 const EACCES: i32 = 13;
 
 unsafe fn set_last_error(code: u32) {
-    type SetLastErrorFn = unsafe extern "system" fn(u32);
+    type SetLastErrorFn = unsafe extern "win64" fn(u32);
     let real: SetLastErrorFn =
         unsafe { std::mem::transmute(host_fn!("kernel32.dll", "SetLastError")) };
     unsafe { real(code) };
 }
 
 fn last_error() -> u32 {
-    type GetError = unsafe extern "system" fn() -> u32;
+    type GetError = unsafe extern "win64" fn() -> u32;
     let get_error: GetError =
         unsafe { std::mem::transmute(host_fn!("kernel32.dll", "GetLastError")) };
     unsafe { get_error() }
@@ -110,7 +110,7 @@ fn acp_decode(bytes: &[u8]) -> String {
     if bytes.is_ascii() {
         return String::from_utf8_lossy(bytes).into_owned();
     }
-    type F = unsafe extern "system" fn(u32, u32, *const u8, i32, *mut u16, i32) -> i32;
+    type F = unsafe extern "win64" fn(u32, u32, *const u8, i32, *mut u16, i32) -> i32;
     let convert: F =
         unsafe { std::mem::transmute(host_fn!("kernel32.dll", "MultiByteToWideChar")) };
     let Ok(len) = i32::try_from(bytes.len()) else {
@@ -136,7 +136,7 @@ fn acp_encode(text: &std::ffi::OsStr) -> Option<Vec<u8>> {
     if wide.iter().all(|&c| c < 0x80) {
         return Some(wide.iter().map(|&c| c as u8).collect());
     }
-    type F = unsafe extern "system" fn(
+    type F = unsafe extern "win64" fn(
         u32,
         u32,
         *const u16,
@@ -374,8 +374,8 @@ fn run_path_call<P, R>(
 macro_rules! wrap1 {
     ($name:ident, W, $intent:expr, $dll:literal, $sym:literal, ($($a:ident: $t:ty),*) -> $r:ty, fail = $fail:expr, ok = $ok:expr) => {
         #[allow(unused_variables)]
-        unsafe extern "system" fn $name(path: *const u16, $($a: $t),*) -> $r {
-            type F = unsafe extern "system" fn(*const u16, $($t),*) -> $r;
+        unsafe extern "win64" fn $name(path: *const u16, $($a: $t),*) -> $r {
+            type F = unsafe extern "win64" fn(*const u16, $($t),*) -> $r;
             // SAFETY: the host export has exactly this signature.
             let real: F = unsafe { std::mem::transmute(host_fn!($dll, $sym)) };
             let text = (!path.is_null()).then(|| unsafe { wide_text(path) });
@@ -385,8 +385,8 @@ macro_rules! wrap1 {
     };
     ($name:ident, A, $intent:expr, $dll:literal, $sym:literal, ($($a:ident: $t:ty),*) -> $r:ty, fail = $fail:expr, ok = $ok:expr) => {
         #[allow(unused_variables)]
-        unsafe extern "system" fn $name(path: *const i8, $($a: $t),*) -> $r {
-            type F = unsafe extern "system" fn(*const i8, $($t),*) -> $r;
+        unsafe extern "win64" fn $name(path: *const i8, $($a: $t),*) -> $r {
+            type F = unsafe extern "win64" fn(*const i8, $($t),*) -> $r;
             // SAFETY: the host export has exactly this signature.
             let real: F = unsafe { std::mem::transmute(host_fn!($dll, $sym)) };
             let text = (!path.is_null()).then(|| unsafe { narrow_text(path) });
@@ -401,8 +401,8 @@ macro_rules! wrap1 {
 /// committed only if the call succeeds; a move whites out its lower source.
 macro_rules! wrap2 {
     ($name:ident, $char:ty, $text:ident, $encode:ident, $from:expr, $to:expr, $moves:expr, $dll:literal, $sym:literal, ($($a:ident: $t:ty),*), $no_replace:expr) => {
-        unsafe extern "system" fn $name(from: *const $char, to: *const $char, $($a: $t),*) -> i32 {
-            type F = unsafe extern "system" fn(*const $char, *const $char, $($t),*) -> i32;
+        unsafe extern "win64" fn $name(from: *const $char, to: *const $char, $($a: $t),*) -> i32 {
+            type F = unsafe extern "win64" fn(*const $char, *const $char, $($t),*) -> i32;
             // SAFETY: the host export has exactly this signature.
             let real: F = unsafe { std::mem::transmute(host_fn!($dll, $sym)) };
             let side = |p: *const $char, intent| {
@@ -577,14 +577,14 @@ unsafe fn merged_find_first(text: &str, data: Ptr, write: WriteFindData) -> Opti
     })
 }
 
-unsafe extern "system" fn find_first_file_w(path: *const u16, data: Ptr) -> Ptr {
+unsafe extern "win64" fn find_first_file_w(path: *const u16, data: Ptr) -> Ptr {
     let text = (!path.is_null()).then(|| unsafe { wide_text(path) });
     if let Some(text) = &text
         && let Some(h) = unsafe { merged_find_first(text, data, write_find_data_w) }
     {
         return h;
     }
-    type F = unsafe extern "system" fn(*const u16, Ptr) -> Ptr;
+    type F = unsafe extern "win64" fn(*const u16, Ptr) -> Ptr;
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "FindFirstFileW")) };
     run_path_call(
         text,
@@ -596,14 +596,14 @@ unsafe extern "system" fn find_first_file_w(path: *const u16, data: Ptr) -> Ptr 
     )
 }
 
-unsafe extern "system" fn find_first_file_a(path: *const i8, data: Ptr) -> Ptr {
+unsafe extern "win64" fn find_first_file_a(path: *const i8, data: Ptr) -> Ptr {
     let text = (!path.is_null()).then(|| unsafe { narrow_text(path) });
     if let Some(text) = &text
         && let Some(h) = unsafe { merged_find_first(text, data, write_find_data_a) }
     {
         return h;
     }
-    type F = unsafe extern "system" fn(*const i8, Ptr) -> Ptr;
+    type F = unsafe extern "win64" fn(*const i8, Ptr) -> Ptr;
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "FindFirstFileA")) };
     run_path_call(
         text,
@@ -615,7 +615,7 @@ unsafe extern "system" fn find_first_file_a(path: *const i8, data: Ptr) -> Ptr {
     )
 }
 
-unsafe extern "system" fn find_first_file_ex_w(
+unsafe extern "win64" fn find_first_file_ex_w(
     path: *const u16,
     level: u32,
     data: Ptr,
@@ -629,7 +629,7 @@ unsafe extern "system" fn find_first_file_ex_w(
     {
         return h;
     }
-    type F = unsafe extern "system" fn(*const u16, u32, Ptr, u32, Ptr, u32) -> Ptr;
+    type F = unsafe extern "win64" fn(*const u16, u32, Ptr, u32, Ptr, u32) -> Ptr;
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "FindFirstFileExW")) };
     run_path_call(
         text,
@@ -650,7 +650,7 @@ unsafe extern "system" fn find_first_file_ex_w(
     )
 }
 
-unsafe extern "system" fn find_first_file_ex_a(
+unsafe extern "win64" fn find_first_file_ex_a(
     path: *const i8,
     level: u32,
     data: Ptr,
@@ -664,7 +664,7 @@ unsafe extern "system" fn find_first_file_ex_a(
     {
         return h;
     }
-    type F = unsafe extern "system" fn(*const i8, u32, Ptr, u32, Ptr, u32) -> Ptr;
+    type F = unsafe extern "win64" fn(*const i8, u32, Ptr, u32, Ptr, u32) -> Ptr;
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "FindFirstFileExA")) };
     run_path_call(
         text,
@@ -699,25 +699,25 @@ unsafe fn merged_find_next(handle: Ptr, data: Ptr, write: WriteFindData) -> Opti
     Some(0)
 }
 
-unsafe extern "system" fn find_next_file_w(handle: Ptr, data: Ptr) -> i32 {
+unsafe extern "win64" fn find_next_file_w(handle: Ptr, data: Ptr) -> i32 {
     if let Some(r) = unsafe { merged_find_next(handle, data, write_find_data_w) } {
         return r;
     }
-    type F = unsafe extern "system" fn(Ptr, Ptr) -> i32;
+    type F = unsafe extern "win64" fn(Ptr, Ptr) -> i32;
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "FindNextFileW")) };
     unsafe { real(handle, data) }
 }
 
-unsafe extern "system" fn find_next_file_a(handle: Ptr, data: Ptr) -> i32 {
+unsafe extern "win64" fn find_next_file_a(handle: Ptr, data: Ptr) -> i32 {
     if let Some(r) = unsafe { merged_find_next(handle, data, write_find_data_a) } {
         return r;
     }
-    type F = unsafe extern "system" fn(Ptr, Ptr) -> i32;
+    type F = unsafe extern "win64" fn(Ptr, Ptr) -> i32;
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "FindNextFileA")) };
     unsafe { real(handle, data) }
 }
 
-unsafe extern "system" fn find_close(handle: Ptr) -> i32 {
+unsafe extern "win64" fn find_close(handle: Ptr) -> i32 {
     if merged_finds()
         .lock()
         .unwrap()
@@ -726,7 +726,7 @@ unsafe extern "system" fn find_close(handle: Ptr) -> i32 {
     {
         return 1;
     }
-    type F = unsafe extern "system" fn(Ptr) -> i32;
+    type F = unsafe extern "win64" fn(Ptr) -> i32;
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "FindClose")) };
     unsafe { real(handle) }
 }
@@ -736,8 +736,8 @@ unsafe extern "system" fn find_close(handle: Ptr) -> i32 {
 // success without the whiteout would make the lower entry visible again.
 macro_rules! wrap_overlay_delete {
     ($name:ident, $char:ty, $text:ident, $encode:ident, $intent:expr, $sym:literal) => {
-        unsafe extern "system" fn $name(path: *const $char) -> i32 {
-            type F = unsafe extern "system" fn(*const $char) -> i32;
+        unsafe extern "win64" fn $name(path: *const $char) -> i32 {
+            type F = unsafe extern "win64" fn(*const $char) -> i32;
             let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", $sym)) };
             if path.is_null() {
                 return unsafe { real(path) };
@@ -805,8 +805,8 @@ wrap_overlay_delete!(
 // and OPEN_ALWAYS communicate preexistence through that value on success.
 macro_rules! wrap_create {
     ($name:ident, $char:ty, $text:ident, $encode:ident, $sym:literal, $access:ident, $disp:ident, ($($a:ident: $t:ty),*)) => {
-        unsafe extern "system" fn $name(path: *const $char, $($a: $t),*) -> Ptr {
-            type F = unsafe extern "system" fn(*const $char, $($t),*) -> Ptr;
+        unsafe extern "win64" fn $name(path: *const $char, $($a: $t),*) -> Ptr {
+            type F = unsafe extern "win64" fn(*const $char, $($t),*) -> Ptr;
             let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", $sym)) };
             let intent = create_intent($access, $disp);
             if path.is_null() {
@@ -832,7 +832,7 @@ macro_rules! wrap_create {
             if handle != INVALID_HANDLE_VALUE {
                 if let Some(t) = txn {
                     if let Err(e) = t.commit() {
-                        type Close = unsafe extern "system" fn(Ptr) -> i32;
+                        type Close = unsafe extern "win64" fn(Ptr) -> i32;
                         let close: Close = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "CloseHandle")) };
                         unsafe { close(handle); set_last_error(e.raw_os_error().unwrap_or(5) as u32); }
                         return INVALID_HANDLE_VALUE;
@@ -930,8 +930,8 @@ wrap1!(crt_access, A, Intent::Read, "ucrtbase.dll", "_access", (mode: i32) -> i3
 wrap1!(crt_waccess, W, Intent::Read, "ucrtbase.dll", "_waccess", (mode: i32) -> i32, fail = -1, ok = |r: &i32| *r == 0);
 wrap1!(crt_wchmod, W, Intent::Modify, "ucrtbase.dll", "_wchmod", (pmode: i32) -> i32, fail = -1, ok = |r: &i32| *r == 0);
 
-unsafe extern "system" fn crt_fopen_s(out: *mut Ptr, path: *const i8, mode: *const i8) -> i32 {
-    type F = unsafe extern "system" fn(*mut Ptr, *const i8, *const i8) -> i32;
+unsafe extern "win64" fn crt_fopen_s(out: *mut Ptr, path: *const i8, mode: *const i8) -> i32 {
+    type F = unsafe extern "win64" fn(*mut Ptr, *const i8, *const i8) -> i32;
     // SAFETY: the host export has exactly this signature.
     let real: F = unsafe { std::mem::transmute(host_fn!("ucrtbase.dll", "fopen_s")) };
     let text = (!path.is_null()).then(|| unsafe { narrow_text(path) });
@@ -945,8 +945,8 @@ unsafe extern "system" fn crt_fopen_s(out: *mut Ptr, path: *const i8, mode: *con
     )
 }
 
-unsafe extern "system" fn crt_wfopen_s(out: *mut Ptr, path: *const u16, mode: *const u16) -> i32 {
-    type F = unsafe extern "system" fn(*mut Ptr, *const u16, *const u16) -> i32;
+unsafe extern "win64" fn crt_wfopen_s(out: *mut Ptr, path: *const u16, mode: *const u16) -> i32 {
+    type F = unsafe extern "win64" fn(*mut Ptr, *const u16, *const u16) -> i32;
     // SAFETY: the host export has exactly this signature.
     let real: F = unsafe { std::mem::transmute(host_fn!("ucrtbase.dll", "_wfopen_s")) };
     let text = (!path.is_null()).then(|| unsafe { wide_text(path) });
@@ -972,7 +972,7 @@ fn mounted_temp_root() -> Option<PathBuf> {
     Some(root)
 }
 
-unsafe extern "system" fn get_temp_path_w(len: u32, buf: *mut u16) -> u32 {
+unsafe extern "win64" fn get_temp_path_w(len: u32, buf: *mut u16) -> u32 {
     if let Some(root) = mounted_temp_root() {
         let mut s = root.to_string_lossy().into_owned();
         if !s.ends_with('\\') && !s.ends_with('/') {
@@ -986,12 +986,12 @@ unsafe extern "system" fn get_temp_path_w(len: u32, buf: *mut u16) -> u32 {
         unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), buf, wide.len()) };
         return (wide.len() - 1) as u32;
     }
-    type F = unsafe extern "system" fn(u32, *mut u16) -> u32;
+    type F = unsafe extern "win64" fn(u32, *mut u16) -> u32;
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "GetTempPathW")) };
     unsafe { real(len, buf) }
 }
 
-unsafe extern "system" fn get_temp_path_a(len: u32, buf: *mut i8) -> u32 {
+unsafe extern "win64" fn get_temp_path_a(len: u32, buf: *mut i8) -> u32 {
     if let Some(root) = mounted_temp_root() {
         let mut s = root.to_string_lossy().into_owned();
         if !s.ends_with('\\') && !s.ends_with('/') {
@@ -1009,16 +1009,16 @@ unsafe extern "system" fn get_temp_path_a(len: u32, buf: *mut i8) -> u32 {
             return (bytes.len() - 1) as u32;
         }
     }
-    type F = unsafe extern "system" fn(u32, *mut i8) -> u32;
+    type F = unsafe extern "win64" fn(u32, *mut i8) -> u32;
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "GetTempPathA")) };
     unsafe { real(len, buf) }
 }
 
-unsafe extern "system" fn get_temp_path2_w(len: u32, buf: *mut u16) -> u32 {
+unsafe extern "win64" fn get_temp_path2_w(len: u32, buf: *mut u16) -> u32 {
     unsafe { get_temp_path_w(len, buf) }
 }
 
-unsafe extern "system" fn get_temp_path2_a(len: u32, buf: *mut i8) -> u32 {
+unsafe extern "win64" fn get_temp_path2_a(len: u32, buf: *mut i8) -> u32 {
     unsafe { get_temp_path_a(len, buf) }
 }
 
@@ -1026,13 +1026,13 @@ unsafe extern "system" fn get_temp_path2_a(len: u32, buf: *mut i8) -> u32 {
 /// LPWSTR lpTempFileName)`: translates VFS-mounted directories (such as `T:\`)
 /// to their backing host folder, generates the temp file there, and returns the
 /// real host path directly so Breakpad / Crashpad / WER can open and attach it.
-unsafe extern "system" fn get_temp_file_name_w(
+unsafe extern "win64" fn get_temp_file_name_w(
     path_name: *const u16,
     prefix: *const u16,
     unique: u32,
     temp_file_name: *mut u16,
 ) -> u32 {
-    type F = unsafe extern "system" fn(*const u16, *const u16, u32, *mut u16) -> u32;
+    type F = unsafe extern "win64" fn(*const u16, *const u16, u32, *mut u16) -> u32;
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "GetTempFileNameW")) };
     if path_name.is_null() || temp_file_name.is_null() {
         return unsafe { real(path_name, prefix, unique, temp_file_name) };
@@ -1055,13 +1055,13 @@ unsafe extern "system" fn get_temp_file_name_w(
 }
 
 /// Narrow counterpart to [`get_temp_file_name_w`].
-unsafe extern "system" fn get_temp_file_name_a(
+unsafe extern "win64" fn get_temp_file_name_a(
     path_name: *const i8,
     prefix: *const i8,
     unique: u32,
     temp_file_name: *mut i8,
 ) -> u32 {
-    type F = unsafe extern "system" fn(*const i8, *const i8, u32, *mut i8) -> u32;
+    type F = unsafe extern "win64" fn(*const i8, *const i8, u32, *mut i8) -> u32;
     let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "GetTempFileNameA")) };
     if path_name.is_null() || temp_file_name.is_null() {
         return unsafe { real(path_name, prefix, unique, temp_file_name) };
@@ -1087,8 +1087,8 @@ unsafe extern "system" fn get_temp_file_name_a(
 /// `HRESULT WerRegisterFile(PCWSTR pwzFile, WER_REGISTER_FILE_TYPE regFileType, DWORD dwFlags)`:
 /// translates virtual console drive paths (`T:\...`) to their backing host path
 /// so Windows Error Reporting / Breakpad crash context attachment succeeds.
-unsafe extern "system" fn wer_register_file(file: *const u16, file_type: u32, flags: u32) -> i32 {
-    type F = unsafe extern "system" fn(*const u16, u32, u32) -> i32;
+unsafe extern "win64" fn wer_register_file(file: *const u16, file_type: u32, flags: u32) -> i32 {
+    type F = unsafe extern "win64" fn(*const u16, u32, u32) -> i32;
     let real_addr = crate::loader::host_export("kernelbase.dll", "WerRegisterFile");
     let real_addr = if real_addr != 0 {
         real_addr
@@ -1389,7 +1389,7 @@ mod tests {
             unsafe { delete_file_a(c"J:\\blocked\\item.bin".as_ptr()) },
             0
         );
-        type GetError = unsafe extern "system" fn() -> u32;
+        type GetError = unsafe extern "win64" fn() -> u32;
         let get_error: GetError =
             unsafe { std::mem::transmute(host_fn!("kernel32.dll", "GetLastError")) };
         assert_eq!(unsafe { get_error() }, 183); // ERROR_ALREADY_EXISTS from create_dir_all
@@ -1432,7 +1432,7 @@ mod tests {
         );
         let handle = create(hidden, 0x4000_0000, 2);
         assert_ne!(handle, INVALID_HANDLE_VALUE);
-        let close: unsafe extern "system" fn(Ptr) -> i32 =
+        let close: unsafe extern "win64" fn(Ptr) -> i32 =
             unsafe { std::mem::transmute(host_fn!("kernel32.dll", "CloseHandle")) };
         assert_ne!(unsafe { close(handle) }, 0);
         assert!(!upper.join("deleted.bin.strata-whiteout").exists());
@@ -1451,8 +1451,8 @@ mod tests {
         // Drive Q is used by this test only.
         crate::vfs::global().write().unwrap().mount('Q', &root);
 
-        type GetAttrW = unsafe extern "system" fn(*const u16) -> u32;
-        type GetAttrA = unsafe extern "system" fn(*const i8) -> u32;
+        type GetAttrW = unsafe extern "win64" fn(*const u16) -> u32;
+        type GetAttrA = unsafe extern "win64" fn(*const i8) -> u32;
         let w: GetAttrW = unsafe {
             std::mem::transmute(file_override("kernelx.dll", "GetFileAttributesW").unwrap())
         };
@@ -1465,7 +1465,7 @@ mod tests {
         assert_ne!(unsafe { a(c"q:/hello.txt".as_ptr()) }, INVALID);
         assert_eq!(unsafe { a(c"q:/missing.txt".as_ptr()) }, INVALID);
 
-        type CreateDir = unsafe extern "system" fn(*const i8, Ptr) -> i32;
+        type CreateDir = unsafe extern "win64" fn(*const i8, Ptr) -> i32;
         let mkdir: CreateDir = unsafe {
             std::mem::transmute(file_override("kernel32.dll", "CreateDirectoryA").unwrap())
         };
@@ -1501,9 +1501,9 @@ mod tests {
             vfs.overlay('P', &upper);
         }
 
-        type FindFirstA = unsafe extern "system" fn(*const i8, Ptr) -> Ptr;
-        type FindNextA = unsafe extern "system" fn(Ptr, Ptr) -> i32;
-        type FindCloseFn = unsafe extern "system" fn(Ptr) -> i32;
+        type FindFirstA = unsafe extern "win64" fn(*const i8, Ptr) -> Ptr;
+        type FindNextA = unsafe extern "win64" fn(Ptr, Ptr) -> i32;
+        type FindCloseFn = unsafe extern "win64" fn(Ptr) -> i32;
         let first: FindFirstA = unsafe {
             std::mem::transmute(file_override("kernel32.dll", "FindFirstFileA").unwrap())
         };

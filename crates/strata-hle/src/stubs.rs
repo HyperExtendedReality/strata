@@ -185,7 +185,7 @@ fn registry() -> &'static Mutex<Registry> {
     })
 }
 
-extern "system" fn on_unimplemented(site: &'static ImportSite, return_address: usize) -> u64 {
+extern "win64" fn on_unimplemented(site: &'static ImportSite, return_address: usize) -> u64 {
     crate::thunks::note_unimplemented_call();
     // First caller wins; recorded before any policy can exit the process.
     let _ =
@@ -384,7 +384,7 @@ mod tests {
     fn a_called_stub_counts_and_returns_per_policy() {
         let _policy = policy_lock(UnimplementedPolicy::ReturnNotImpl);
         let addr = stub_for("xstore.dll", "StrataTestStubCall").unwrap();
-        let f: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(addr) };
+        let f: extern "win64" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(addr) };
         unsafe { SetLastError(0) };
         assert_eq!(f(1, 2), E_NOTIMPL);
         assert_eq!(
@@ -412,7 +412,7 @@ mod tests {
         if crate::envx::var_os(CHILD).is_some() {
             set_policy(UnimplementedPolicy::Trap);
             let addr = stub_for("example.dll", "MissingExample").unwrap();
-            let f: extern "system" fn() -> u64 = unsafe { std::mem::transmute(addr) };
+            let f: extern "win64" fn() -> u64 = unsafe { std::mem::transmute(addr) };
             f();
             panic!("trap returned");
         }
@@ -453,7 +453,7 @@ mod tests {
                 .iter()
                 .any(|c| c.symbol == "StrataFirstCaller")
         );
-        let f: extern "system" fn() -> u64 = unsafe { std::mem::transmute(addr) };
+        let f: extern "win64" fn() -> u64 = unsafe { std::mem::transmute(addr) };
         f();
         let first = site.first_caller_address().expect("recorded");
         f();
@@ -483,7 +483,7 @@ mod tests {
         let caller = {
             let stop = stop.clone();
             std::thread::spawn(move || {
-                let f: extern "system" fn() -> u64 = unsafe { std::mem::transmute(first) };
+                let f: extern "win64" fn() -> u64 = unsafe { std::mem::transmute(first) };
                 let mut calls = 0u64;
                 while !stop.load(Ordering::Relaxed) {
                     assert_eq!(f(), 0);

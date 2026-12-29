@@ -41,7 +41,7 @@ fn user_index(h: *mut c_void) -> Option<u64> {
 
 const XUID_BASE: u64 = 0x0009_0000_0000_0000;
 
-unsafe extern "system" fn user_duplicate(h: *mut c_void, out: *mut *mut c_void) -> i32 {
+unsafe extern "win64" fn user_duplicate(h: *mut c_void, out: *mut *mut c_void) -> i32 {
     if user_index(h).is_none() || out.is_null() {
         return E_INVALIDARG;
     }
@@ -49,11 +49,11 @@ unsafe extern "system" fn user_duplicate(h: *mut c_void, out: *mut *mut c_void) 
     S_OK
 }
 
-unsafe extern "system" fn user_compare(a: *mut c_void, b: *mut c_void) -> i32 {
+unsafe extern "win64" fn user_compare(a: *mut c_void, b: *mut c_void) -> i32 {
     (a as usize).cmp(&(b as usize)) as i32
 }
 
-unsafe extern "system" fn user_max(out: *mut u32) -> i32 {
+unsafe extern "win64" fn user_max(out: *mut u32) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -61,7 +61,7 @@ unsafe extern "system" fn user_max(out: *mut u32) -> i32 {
     S_OK
 }
 
-unsafe extern "system" fn user_local_id(h: *mut c_void, out: *mut u64) -> i32 {
+unsafe extern "win64" fn user_local_id(h: *mut c_void, out: *mut u64) -> i32 {
     let (Some(n), false) = (user_index(h), out.is_null()) else {
         return E_INVALIDARG;
     };
@@ -69,7 +69,7 @@ unsafe extern "system" fn user_local_id(h: *mut c_void, out: *mut u64) -> i32 {
     S_OK
 }
 
-unsafe extern "system" fn user_find_by_local_id(id: u64, out: *mut *mut c_void) -> i32 {
+unsafe extern "win64" fn user_find_by_local_id(id: u64, out: *mut *mut c_void) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -80,11 +80,11 @@ unsafe extern "system" fn user_find_by_local_id(id: u64, out: *mut *mut c_void) 
     S_OK
 }
 
-unsafe extern "system" fn user_find_by_id(xuid: u64, out: *mut *mut c_void) -> i32 {
+unsafe extern "win64" fn user_find_by_id(xuid: u64, out: *mut *mut c_void) -> i32 {
     unsafe { user_find_by_local_id(xuid.wrapping_sub(XUID_BASE), out) }
 }
 
-unsafe extern "system" fn user_is_guest(h: *mut c_void, out: *mut bool) -> i32 {
+unsafe extern "win64" fn user_is_guest(h: *mut c_void, out: *mut bool) -> i32 {
     if user_index(h).is_none() || out.is_null() {
         return E_INVALIDARG;
     }
@@ -107,18 +107,14 @@ fn complete(block: *mut c_void, hr: i32, bytes: Vec<u8>) -> i32 {
     S_OK
 }
 
-unsafe extern "system" fn user_picture_async(
-    h: *mut c_void,
-    _size: u32,
-    block: *mut c_void,
-) -> i32 {
+unsafe extern "win64" fn user_picture_async(h: *mut c_void, _size: u32, block: *mut c_void) -> i32 {
     if user_index(h).is_none() {
         return E_INVALIDARG;
     }
     complete(block, S_OK, GAMER_PICTURE.to_vec())
 }
 
-unsafe extern "system" fn result_size(block: *mut c_void, out: *mut usize) -> i32 {
+unsafe extern "win64" fn result_size(block: *mut c_void, out: *mut usize) -> i32 {
     let Some((hr, b)) = crate::gdk_services::result(block) else {
         return E_INVALIDARG;
     };
@@ -131,7 +127,7 @@ unsafe extern "system" fn result_size(block: *mut c_void, out: *mut usize) -> i3
     S_OK
 }
 
-unsafe extern "system" fn result_bytes(
+unsafe extern "win64" fn result_bytes(
     block: *mut c_void,
     size: usize,
     buf: *mut c_void,
@@ -154,7 +150,7 @@ unsafe extern "system" fn result_bytes(
     hr
 }
 
-unsafe extern "system" fn status_result(block: *mut c_void) -> i32 {
+unsafe extern "win64" fn status_result(block: *mut c_void) -> i32 {
     let Some((hr, _)) = crate::gdk_services::result(block) else {
         return E_INVALIDARG;
     };
@@ -163,7 +159,7 @@ unsafe extern "system" fn status_result(block: *mut c_void) -> i32 {
 }
 
 /// `…Result(block, out handle)`.
-unsafe extern "system" fn handle_result(block: *mut c_void, out: *mut *mut c_void) -> i32 {
+unsafe extern "win64" fn handle_result(block: *mut c_void, out: *mut *mut c_void) -> i32 {
     let Some((hr, b)) = crate::gdk_services::result(block) else {
         return E_INVALIDARG;
     };
@@ -177,7 +173,7 @@ unsafe extern "system" fn handle_result(block: *mut c_void, out: *mut *mut c_voi
     hr
 }
 
-unsafe extern "system" fn user_age_group(h: *mut c_void, out: *mut u32) -> i32 {
+unsafe extern "win64" fn user_age_group(h: *mut c_void, out: *mut u32) -> i32 {
     if user_index(h).is_none() || out.is_null() {
         return E_INVALIDARG;
     }
@@ -185,7 +181,7 @@ unsafe extern "system" fn user_age_group(h: *mut c_void, out: *mut u32) -> i32 {
     S_OK
 }
 
-unsafe extern "system" fn user_resolve_privilege_async(
+unsafe extern "win64" fn user_resolve_privilege_async(
     _h: *mut c_void,
     _options: u32,
     _privilege: u32,
@@ -195,7 +191,7 @@ unsafe extern "system" fn user_resolve_privilege_async(
 }
 
 /// Tokens need Xbox services: offline they fail as the GDK reports it.
-unsafe extern "system" fn user_token_async(
+unsafe extern "win64" fn user_token_async(
     _h: *mut c_void,
     _options: u32,
     _method: *const c_char,
@@ -209,7 +205,7 @@ unsafe extern "system" fn user_token_async(
     complete(block, E_GAMEUSER_FAILED_TO_GET_TOKEN, Vec::new())
 }
 
-unsafe extern "system" fn user_resolve_issue_async(
+unsafe extern "win64" fn user_resolve_issue_async(
     _h: *mut c_void,
     _url: *const c_char,
     block: *mut c_void,
@@ -217,31 +213,31 @@ unsafe extern "system" fn user_resolve_issue_async(
     complete(block, S_OK, Vec::new())
 }
 
-unsafe extern "system" fn user_get_signout_deferral(out: *mut *mut c_void) -> i32 {
+unsafe extern "win64" fn user_get_signout_deferral(out: *mut *mut c_void) -> i32 {
     if !out.is_null() {
         unsafe { *out = std::ptr::null_mut() };
     }
     E_GAMEUSER_DEFERRAL_NOT_AVAILABLE
 }
 
-unsafe extern "system" fn nothing(_: *mut c_void) {}
+unsafe extern "win64" fn nothing(_: *mut c_void) {}
 
-unsafe extern "system" fn returns_false() -> bool {
+unsafe extern "win64" fn returns_false() -> bool {
     false
 }
 
-unsafe extern "system" fn returns_true() -> bool {
+unsafe extern "win64" fn returns_true() -> bool {
     true
 }
 
-unsafe extern "system" fn user_signout_async(h: *mut c_void, block: *mut c_void) -> i32 {
+unsafe extern "win64" fn user_signout_async(h: *mut c_void, block: *mut c_void) -> i32 {
     if user_index(h).is_none() {
         return E_INVALIDARG;
     }
     complete(block, S_OK, Vec::new())
 }
 
-unsafe extern "system" fn user_add_by_id_async(xuid: u64, block: *mut c_void) -> i32 {
+unsafe extern "win64" fn user_add_by_id_async(xuid: u64, block: *mut c_void) -> i32 {
     let n = xuid.wrapping_sub(XUID_BASE);
     if (1..=user_count()).contains(&n) {
         complete(block, S_OK, (n as usize).to_le_bytes().to_vec())
@@ -251,7 +247,7 @@ unsafe extern "system" fn user_add_by_id_async(xuid: u64, block: *mut c_void) ->
 }
 
 /// Every device belongs to the first user.
-unsafe extern "system" fn user_find_for_device(
+unsafe extern "win64" fn user_find_for_device(
     _device: *const c_void,
     out: *mut *mut c_void,
 ) -> i32 {
@@ -268,7 +264,7 @@ fn offline_registrations() -> &'static std::sync::Mutex<std::collections::HashSe
     REGISTRATIONS.get_or_init(Default::default)
 }
 
-unsafe extern "system" fn register_with_queue(
+unsafe extern "win64" fn register_with_queue(
     _queue: *mut c_void,
     _ctx: *mut c_void,
     cb: *mut c_void,
@@ -283,13 +279,13 @@ unsafe extern "system" fn register_with_queue(
     S_OK
 }
 
-unsafe extern "system" fn unregister_token_wait(token: u64, _wait: bool) -> bool {
+unsafe extern "win64" fn unregister_token_wait(token: u64, _wait: bool) -> bool {
     // Offline sources never enqueue a notification callback.
     offline_registrations().lock().unwrap().remove(&token)
 }
 
 /// The default endpoint: an empty id (the system default device).
-unsafe extern "system" fn user_audio_endpoint(
+unsafe extern "win64" fn user_audio_endpoint(
     h: *mut c_void,
     _kind: u32,
     count: usize,
@@ -308,11 +304,11 @@ unsafe extern "system" fn user_audio_endpoint(
     S_OK
 }
 
-unsafe extern "system" fn user_find_controller_async(_h: *mut c_void, block: *mut c_void) -> i32 {
+unsafe extern "win64" fn user_find_controller_async(_h: *mut c_void, block: *mut c_void) -> i32 {
     complete(block, S_OK, vec![0; 32])
 }
 
-unsafe extern "system" fn user_find_controller_result(
+unsafe extern "win64" fn user_find_controller_result(
     block: *mut c_void,
     out: *mut [u8; 32],
 ) -> i32 {
@@ -330,7 +326,7 @@ unsafe extern "system" fn user_find_controller_result(
 // XPackage: the title is one fully installed package without DLC.
 // ---------------------------------------------------------------------------
 
-unsafe extern "system" fn pkg_user_locale(size: usize, out: *mut c_char) -> i32 {
+unsafe extern "win64" fn pkg_user_locale(size: usize, out: *mut c_char) -> i32 {
     let locale = crate::envx::var("STRATA_LOCALE").unwrap_or_else(|_| "en-US".into());
     if out.is_null() || size < locale.len() + 1 {
         return 0x8007_007A_u32 as i32;
@@ -349,7 +345,7 @@ fn monitor_handle() -> *mut c_void {
     std::ptr::addr_of!(MONITOR).cast_mut().cast()
 }
 
-unsafe extern "system" fn pkg_create_monitor(
+unsafe extern "win64" fn pkg_create_monitor(
     _id: *const c_char,
     _count: u32,
     _selectors: *const c_void,
@@ -374,7 +370,7 @@ struct Progress {
     completed: bool,
 }
 
-unsafe extern "system" fn pkg_progress(_h: *mut c_void, out: *mut Progress) {
+unsafe extern "win64" fn pkg_progress(_h: *mut c_void, out: *mut Progress) {
     if !out.is_null() {
         unsafe {
             *out = Progress {
@@ -388,11 +384,11 @@ unsafe extern "system" fn pkg_progress(_h: *mut c_void, out: *mut Progress) {
     }
 }
 
-unsafe extern "system" fn pkg_update_monitor(_h: *mut c_void) -> bool {
+unsafe extern "win64" fn pkg_update_monitor(_h: *mut c_void) -> bool {
     false
 }
 
-unsafe extern "system" fn pkg_register_progress(
+unsafe extern "win64" fn pkg_register_progress(
     _h: *mut c_void,
     _ctx: *mut c_void,
     _cb: *mut c_void,
@@ -401,7 +397,7 @@ unsafe extern "system" fn pkg_register_progress(
     token(out)
 }
 
-unsafe extern "system" fn pkg_unregister_progress(
+unsafe extern "win64" fn pkg_unregister_progress(
     _h: *mut c_void,
     _token: u64,
     _wait: bool,
@@ -409,7 +405,7 @@ unsafe extern "system" fn pkg_unregister_progress(
     true
 }
 
-unsafe extern "system" fn pkg_find_chunk_availability(
+unsafe extern "win64" fn pkg_find_chunk_availability(
     _id: *const c_char,
     _count: u32,
     _selectors: *const c_void,
@@ -422,7 +418,7 @@ unsafe extern "system" fn pkg_find_chunk_availability(
     S_OK
 }
 
-unsafe extern "system" fn pkg_enumerate_none(
+unsafe extern "win64" fn pkg_enumerate_none(
     _a: *const c_char,
     _b: u32,
     _ctx: *mut c_void,
@@ -431,7 +427,7 @@ unsafe extern "system" fn pkg_enumerate_none(
     S_OK
 }
 
-unsafe extern "system" fn pkg_enumerate_features(
+unsafe extern "win64" fn pkg_enumerate_features(
     _id: *const c_char,
     _ctx: *mut c_void,
     _cb: *mut c_void,
@@ -439,7 +435,7 @@ unsafe extern "system" fn pkg_enumerate_features(
     S_OK
 }
 
-unsafe extern "system" fn pkg_ok3(
+unsafe extern "win64" fn pkg_ok3(
     _id: *const c_char,
     _count: u32,
     _selectors: *const c_void,
@@ -447,7 +443,7 @@ unsafe extern "system" fn pkg_ok3(
     S_OK
 }
 
-unsafe extern "system" fn pkg_install_chunks(
+unsafe extern "win64" fn pkg_install_chunks(
     _id: *const c_char,
     _count: u32,
     _selectors: *const c_void,
@@ -462,7 +458,7 @@ unsafe extern "system" fn pkg_install_chunks(
     S_OK
 }
 
-unsafe extern "system" fn pkg_install_chunks_async(
+unsafe extern "win64" fn pkg_install_chunks_async(
     _id: *const c_char,
     _count: u32,
     _selectors: *const c_void,
@@ -477,7 +473,7 @@ unsafe extern "system" fn pkg_install_chunks_async(
     )
 }
 
-unsafe extern "system" fn pkg_estimate_download(
+unsafe extern "win64" fn pkg_estimate_download(
     _id: *const c_char,
     _count: u32,
     _selectors: *const c_void,
@@ -504,7 +500,7 @@ struct WriteStats {
     bytes_written: u64,
 }
 
-unsafe extern "system" fn pkg_write_stats(out: *mut WriteStats) -> i32 {
+unsafe extern "win64" fn pkg_write_stats(out: *mut WriteStats) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -519,11 +515,11 @@ unsafe extern "system" fn pkg_write_stats(out: *mut WriteStats) -> i32 {
     S_OK
 }
 
-unsafe extern "system" fn pkg_uninstall(_id: *const c_char) -> bool {
+unsafe extern "win64" fn pkg_uninstall(_id: *const c_char) -> bool {
     false
 }
 
-unsafe extern "system" fn unregister_token(token: u64) -> bool {
+unsafe extern "win64" fn unregister_token(token: u64) -> bool {
     unsafe { unregister_token_wait(token, false) }
 }
 
@@ -531,7 +527,7 @@ unsafe extern "system" fn unregister_token(token: u64) -> bool {
 // XGameStreaming: never streaming.
 // ---------------------------------------------------------------------------
 
-unsafe extern "system" fn ok0() -> i32 {
+unsafe extern "win64" fn ok0() -> i32 {
     S_OK
 }
 
@@ -548,26 +544,26 @@ static STREAM: Mutex<StreamState> = Mutex::new(StreamState {
     connections: BTreeSet::new(),
 });
 
-unsafe extern "system" fn stream_initialize() -> i32 {
+unsafe extern "win64" fn stream_initialize() -> i32 {
     STREAM.lock().unwrap().initialized = true;
     S_OK
 }
 
-unsafe extern "system" fn stream_uninitialize() {
+unsafe extern "win64" fn stream_uninitialize() {
     let mut state = STREAM.lock().unwrap();
     state.initialized = false;
     state.connections.clear();
 }
 
-unsafe extern "system" fn stream_client_count() -> u32 {
+unsafe extern "win64" fn stream_client_count() -> u32 {
     0
 }
 
-unsafe extern "system" fn stream_connection_state(_client: u64) -> u32 {
+unsafe extern "win64" fn stream_connection_state(_client: u64) -> u32 {
     0 // Disconnected
 }
 
-unsafe extern "system" fn stream_touch_enabled(_client: u64, enabled: *mut bool) -> i32 {
+unsafe extern "win64" fn stream_touch_enabled(_client: u64, enabled: *mut bool) -> i32 {
     stream_client_error(!enabled.is_null())
 }
 
@@ -581,7 +577,7 @@ fn stream_client_error(valid: bool) -> i32 {
     }
 }
 
-unsafe extern "system" fn stream_get_dimensions(
+unsafe extern "win64" fn stream_get_dimensions(
     _client: u64,
     width: *mut u32,
     height: *mut u32,
@@ -589,7 +585,7 @@ unsafe extern "system" fn stream_get_dimensions(
     stream_client_error(!width.is_null() && !height.is_null())
 }
 
-unsafe extern "system" fn stream_get_latency(
+unsafe extern "win64" fn stream_get_latency(
     _client: u64,
     input: *mut u32,
     output: *mut u32,
@@ -598,7 +594,7 @@ unsafe extern "system" fn stream_get_latency(
     stream_client_error(!input.is_null() && !output.is_null() && !stddev.is_null())
 }
 
-unsafe extern "system" fn stream_get_session(
+unsafe extern "win64" fn stream_get_session(
     _client: u64,
     size: usize,
     id: *mut c_char,
@@ -607,7 +603,7 @@ unsafe extern "system" fn stream_get_session(
     stream_client_error(size != 0 && !id.is_null())
 }
 
-unsafe extern "system" fn stream_get_display(
+unsafe extern "win64" fn stream_get_display(
     _client: u64,
     _pixels: u32,
     _widest: f32,
@@ -617,7 +613,7 @@ unsafe extern "system" fn stream_get_display(
     stream_client_error(!out.is_null())
 }
 
-unsafe extern "system" fn stream_get_clients(count: u32, out: *mut u64, used: *mut u32) -> i32 {
+unsafe extern "win64" fn stream_get_clients(count: u32, out: *mut u64, used: *mut u32) -> i32 {
     if !STREAM.lock().unwrap().initialized {
         return STREAM_NOT_INITIALIZED;
     }
@@ -630,7 +626,7 @@ unsafe extern "system" fn stream_get_clients(count: u32, out: *mut u64, used: *m
     S_OK
 }
 
-unsafe extern "system" fn stream_register_connection(
+unsafe extern "win64" fn stream_register_connection(
     _queue: *mut c_void,
     _ctx: *mut c_void,
     cb: *mut c_void,
@@ -649,7 +645,7 @@ unsafe extern "system" fn stream_register_connection(
     S_OK
 }
 
-unsafe extern "system" fn stream_register_properties(
+unsafe extern "win64" fn stream_register_properties(
     _client: u64,
     _queue: *mut c_void,
     _ctx: *mut c_void,
@@ -659,11 +655,11 @@ unsafe extern "system" fn stream_register_properties(
     stream_client_error(!cb.is_null() && !out.is_null())
 }
 
-unsafe extern "system" fn stream_unregister_connection(token: u64, _wait: bool) -> bool {
+unsafe extern "win64" fn stream_unregister_connection(token: u64, _wait: bool) -> bool {
     STREAM.lock().unwrap().connections.remove(&token)
 }
 
-unsafe extern "system" fn stream_unregister_properties(_token: u64, _wait: bool) -> bool {
+unsafe extern "win64" fn stream_unregister_properties(_token: u64, _wait: bool) -> bool {
     false
 }
 
@@ -671,15 +667,15 @@ unsafe extern "system" fn stream_unregister_properties(_token: u64, _wait: bool)
 // Small families
 // ---------------------------------------------------------------------------
 
-unsafe extern "system" fn system_handle_track(_cb: *mut c_void, _ctx: *mut c_void) -> i32 {
+unsafe extern "win64" fn system_handle_track(_cb: *mut c_void, _ctx: *mut c_void) -> i32 {
     S_OK
 }
 
-unsafe extern "system" fn system_full_bandwidth(_enable: bool) -> i32 {
+unsafe extern "win64" fn system_full_bandwidth(_enable: bool) -> i32 {
     S_OK
 }
 
-unsafe extern "system" fn error_report(hr: i32, message: *const c_char) {
+unsafe extern "win64" fn error_report(hr: i32, message: *const c_char) {
     let msg = if message.is_null() {
         String::new()
     } else {
@@ -690,11 +686,11 @@ unsafe extern "system" fn error_report(hr: i32, message: *const c_char) {
     crate::crash::log_line(&format!("XErrorReport {hr:#010x}: {msg}"));
 }
 
-unsafe extern "system" fn error_set_callback(_cb: *mut c_void, _ctx: *mut c_void) -> i32 {
+unsafe extern "win64" fn error_set_callback(_cb: *mut c_void, _ctx: *mut c_void) -> i32 {
     S_OK
 }
 
-unsafe extern "system" fn error_set_options(_debugger: u32, _event: u32) {}
+unsafe extern "win64" fn error_set_options(_debugger: u32, _event: u32) {}
 
 /// `XClosedCaptionProperties`.
 #[repr(C)]
@@ -708,7 +704,7 @@ struct CaptionProperties {
     enabled: bool,
 }
 
-unsafe extern "system" fn caption_properties(out: *mut CaptionProperties) -> i32 {
+unsafe extern "win64" fn caption_properties(out: *mut CaptionProperties) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -727,11 +723,11 @@ unsafe extern "system" fn caption_properties(out: *mut CaptionProperties) -> i32
     S_OK
 }
 
-unsafe extern "system" fn caption_set_enabled(_on: bool) -> i32 {
+unsafe extern "win64" fn caption_set_enabled(_on: bool) -> i32 {
     S_OK
 }
 
-unsafe extern "system" fn high_contrast_mode(out: *mut u32) -> i32 {
+unsafe extern "win64" fn high_contrast_mode(out: *mut u32) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -739,7 +735,7 @@ unsafe extern "system" fn high_contrast_mode(out: *mut u32) -> i32 {
     S_OK
 }
 
-unsafe extern "system" fn event_write(
+unsafe extern "win64" fn event_write(
     _user: *mut c_void,
     _scid: *const c_char,
     _session: *const c_char,
@@ -750,11 +746,11 @@ unsafe extern "system" fn event_write(
     S_OK // offline: events are dropped
 }
 
-unsafe extern "system" fn set_hint(_hint: u32) -> i32 {
+unsafe extern "win64" fn set_hint(_hint: u32) -> i32 {
     S_OK
 }
 
-unsafe extern "system" fn feature_available(_feature: u32) -> bool {
+unsafe extern "win64" fn feature_available(_feature: u32) -> bool {
     true
 }
 
@@ -771,7 +767,7 @@ struct ConnectivityHint {
 }
 
 /// Offline by design: local network access only, unmetered.
-unsafe extern "system" fn connectivity_hint(out: *mut ConnectivityHint) -> i32 {
+unsafe extern "win64" fn connectivity_hint(out: *mut ConnectivityHint) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -792,7 +788,7 @@ unsafe extern "system" fn connectivity_hint(out: *mut ConnectivityHint) -> i32 {
 
 const PREFERRED_UDP_PORT: u16 = 3074;
 
-unsafe extern "system" fn preferred_udp_port(out: *mut u16) -> i32 {
+unsafe extern "win64" fn preferred_udp_port(out: *mut u16) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -800,14 +796,14 @@ unsafe extern "system" fn preferred_udp_port(out: *mut u16) -> i32 {
     S_OK
 }
 
-unsafe extern "system" fn preferred_udp_port_async(block: *mut c_void) -> i32 {
+unsafe extern "win64" fn preferred_udp_port_async(block: *mut c_void) -> i32 {
     if block.is_null() {
         return E_INVALIDARG;
     }
     complete(block, S_OK, PREFERRED_UDP_PORT.to_le_bytes().to_vec())
 }
 
-unsafe extern "system" fn preferred_udp_port_result(block: *mut c_void, out: *mut u16) -> i32 {
+unsafe extern "win64" fn preferred_udp_port_result(block: *mut c_void, out: *mut u16) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -824,7 +820,7 @@ unsafe extern "system" fn preferred_udp_port_result(block: *mut c_void, out: *mu
     S_OK
 }
 
-unsafe extern "system" fn app_capture_take_screenshot(
+unsafe extern "win64" fn app_capture_take_screenshot(
     _user: *mut c_void,
     _out_result: *mut c_void,
 ) -> i32 {
@@ -1101,7 +1097,7 @@ const SPEECH_SYNTH_HANDLE: usize = 0x5350_4545;
 const SPEECH_STREAM_HANDLE: usize = 0x5354_524D;
 const DISPLAY_DEFERRAL_HANDLE: usize = 0x4449_5350;
 
-unsafe extern "system" fn speech_synth_create(out: *mut *mut c_void) -> i32 {
+unsafe extern "win64" fn speech_synth_create(out: *mut *mut c_void) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -1109,29 +1105,29 @@ unsafe extern "system" fn speech_synth_create(out: *mut *mut c_void) -> i32 {
     S_OK
 }
 
-unsafe extern "system" fn speech_synth_close(_handle: *mut c_void) -> i32 {
+unsafe extern "win64" fn speech_synth_close(_handle: *mut c_void) -> i32 {
     S_OK
 }
 
-unsafe extern "system" fn speech_synth_set_default_voice(_handle: *mut c_void) -> i32 {
+unsafe extern "win64" fn speech_synth_set_default_voice(_handle: *mut c_void) -> i32 {
     S_OK
 }
 
-unsafe extern "system" fn speech_synth_set_custom_voice(
+unsafe extern "win64" fn speech_synth_set_custom_voice(
     _handle: *mut c_void,
     _voice_id: *const c_char,
 ) -> i32 {
     S_OK
 }
 
-unsafe extern "system" fn speech_synth_enumerate_voices(
+unsafe extern "win64" fn speech_synth_enumerate_voices(
     _context: *mut c_void,
     _callback: *mut c_void,
 ) -> i32 {
     S_OK
 }
 
-unsafe extern "system" fn speech_synth_create_stream(
+unsafe extern "win64" fn speech_synth_create_stream(
     _handle: *mut c_void,
     _text: *const c_char,
     out: *mut *mut c_void,
@@ -1143,11 +1139,11 @@ unsafe extern "system" fn speech_synth_create_stream(
     S_OK
 }
 
-unsafe extern "system" fn speech_synth_close_stream(_stream: *mut c_void) -> i32 {
+unsafe extern "win64" fn speech_synth_close_stream(_stream: *mut c_void) -> i32 {
     S_OK
 }
 
-unsafe extern "system" fn speech_synth_get_stream_size(
+unsafe extern "win64" fn speech_synth_get_stream_size(
     _stream: *mut c_void,
     out_size: *mut usize,
 ) -> i32 {
@@ -1158,7 +1154,7 @@ unsafe extern "system" fn speech_synth_get_stream_size(
     S_OK
 }
 
-unsafe extern "system" fn speech_synth_get_stream_data(
+unsafe extern "win64" fn speech_synth_get_stream_data(
     _stream: *mut c_void,
     buffer_size: usize,
     buffer: *mut u8,
@@ -1176,11 +1172,11 @@ unsafe extern "system" fn speech_synth_get_stream_data(
     S_OK
 }
 
-unsafe extern "system" fn speech_to_text_set_hint(_hint: u32) -> i32 {
+unsafe extern "win64" fn speech_to_text_set_hint(_hint: u32) -> i32 {
     S_OK
 }
 
-unsafe extern "system" fn speech_to_text_send_string(
+unsafe extern "win64" fn speech_to_text_send_string(
     _speaker: *const c_char,
     _content: *const c_char,
     _kind: u32,
@@ -1188,7 +1184,7 @@ unsafe extern "system" fn speech_to_text_send_string(
     S_OK
 }
 
-unsafe extern "system" fn speech_to_text_begin_hypothesis(
+unsafe extern "win64" fn speech_to_text_begin_hypothesis(
     _speaker: *const c_char,
     _content: *const c_char,
     _kind: u32,
@@ -1200,7 +1196,7 @@ unsafe extern "system" fn speech_to_text_begin_hypothesis(
     S_OK
 }
 
-unsafe extern "system" fn speech_to_text_noop_hypothesis(_id: u32) -> i32 {
+unsafe extern "win64" fn speech_to_text_noop_hypothesis(_id: u32) -> i32 {
     S_OK
 }
 
@@ -1225,7 +1221,7 @@ pub fn query_console_mode_reg_value(value_name: &str) -> Option<u32> {
     }
 }
 
-unsafe extern "system" fn display_acquire_timeout_deferral(out: *mut *mut c_void) -> i32 {
+unsafe extern "win64" fn display_acquire_timeout_deferral(out: *mut *mut c_void) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -1234,19 +1230,19 @@ unsafe extern "system" fn display_acquire_timeout_deferral(out: *mut *mut c_void
     S_OK
 }
 
-unsafe extern "system" fn display_close_timeout_deferral(_handle: *mut c_void) {
+unsafe extern "win64" fn display_close_timeout_deferral(_handle: *mut c_void) {
     let _ = TITLE_SLEEP_HOLD.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
         Some(v.saturating_sub(1))
     });
 }
 
-unsafe extern "system" fn display_try_enable_hdr(_min_tone_map: u32, out_info: *mut c_void) -> u32 {
+unsafe extern "win64" fn display_try_enable_hdr(_min_tone_map: u32, out_info: *mut c_void) -> u32 {
     // 0 = XDisplayHdrModeResult::Unknown / SDR fallback
     let _ = out_info;
     0
 }
 
-unsafe extern "system" fn pkg_get_identifier(
+unsafe extern "win64" fn pkg_get_identifier(
     _mount: *mut c_void,
     buf_size: usize,
     buf: *mut c_char,
@@ -1263,7 +1259,7 @@ unsafe extern "system" fn pkg_get_identifier(
     S_OK
 }
 
-unsafe extern "system" fn pkg_get_package_kind(
+unsafe extern "win64" fn pkg_get_package_kind(
     _package_id: *const c_char,
     out_kind: *mut u32,
 ) -> i32 {
@@ -1275,25 +1271,25 @@ unsafe extern "system" fn pkg_get_package_kind(
     S_OK
 }
 
-unsafe extern "system" fn launch_uri_offline(_user: *mut c_void, _uri: *const c_char) -> i32 {
+unsafe extern "win64" fn launch_uri_offline(_user: *mut c_void, _uri: *const c_char) -> i32 {
     // Offline posture: succeed silently without opening external URIs.
     S_OK
 }
 
 const E_NETWORK_UNREACHABLE: i32 = 0x8007_04cf_u32 as i32;
 
-unsafe extern "system" fn accept_pending_invite(invite_uri: *const c_char) -> i32 {
+unsafe extern "win64" fn accept_pending_invite(invite_uri: *const c_char) -> i32 {
     if invite_uri.is_null() {
         return E_INVALIDARG;
     }
     S_OK
 }
 
-unsafe extern "system" fn stream_no_client() -> i32 {
+unsafe extern "win64" fn stream_no_client() -> i32 {
     stream_client_error(true)
 }
 
-unsafe extern "system" fn stream_require_init_ok() -> i32 {
+unsafe extern "win64" fn stream_require_init_ok() -> i32 {
     if !STREAM.lock().unwrap().initialized {
         STREAM_NOT_INITIALIZED
     } else {
@@ -1301,7 +1297,7 @@ unsafe extern "system" fn stream_require_init_ok() -> i32 {
     }
 }
 
-unsafe extern "system" fn stream_gamepad_physicality(
+unsafe extern "win64" fn stream_gamepad_physicality(
     _reading: *mut c_void,
     out_physicality: *mut u32,
 ) -> i32 {
@@ -1312,15 +1308,15 @@ unsafe extern "system" fn stream_gamepad_physicality(
     S_OK
 }
 
-unsafe extern "system" fn returns_zero_usize() -> usize {
+unsafe extern "win64" fn returns_zero_usize() -> usize {
     0
 }
 
-unsafe extern "system" fn ui_complete_ok_async(block: *mut c_void) -> i32 {
+unsafe extern "win64" fn ui_complete_ok_async(block: *mut c_void) -> i32 {
     complete(block, S_OK, Vec::new())
 }
 
-unsafe extern "system" fn ui_player_picker_count(block: *mut c_void, out_count: *mut u32) -> i32 {
+unsafe extern "win64" fn ui_player_picker_count(block: *mut c_void, out_count: *mut u32) -> i32 {
     if out_count.is_null() {
         return E_INVALIDARG;
     }
@@ -1328,7 +1324,7 @@ unsafe extern "system" fn ui_player_picker_count(block: *mut c_void, out_count: 
     unsafe { status_result(block) }
 }
 
-unsafe extern "system" fn ui_player_picker_result(
+unsafe extern "win64" fn ui_player_picker_result(
     block: *mut c_void,
     _result_players_count: u32,
     _result_players: *mut u64,
@@ -1340,11 +1336,11 @@ unsafe extern "system" fn ui_player_picker_result(
     unsafe { status_result(block) }
 }
 
-unsafe extern "system" fn ui_web_auth_async(block: *mut c_void) -> i32 {
+unsafe extern "win64" fn ui_web_auth_async(block: *mut c_void) -> i32 {
     complete(block, E_GAMEUSER_FAILED_TO_GET_TOKEN, Vec::new())
 }
 
-unsafe extern "system" fn ui_text_entry_open(
+unsafe extern "win64" fn ui_text_entry_open(
     _options: *const c_void,
     _max_len: u32,
     _initial_text: *const c_char,
@@ -1358,7 +1354,7 @@ unsafe extern "system" fn ui_text_entry_open(
     S_OK
 }
 
-unsafe extern "system" fn ui_text_entry_get_state(
+unsafe extern "win64" fn ui_text_entry_get_state(
     handle: *mut c_void,
     out_change_type: *mut u32,
     out_cursor_idx: *mut u32,
@@ -1388,7 +1384,7 @@ unsafe extern "system" fn ui_text_entry_get_state(
     S_OK
 }
 
-unsafe extern "system" fn ui_text_entry_get_extents(
+unsafe extern "win64" fn ui_text_entry_get_extents(
     handle: *mut c_void,
     out_extents: *mut [f32; 4],
 ) -> i32 {
@@ -1399,7 +1395,7 @@ unsafe extern "system" fn ui_text_entry_get_extents(
     S_OK
 }
 
-unsafe extern "system" fn net_query_config(_setting: u32, out_value: *mut u64) -> i32 {
+unsafe extern "win64" fn net_query_config(_setting: u32, out_value: *mut u64) -> i32 {
     if out_value.is_null() {
         return E_INVALIDARG;
     }
@@ -1407,18 +1403,18 @@ unsafe extern "system" fn net_query_config(_setting: u32, out_value: *mut u64) -
     S_OK
 }
 
-unsafe extern "system" fn net_security_info_async(_url: *const c_void, block: *mut c_void) -> i32 {
+unsafe extern "win64" fn net_security_info_async(_url: *const c_void, block: *mut c_void) -> i32 {
     complete(block, E_NETWORK_UNREACHABLE, Vec::new())
 }
 
-unsafe extern "system" fn net_query_statistics(_stat_type: u32, out_buf: *mut c_void) -> i32 {
+unsafe extern "win64" fn net_query_statistics(_stat_type: u32, out_buf: *mut c_void) -> i32 {
     if out_buf.is_null() {
         return E_INVALIDARG;
     }
     S_OK
 }
 
-unsafe extern "system" fn pls_mount_for_package(
+unsafe extern "win64" fn pls_mount_for_package(
     _pkg_id: *const c_char,
     out_mount: *mut *mut c_void,
 ) -> i32 {
@@ -1429,11 +1425,11 @@ unsafe extern "system" fn pls_mount_for_package(
     S_OK
 }
 
-unsafe extern "system" fn system_is_handle_valid(handle: *mut c_void) -> bool {
+unsafe extern "win64" fn system_is_handle_valid(handle: *mut c_void) -> bool {
     !handle.is_null() && (handle as isize) != -1
 }
 
-unsafe extern "system" fn user_is_store_user(user: *mut c_void) -> bool {
+unsafe extern "win64" fn user_is_store_user(user: *mut c_void) -> bool {
     user_index(user).is_some()
 }
 
@@ -1473,7 +1469,7 @@ mod tests {
 
     #[test]
     fn offline_streaming_reports_lifecycle_and_client_errors() {
-        unsafe extern "system" fn connected(_context: *mut c_void, _client: u64, _state: u32) {}
+        unsafe extern "win64" fn connected(_context: *mut c_void, _client: u64, _state: u32) {}
         let p = std::ptr::null_mut::<c_void>();
         unsafe {
             stream_uninitialize();

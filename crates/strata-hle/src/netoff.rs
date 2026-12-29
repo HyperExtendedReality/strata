@@ -82,13 +82,13 @@ unsafe fn set_wsa_error(code: i32) {
     let addr = crate::loader::host_export("ws2_32.dll", "WSASetLastError");
     if addr != 0 {
         unsafe {
-            let f: unsafe extern "system" fn(i32) = std::mem::transmute(addr);
+            let f: unsafe extern "win64" fn(i32) = std::mem::transmute(addr);
             f(code);
         }
     }
 }
 
-unsafe extern "system" fn netoff_winhttp_connect(
+unsafe extern "win64" fn netoff_winhttp_connect(
     _session: *mut c_void,
     _server: *const u16,
     _port: u16,
@@ -99,7 +99,7 @@ unsafe extern "system" fn netoff_winhttp_connect(
     std::ptr::null_mut()
 }
 
-unsafe extern "system" fn netoff_winhttp_send_request(
+unsafe extern "win64" fn netoff_winhttp_send_request(
     _req: *mut c_void,
     _headers: *const u16,
     _hlen: u32,
@@ -113,7 +113,7 @@ unsafe extern "system" fn netoff_winhttp_send_request(
     0
 }
 
-unsafe extern "system" fn netoff_inet_connect(
+unsafe extern "win64" fn netoff_inet_connect(
     _h: *mut c_void,
     _server: *const c_void,
     _port: u16,
@@ -128,7 +128,7 @@ unsafe extern "system" fn netoff_inet_connect(
     std::ptr::null_mut()
 }
 
-unsafe extern "system" fn netoff_inet_open_url(
+unsafe extern "win64" fn netoff_inet_open_url(
     _h: *mut c_void,
     _url: *const c_void,
     _headers: *const c_void,
@@ -141,7 +141,7 @@ unsafe extern "system" fn netoff_inet_open_url(
     std::ptr::null_mut()
 }
 
-unsafe extern "system" fn netoff_inet_send_request(
+unsafe extern "win64" fn netoff_inet_send_request(
     _req: *mut c_void,
     _a: *const c_void,
     _b: usize,
@@ -153,11 +153,11 @@ unsafe extern "system" fn netoff_inet_send_request(
     0
 }
 
-unsafe extern "system" fn netoff_connect(s: usize, name: *const u8, len: i32) -> i32 {
+unsafe extern "win64" fn netoff_connect(s: usize, name: *const u8, len: i32) -> i32 {
     if unsafe { is_loopback_sockaddr(name, len) } {
         let orig = crate::loader::host_export("ws2_32.dll", "connect");
         if orig != 0 {
-            let f: unsafe extern "system" fn(usize, *const u8, i32) -> i32 =
+            let f: unsafe extern "win64" fn(usize, *const u8, i32) -> i32 =
                 unsafe { std::mem::transmute(orig) };
             return unsafe { f(s, name, len) };
         }
@@ -169,11 +169,11 @@ unsafe extern "system" fn netoff_connect(s: usize, name: *const u8, len: i32) ->
 
 // Only permit binding loopback interfaces. A wildcard bind would expose the
 // process to remote peers even if outgoing connections were filtered.
-unsafe extern "system" fn netoff_bind(s: usize, name: *const u8, len: i32) -> i32 {
+unsafe extern "win64" fn netoff_bind(s: usize, name: *const u8, len: i32) -> i32 {
     if unsafe { is_loopback_sockaddr(name, len) } {
         let addr = crate::loader::host_export("ws2_32.dll", "bind");
         if addr != 0 {
-            let f: unsafe extern "system" fn(usize, *const u8, i32) -> i32 =
+            let f: unsafe extern "win64" fn(usize, *const u8, i32) -> i32 =
                 unsafe { std::mem::transmute(addr) };
             return unsafe { f(s, name, len) };
         }
@@ -188,18 +188,18 @@ unsafe fn peer_is_loopback(s: usize) -> bool {
     if addr == 0 {
         return false;
     }
-    let f: unsafe extern "system" fn(usize, *mut u8, *mut i32) -> i32 =
+    let f: unsafe extern "win64" fn(usize, *mut u8, *mut i32) -> i32 =
         unsafe { std::mem::transmute(addr) };
     let mut peer = [0u8; 128];
     let mut len = peer.len() as i32;
     unsafe { f(s, peer.as_mut_ptr(), &mut len) == 0 && is_loopback_sockaddr(peer.as_ptr(), len) }
 }
 
-unsafe extern "system" fn netoff_send(s: usize, buf: *const u8, len: i32, flags: i32) -> i32 {
+unsafe extern "win64" fn netoff_send(s: usize, buf: *const u8, len: i32, flags: i32) -> i32 {
     if unsafe { peer_is_loopback(s) } {
         let addr = crate::loader::host_export("ws2_32.dll", "send");
         if addr != 0 {
-            let f: unsafe extern "system" fn(usize, *const u8, i32, i32) -> i32 =
+            let f: unsafe extern "win64" fn(usize, *const u8, i32, i32) -> i32 =
                 unsafe { std::mem::transmute(addr) };
             return unsafe { f(s, buf, len, flags) };
         }
@@ -209,7 +209,7 @@ unsafe extern "system" fn netoff_send(s: usize, buf: *const u8, len: i32, flags:
     -1
 }
 
-unsafe extern "system" fn netoff_sendto(
+unsafe extern "win64" fn netoff_sendto(
     s: usize,
     buf: *const u8,
     len: i32,
@@ -222,7 +222,7 @@ unsafe extern "system" fn netoff_sendto(
     {
         let orig = crate::loader::host_export("ws2_32.dll", "sendto");
         if orig != 0 {
-            let f: unsafe extern "system" fn(usize, *const u8, i32, i32, *const u8, i32) -> i32 =
+            let f: unsafe extern "win64" fn(usize, *const u8, i32, i32, *const u8, i32) -> i32 =
                 unsafe { std::mem::transmute(orig) };
             return unsafe { f(s, buf, len, flags, to, tolen) };
         }
@@ -232,7 +232,7 @@ unsafe extern "system" fn netoff_sendto(
     -1
 }
 
-unsafe extern "system" fn netoff_wsa_connect(
+unsafe extern "win64" fn netoff_wsa_connect(
     s: usize,
     name: *const u8,
     len: i32,
@@ -245,7 +245,7 @@ unsafe extern "system" fn netoff_wsa_connect(
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe extern "system" fn netoff_wsa_send_to(
+unsafe extern "win64" fn netoff_wsa_send_to(
     _s: usize,
     _bufs: *const c_void,
     _n: u32,
@@ -261,13 +261,13 @@ unsafe extern "system" fn netoff_wsa_send_to(
     -1
 }
 
-unsafe extern "system" fn netoff_gethostbyname(_name: *const c_char) -> *mut c_void {
+unsafe extern "win64" fn netoff_gethostbyname(_name: *const c_char) -> *mut c_void {
     note_blocked();
     unsafe { set_wsa_error(WSAHOST_NOT_FOUND) };
     std::ptr::null_mut()
 }
 
-unsafe extern "system" fn netoff_getaddrinfo(
+unsafe extern "win64" fn netoff_getaddrinfo(
     node: *const c_char,
     service: *const c_char,
     hints: *const c_void,
@@ -281,7 +281,7 @@ unsafe extern "system" fn netoff_getaddrinfo(
     if is_local_name(name) {
         let orig = crate::loader::host_export("ws2_32.dll", "getaddrinfo");
         if orig != 0 {
-            let f: unsafe extern "system" fn(
+            let f: unsafe extern "win64" fn(
                 *const c_char,
                 *const c_char,
                 *const c_void,
@@ -297,7 +297,7 @@ unsafe extern "system" fn netoff_getaddrinfo(
     WSAHOST_NOT_FOUND
 }
 
-unsafe extern "system" fn netoff_getaddrinfo_w(
+unsafe extern "win64" fn netoff_getaddrinfo_w(
     node: *const u16,
     service: *const u16,
     hints: *const c_void,
@@ -315,7 +315,7 @@ unsafe extern "system" fn netoff_getaddrinfo_w(
     if is_local_name(&name) {
         let orig = crate::loader::host_export("ws2_32.dll", "GetAddrInfoW");
         if orig != 0 {
-            let f: unsafe extern "system" fn(
+            let f: unsafe extern "win64" fn(
                 *const u16,
                 *const u16,
                 *const c_void,
@@ -332,7 +332,7 @@ unsafe extern "system" fn netoff_getaddrinfo_w(
 }
 
 #[allow(clippy::too_many_arguments)]
-unsafe extern "system" fn netoff_getaddrinfo_ex(
+unsafe extern "win64" fn netoff_getaddrinfo_ex(
     _n: *const u16,
     _s: *const u16,
     _ns: u32,
@@ -528,15 +528,15 @@ mod tests {
     fn offline_sockets_use_host_errors_and_block_remote_destinations() {
         OFFLINE_HERE.with(|v| v.set(Some(true)));
         unsafe {
-            let startup: unsafe extern "system" fn(u16, *mut u8) -> i32 =
+            let startup: unsafe extern "win64" fn(u16, *mut u8) -> i32 =
                 std::mem::transmute(resolve("ws2_32.dll", "WSAStartup").unwrap());
-            let socket: unsafe extern "system" fn(i32, i32, i32) -> usize =
+            let socket: unsafe extern "win64" fn(i32, i32, i32) -> usize =
                 std::mem::transmute(resolve("ws2_32.dll", "socket").unwrap());
-            let close: unsafe extern "system" fn(usize) -> i32 =
+            let close: unsafe extern "win64" fn(usize) -> i32 =
                 std::mem::transmute(resolve("ws2_32.dll", "closesocket").unwrap());
-            let get_error: unsafe extern "system" fn() -> i32 =
+            let get_error: unsafe extern "win64" fn() -> i32 =
                 std::mem::transmute(resolve("ws2_32.dll", "WSAGetLastError").unwrap());
-            let cleanup: unsafe extern "system" fn() -> i32 =
+            let cleanup: unsafe extern "win64" fn() -> i32 =
                 std::mem::transmute(resolve("ws2_32.dll", "WSACleanup").unwrap());
             let mut data = [0u64; 64];
             assert_eq!(startup(0x0202, data.as_mut_ptr().cast()), 0);

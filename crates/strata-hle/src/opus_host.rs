@@ -241,10 +241,10 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-type MfStartup = unsafe extern "system" fn(u32, u32) -> i32;
-type MfCreateMediaType = unsafe extern "system" fn(*mut *mut c_void) -> i32;
-type MfCreateSample = unsafe extern "system" fn(*mut *mut c_void) -> i32;
-type MfCreateMemoryBuffer = unsafe extern "system" fn(u32, *mut *mut c_void) -> i32;
+type MfStartup = unsafe extern "win64" fn(u32, u32) -> i32;
+type MfCreateMediaType = unsafe extern "win64" fn(*mut *mut c_void) -> i32;
+type MfCreateSample = unsafe extern "win64" fn(*mut *mut c_void) -> i32;
+type MfCreateMemoryBuffer = unsafe extern "win64" fn(u32, *mut *mut c_void) -> i32;
 
 struct MfApi {
     create_media_type: MfCreateMediaType,
@@ -287,7 +287,7 @@ macro_rules! com {
     ($obj:expr, $slot:expr, fn($($t:ty),*) -> $r:ty $(, $a:expr)*) => {{
         let obj: *mut c_void = $obj;
         let vt = *(obj as *const *const usize);
-        let f: unsafe extern "system" fn(*mut c_void $(, $t)*) -> $r =
+        let f: unsafe extern "win64" fn(*mut c_void $(, $t)*) -> $r =
             std::mem::transmute(*vt.add($slot));
         f(obj $(, $a)*)
     }};
@@ -399,7 +399,7 @@ impl MfOpusBackend {
     /// Fallback when the class is not registered: `DllGetClassObject`.
     unsafe fn from_dll() -> Option<*mut c_void> {
         type GetClassObject =
-            unsafe extern "system" fn(*const Guid, *const Guid, *mut *mut c_void) -> i32;
+            unsafe extern "win64" fn(*const Guid, *const Guid, *mut *mut c_void) -> i32;
         unsafe {
             let m = LoadLibraryW(wide("MSOpusDecoder.dll").as_ptr());
             if m.is_null() {

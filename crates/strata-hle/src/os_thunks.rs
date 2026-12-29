@@ -37,7 +37,7 @@ fn lifecycle() -> &'static Mutex<LifecycleManager> {
 // Extended GDK Flat Exports (XUser, XGameSave, XStore, XPackage, XAsync, PLM)
 // ============================================================================
 
-unsafe extern "system" fn xuser_get_gamertag(
+unsafe extern "win64" fn xuser_get_gamertag(
     _user: *mut c_void,
     _component: u32,
     size: usize,
@@ -55,7 +55,7 @@ unsafe extern "system" fn xuser_get_gamertag(
     S_OK
 }
 
-unsafe extern "system" fn xuser_get_state(_user: *mut c_void, state: *mut u32) -> i32 {
+unsafe extern "win64" fn xuser_get_state(_user: *mut c_void, state: *mut u32) -> i32 {
     if state.is_null() {
         return E_INVALIDARG;
     }
@@ -64,7 +64,7 @@ unsafe extern "system" fn xuser_get_state(_user: *mut c_void, state: *mut u32) -
     S_OK
 }
 
-unsafe extern "system" fn xuser_check_privilege(
+unsafe extern "win64" fn xuser_check_privilege(
     _user: *mut c_void,
     _options: u32,
     _privilege: u32,
@@ -80,9 +80,9 @@ unsafe extern "system" fn xuser_check_privilege(
     S_OK
 }
 
-unsafe extern "system" fn xuser_close_handle(_user: *mut c_void) {}
+unsafe extern "win64" fn xuser_close_handle(_user: *mut c_void) {}
 
-unsafe extern "system" fn xuser_register_change(
+unsafe extern "win64" fn xuser_register_change(
     _queue: *mut c_void,
     _ctx: *mut c_void,
     _cb: *mut c_void,
@@ -94,13 +94,13 @@ unsafe extern "system" fn xuser_register_change(
     S_OK
 }
 
-unsafe extern "system" fn xuser_unregister_change(_token: u64, _wait: bool) -> bool {
+unsafe extern "win64" fn xuser_unregister_change(_token: u64, _wait: bool) -> bool {
     true
 }
 
-unsafe extern "system" fn xgame_save_close(_handle: *mut c_void) {}
+unsafe extern "win64" fn xgame_save_close(_handle: *mut c_void) {}
 
-unsafe extern "system" fn xgame_save_create_container(
+unsafe extern "win64" fn xgame_save_create_container(
     _provider: *mut c_void,
     _name: *const c_char,
     out: *mut *mut c_void,
@@ -112,7 +112,7 @@ unsafe extern "system" fn xgame_save_create_container(
     S_OK
 }
 
-unsafe extern "system" fn xgame_save_create_update(
+unsafe extern "win64" fn xgame_save_create_update(
     _container: *mut c_void,
     _display_name: *const c_char,
     out: *mut *mut c_void,
@@ -124,7 +124,7 @@ unsafe extern "system" fn xgame_save_create_update(
     S_OK
 }
 
-unsafe extern "system" fn xgame_save_submit_blob_write(
+unsafe extern "win64" fn xgame_save_submit_blob_write(
     _update: *mut c_void,
     _name: *const c_char,
     _data: *const u8,
@@ -133,18 +133,18 @@ unsafe extern "system" fn xgame_save_submit_blob_write(
     S_OK
 }
 
-unsafe extern "system" fn xgame_save_submit_blob_delete(
+unsafe extern "win64" fn xgame_save_submit_blob_delete(
     _update: *mut c_void,
     _name: *const c_char,
 ) -> i32 {
     S_OK
 }
 
-unsafe extern "system" fn xgame_save_submit_update(_update: *mut c_void) -> i32 {
+unsafe extern "win64" fn xgame_save_submit_update(_update: *mut c_void) -> i32 {
     S_OK
 }
 
-unsafe extern "system" fn xgame_save_enumerate(
+unsafe extern "win64" fn xgame_save_enumerate(
     _provider_or_container: *mut c_void,
     _prefix: *const c_char,
     _ctx: *mut c_void,
@@ -153,23 +153,23 @@ unsafe extern "system" fn xgame_save_enumerate(
     S_OK
 }
 
-unsafe extern "system" fn xstore_close_context(_ctx: *mut c_void) {}
+unsafe extern "win64" fn xstore_close_context(_ctx: *mut c_void) {}
 
-unsafe extern "system" fn xstore_query_license_async(
+unsafe extern "win64" fn xstore_query_license_async(
     _ctx: *mut c_void,
     _async_block: *mut c_void,
 ) -> i32 {
     STORE_OFFLINE
 }
 
-unsafe extern "system" fn xstore_query_license_result(
+unsafe extern "win64" fn xstore_query_license_result(
     _async_block: *mut c_void,
     _license_out: *mut u8,
 ) -> i32 {
     STORE_OFFLINE
 }
 
-unsafe extern "system" fn xpackage_mount_async(
+unsafe extern "win64" fn xpackage_mount_async(
     _pkg_id: *const c_char,
     async_block: *mut c_void,
 ) -> i32 {
@@ -178,7 +178,7 @@ unsafe extern "system" fn xpackage_mount_async(
     S_OK
 }
 
-unsafe extern "system" fn xpackage_mount_result(
+unsafe extern "win64" fn xpackage_mount_result(
     _async_block: *mut c_void,
     mount_out: *mut *mut c_void,
 ) -> i32 {
@@ -188,7 +188,7 @@ unsafe extern "system" fn xpackage_mount_result(
     S_OK
 }
 
-unsafe extern "system" fn xpackage_get_mount_path_size(
+unsafe extern "win64" fn xpackage_get_mount_path_size(
     _mount: *mut c_void,
     size_out: *mut usize,
 ) -> i32 {
@@ -198,7 +198,7 @@ unsafe extern "system" fn xpackage_get_mount_path_size(
     S_OK
 }
 
-unsafe extern "system" fn xpackage_get_mount_path(
+unsafe extern "win64" fn xpackage_get_mount_path(
     _mount: *mut c_void,
     size: usize,
     buf: *mut u8,
@@ -211,13 +211,13 @@ unsafe extern "system" fn xpackage_get_mount_path(
     S_OK
 }
 
-unsafe extern "system" fn xpackage_close_mount(_mount: *mut c_void) {}
+unsafe extern "win64" fn xpackage_close_mount(_mount: *mut c_void) {}
 
-unsafe extern "system" fn xpackage_is_chunk_installed(_chunk_id: u32) -> bool {
+unsafe extern "win64" fn xpackage_is_chunk_installed(_chunk_id: u32) -> bool {
     true
 }
 
-unsafe extern "system" fn xasync_get_result_size(
+unsafe extern "win64" fn xasync_get_result_size(
     _async_block: *mut c_void,
     size_out: *mut usize,
 ) -> i32 {
@@ -227,15 +227,15 @@ unsafe extern "system" fn xasync_get_result_size(
     S_OK
 }
 
-unsafe extern "system" fn xasync_cancel(_async_block: *mut c_void) {}
+unsafe extern "win64" fn xasync_cancel(_async_block: *mut c_void) {}
 
-unsafe extern "system" fn xtask_queue_close_handle(_queue: *mut c_void) {}
+unsafe extern "win64" fn xtask_queue_close_handle(_queue: *mut c_void) {}
 
-unsafe extern "system" fn xtask_queue_submit_callback(
+unsafe extern "win64" fn xtask_queue_submit_callback(
     queue: *mut c_void,
     port: u32,
     ctx: *mut c_void,
-    cb: Option<unsafe extern "system" fn(*mut c_void, bool)>,
+    cb: Option<unsafe extern "win64" fn(*mut c_void, bool)>,
 ) -> i32 {
     let _ = (queue, port);
     if let Some(f) = cb {
@@ -244,7 +244,7 @@ unsafe extern "system" fn xtask_queue_submit_callback(
     S_OK
 }
 
-unsafe extern "system" fn xgame_get_title_id(title_id: *mut u32) -> i32 {
+unsafe extern "win64" fn xgame_get_title_id(title_id: *mut u32) -> i32 {
     if title_id.is_null() {
         return E_INVALIDARG;
     }
@@ -253,7 +253,7 @@ unsafe extern "system" fn xgame_get_title_id(title_id: *mut u32) -> i32 {
 }
 
 /// PSM app-state (`quiesced`) or constrained-change (`constrained`) callback.
-pub type PsmRoutine = unsafe extern "system" fn(flag: u8, context: *mut c_void);
+pub type PsmRoutine = unsafe extern "win64" fn(flag: u8, context: *mut c_void);
 
 type PsmRegistration = (usize, PsmRoutine, usize);
 
@@ -405,7 +405,7 @@ pub fn notify_app_shutdown() {
     notify_app_state_change(true);
 }
 
-unsafe extern "system" fn plm_register_app_state(
+unsafe extern "win64" fn plm_register_app_state(
     cb: Option<PsmRoutine>,
     ctx: *mut c_void,
     handle_out: *mut *mut c_void,
@@ -413,11 +413,11 @@ unsafe extern "system" fn plm_register_app_state(
     APP_STATE_NOTIFICATIONS.register(cb, ctx, handle_out)
 }
 
-unsafe extern "system" fn plm_unregister_app_state(handle: *mut c_void) {
+unsafe extern "win64" fn plm_unregister_app_state(handle: *mut c_void) {
     APP_STATE_NOTIFICATIONS.unregister(handle);
 }
 
-unsafe extern "system" fn plm_register_app_constrained(
+unsafe extern "win64" fn plm_register_app_constrained(
     cb: Option<PsmRoutine>,
     ctx: *mut c_void,
     handle_out: *mut *mut c_void,
@@ -425,11 +425,11 @@ unsafe extern "system" fn plm_register_app_constrained(
     APP_CONSTRAINED_NOTIFICATIONS.register(cb, ctx, handle_out)
 }
 
-unsafe extern "system" fn plm_unregister_app_constrained(handle: *mut c_void) {
+unsafe extern "win64" fn plm_unregister_app_constrained(handle: *mut c_void) {
     APP_CONSTRAINED_NOTIFICATIONS.unregister(handle);
 }
 
-unsafe extern "system" fn xspeech_create(out: *mut *mut c_void) -> i32 {
+unsafe extern "win64" fn xspeech_create(out: *mut *mut c_void) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -437,7 +437,7 @@ unsafe extern "system" fn xspeech_create(out: *mut *mut c_void) -> i32 {
     S_OK
 }
 
-unsafe extern "system" fn xspeech_close(_handle: *mut c_void) -> i32 {
+unsafe extern "win64" fn xspeech_close(_handle: *mut c_void) -> i32 {
     S_OK
 }
 
@@ -445,7 +445,7 @@ unsafe extern "system" fn xspeech_close(_handle: *mut c_void) -> i32 {
 // Offline/Sandboxed Networking (ws2_32.dll, winhttp.dll, wininet.dll)
 // ============================================================================
 
-unsafe extern "system" fn wsa_startup(version: u16, data: *mut u8) -> i32 {
+unsafe extern "win64" fn wsa_startup(version: u16, data: *mut u8) -> i32 {
     if !data.is_null() {
         unsafe {
             std::ptr::write_bytes(data, 0, 408);
@@ -457,33 +457,33 @@ unsafe extern "system" fn wsa_startup(version: u16, data: *mut u8) -> i32 {
     0
 }
 
-unsafe extern "system" fn wsa_cleanup() -> i32 {
+unsafe extern "win64" fn wsa_cleanup() -> i32 {
     0
 }
 
-unsafe extern "system" fn wsa_get_last_error() -> i32 {
+unsafe extern "win64" fn wsa_get_last_error() -> i32 {
     LAST_WSA_ERROR.get()
 }
 
-unsafe extern "system" fn wsa_set_last_error(err: i32) {
+unsafe extern "win64" fn wsa_set_last_error(err: i32) {
     LAST_WSA_ERROR.set(err);
 }
 
-unsafe extern "system" fn wsa_socket(_af: i32, _ty: i32, _proto: i32) -> usize {
+unsafe extern "win64" fn wsa_socket(_af: i32, _ty: i32, _proto: i32) -> usize {
     LAST_WSA_ERROR.set(0);
     NEXT_HANDLE.fetch_add(1, Ordering::Relaxed) as usize
 }
 
-unsafe extern "system" fn wsa_closesocket(_s: usize) -> i32 {
+unsafe extern "win64" fn wsa_closesocket(_s: usize) -> i32 {
     0
 }
 
-unsafe extern "system" fn wsa_connect(_s: usize, _addr: *const c_void, _len: i32) -> i32 {
+unsafe extern "win64" fn wsa_connect(_s: usize, _addr: *const c_void, _len: i32) -> i32 {
     LAST_WSA_ERROR.set(WSAEHOSTUNREACH);
     -1
 }
 
-unsafe extern "system" fn wsa_send_recv(
+unsafe extern "win64" fn wsa_send_recv(
     _s: usize,
     _buf: *mut c_void,
     _len: i32,
@@ -493,11 +493,11 @@ unsafe extern "system" fn wsa_send_recv(
     -1
 }
 
-unsafe extern "system" fn wsa_ok_zero() -> i32 {
+unsafe extern "win64" fn wsa_ok_zero() -> i32 {
     0
 }
 
-unsafe extern "system" fn wsa_getaddrinfo(
+unsafe extern "win64" fn wsa_getaddrinfo(
     _node: *const c_char,
     _service: *const c_char,
     _hints: *const c_void,
@@ -510,9 +510,9 @@ unsafe extern "system" fn wsa_getaddrinfo(
     WSAEHOSTUNREACH
 }
 
-unsafe extern "system" fn wsa_freeaddrinfo(_res: *mut c_void) {}
+unsafe extern "win64" fn wsa_freeaddrinfo(_res: *mut c_void) {}
 
-unsafe extern "system" fn wsa_gethostname(name: *mut c_char, len: i32) -> i32 {
+unsafe extern "win64" fn wsa_gethostname(name: *mut c_char, len: i32) -> i32 {
     let host = b"strata-offline\0";
     if name.is_null() || len < host.len() as i32 {
         return -1;
@@ -521,7 +521,7 @@ unsafe extern "system" fn wsa_gethostname(name: *mut c_char, len: i32) -> i32 {
     0
 }
 
-unsafe extern "system" fn winhttp_open(
+unsafe extern "win64" fn winhttp_open(
     _agent: *const u16,
     _access: u32,
     _proxy: *const u16,
@@ -531,7 +531,7 @@ unsafe extern "system" fn winhttp_open(
     alloc_handle()
 }
 
-unsafe extern "system" fn winhttp_close(_h: *mut c_void) -> i32 {
+unsafe extern "win64" fn winhttp_close(_h: *mut c_void) -> i32 {
     1
 }
 
@@ -545,7 +545,7 @@ unsafe fn winhttp_offline_error() {
     }
 }
 
-unsafe extern "system" fn winhttp_receive_offline(
+unsafe extern "win64" fn winhttp_receive_offline(
     _request: *mut c_void,
     _reserved: *mut c_void,
 ) -> i32 {
@@ -553,7 +553,7 @@ unsafe extern "system" fn winhttp_receive_offline(
     0
 }
 
-unsafe extern "system" fn winhttp_query_data_offline(
+unsafe extern "win64" fn winhttp_query_data_offline(
     _request: *mut c_void,
     available: *mut u32,
 ) -> i32 {
@@ -564,7 +564,7 @@ unsafe extern "system" fn winhttp_query_data_offline(
     0
 }
 
-unsafe extern "system" fn winhttp_read_write_offline(
+unsafe extern "win64" fn winhttp_read_write_offline(
     _request: *mut c_void,
     _buffer: *mut c_void,
     _length: u32,
@@ -619,7 +619,7 @@ pub struct Uuid {
     pub data4: [u8; 8],
 }
 
-unsafe extern "system" fn uuid_create(out: *mut Uuid) -> i32 {
+unsafe extern "win64" fn uuid_create(out: *mut Uuid) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -645,7 +645,7 @@ unsafe extern "system" fn uuid_create(out: *mut Uuid) -> i32 {
     0 // RPC_S_OK
 }
 
-unsafe extern "system" fn uuid_to_string_a(uuid: *const Uuid, out: *mut *mut u8) -> i32 {
+unsafe extern "win64" fn uuid_to_string_a(uuid: *const Uuid, out: *mut *mut u8) -> i32 {
     if uuid.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
@@ -669,7 +669,7 @@ unsafe extern "system" fn uuid_to_string_a(uuid: *const Uuid, out: *mut *mut u8)
     0
 }
 
-unsafe extern "system" fn uuid_to_string_w(uuid: *const Uuid, out: *mut *mut u16) -> i32 {
+unsafe extern "win64" fn uuid_to_string_w(uuid: *const Uuid, out: *mut *mut u16) -> i32 {
     if uuid.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
@@ -694,21 +694,21 @@ unsafe extern "system" fn uuid_to_string_w(uuid: *const Uuid, out: *mut *mut u16
     0
 }
 
-unsafe extern "system" fn rpc_string_free_a(p: *mut *mut u8) -> i32 {
+unsafe extern "win64" fn rpc_string_free_a(p: *mut *mut u8) -> i32 {
     if !p.is_null() && !unsafe { *p }.is_null() {
         unsafe { *p = std::ptr::null_mut() };
     }
     0
 }
 
-unsafe extern "system" fn rpc_string_free_w(p: *mut *mut u16) -> i32 {
+unsafe extern "win64" fn rpc_string_free_w(p: *mut *mut u16) -> i32 {
     if !p.is_null() && !unsafe { *p }.is_null() {
         unsafe { *p = std::ptr::null_mut() };
     }
     0
 }
 
-unsafe extern "system" fn uuid_is_nil(uuid: *const Uuid, status: *mut i32) -> i32 {
+unsafe extern "win64" fn uuid_is_nil(uuid: *const Uuid, status: *mut i32) -> i32 {
     if !status.is_null() {
         unsafe { *status = 0 };
     }
@@ -719,7 +719,7 @@ unsafe extern "system" fn uuid_is_nil(uuid: *const Uuid, status: *mut i32) -> i3
     i32::from(u.data1 == 0 && u.data2 == 0 && u.data3 == 0 && u.data4 == [0; 8])
 }
 
-unsafe extern "system" fn uuid_equal(a: *const Uuid, b: *const Uuid, status: *mut i32) -> i32 {
+unsafe extern "win64" fn uuid_equal(a: *const Uuid, b: *const Uuid, status: *mut i32) -> i32 {
     if !status.is_null() {
         unsafe { *status = 0 };
     }
@@ -729,7 +729,7 @@ unsafe extern "system" fn uuid_equal(a: *const Uuid, b: *const Uuid, status: *mu
     i32::from(unsafe { *a == *b })
 }
 
-unsafe extern "system" fn uuid_compare(a: *const Uuid, b: *const Uuid, status: *mut i32) -> i32 {
+unsafe extern "win64" fn uuid_compare(a: *const Uuid, b: *const Uuid, status: *mut i32) -> i32 {
     if !status.is_null() {
         unsafe { *status = 0 };
     }
@@ -744,7 +744,7 @@ unsafe extern "system" fn uuid_compare(a: *const Uuid, b: *const Uuid, status: *
     }
 }
 
-unsafe extern "system" fn uuid_from_string_a(s: *const c_char, out: *mut Uuid) -> i32 {
+unsafe extern "win64" fn uuid_from_string_a(s: *const c_char, out: *mut Uuid) -> i32 {
     if s.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
@@ -768,7 +768,7 @@ unsafe extern "system" fn uuid_from_string_a(s: *const c_char, out: *mut Uuid) -
     0
 }
 
-unsafe extern "system" fn uuid_from_string_w(s: *const u16, out: *mut Uuid) -> i32 {
+unsafe extern "win64" fn uuid_from_string_w(s: *const u16, out: *mut Uuid) -> i32 {
     if s.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
@@ -937,7 +937,7 @@ pub fn reported_core_count() -> Option<u32> {
         .and_then(|v| parse_report_cores(&v))
 }
 
-unsafe extern "system" fn kernel32_get_reported_processor_count(_group: u16) -> u32 {
+unsafe extern "win64" fn kernel32_get_reported_processor_count(_group: u16) -> u32 {
     reported_core_count().unwrap_or(crate::cpu_topology::CONSOLE_PROCESSORS)
 }
 
@@ -1039,10 +1039,10 @@ mod tests {
     fn offline_winhttp_uses_real_session_handles_and_blocks_connect() {
         use std::ffi::c_void;
         type Open =
-            unsafe extern "system" fn(*const u16, u32, *const u16, *const u16, u32) -> *mut c_void;
-        type Timeouts = unsafe extern "system" fn(*mut c_void, i32, i32, i32, i32) -> i32;
-        type Connect = unsafe extern "system" fn(*mut c_void, *const u16, u16, u32) -> *mut c_void;
-        type Close = unsafe extern "system" fn(*mut c_void) -> i32;
+            unsafe extern "win64" fn(*const u16, u32, *const u16, *const u16, u32) -> *mut c_void;
+        type Timeouts = unsafe extern "win64" fn(*mut c_void, i32, i32, i32, i32) -> i32;
+        type Connect = unsafe extern "win64" fn(*mut c_void, *const u16, u16, u32) -> *mut c_void;
+        type Close = unsafe extern "win64" fn(*mut c_void) -> i32;
         let open: Open =
             unsafe { std::mem::transmute(resolve_offline_winhttp("WinHttpOpen").unwrap()) };
         let timeouts: Timeouts =
@@ -1126,7 +1126,7 @@ mod tests {
     fn psm_lifecycle_register_notify_and_unregister() {
         use std::sync::atomic::AtomicU32;
 
-        unsafe extern "system" fn on_event(flag: u8, ctx: *mut c_void) {
+        unsafe extern "win64" fn on_event(flag: u8, ctx: *mut c_void) {
             let counter = unsafe { &*(ctx as *const AtomicU32) };
             counter.fetch_add(1 + u32::from(flag), Ordering::SeqCst);
         }
@@ -1177,7 +1177,7 @@ mod tests {
             finished: AtomicBool,
         }
 
-        unsafe extern "system" fn slow_cb(_flag: u8, raw: *mut c_void) {
+        unsafe extern "win64" fn slow_cb(_flag: u8, raw: *mut c_void) {
             let ctx = unsafe { &*(raw as *const Ctx) };
             ctx.entered.wait();
             std::thread::sleep(Duration::from_millis(40));

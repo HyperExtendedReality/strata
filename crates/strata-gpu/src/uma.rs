@@ -779,6 +779,12 @@ pub struct UmaManager {
     /// Console VA of each allocation by its BDA, for addresses already
     /// translated.
     by_bda: std::collections::BTreeMap<u64, u64>,
+    /// Conservative `[min, max)` bounds for `allocations` and `by_bda` so
+    /// `locate` skips a BTreeMap walk when an address is outside the range.
+    va_min: u64,
+    va_max: u64,
+    bda_min: u64,
+    bda_max: u64,
     /// Unbroken device ranges of title reservations, by console base.
     spans: std::collections::BTreeMap<u64, crate::span::Span>,
     /// Blocks of title memory living in the card's.
@@ -842,6 +848,10 @@ impl UmaManager {
             procmem: std::sync::Mutex::new(crate::procmem::ProcMemCensus::default()),
             allocations: std::collections::BTreeMap::new(),
             by_bda: std::collections::BTreeMap::new(),
+            va_min: u64::MAX,
+            va_max: 0,
+            bda_min: u64::MAX,
+            bda_max: 0,
             spans: Default::default(),
             card: Default::default(),
             shadow_count: 0,
@@ -2400,24 +2410,29 @@ impl UmaManager {
     fn locate(&self, addr: u64) -> Option<(&UmaAllocation, u64)> {
         // A few below, not one: an allocation may sit inside a larger one.
         const NEAR: usize = 8;
-        let hit = self
-            .allocations
-            .range(..=addr)
-            .rev()
-            .take(NEAR)
-            .find(|(_, a)| addr < a.console_va + a.size)
-            .map(|(_, a)| (a, addr - a.console_va));
-        if hit.is_some() {
-            return hit;
+        if addr >= self.va_min && addr < self.va_max {
+            let hit = self
+                .allocations
+                .range(..=addr)
+                .rev()
+                .take(NEAR)
+                .find(|(_, a)| addr < a.console_va + a.size)
+                .map(|(_, a)| (a, addr - a.console_va));
+            if hit.is_some() {
+                return hit;
+            }
         }
-        let hit = self
-            .by_bda
-            .range(..=addr)
-            .rev()
-            .take(NEAR)
-            .filter_map(|(_, va)| self.allocations.get(va))
-            .find(|a| addr >= a.host_bda && addr < a.host_bda + a.size)
-            .map(|a| (a, addr - a.host_bda));
+        let hit = if addr >= self.bda_min && addr < self.bda_max {
+            self.by_bda
+                .range(..=addr)
+                .rev()
+                .take(NEAR)
+                .filter_map(|(_, va)| self.allocations.get(va))
+                .find(|a| addr >= a.host_bda && addr < a.host_bda + a.size)
+                .map(|a| (a, addr - a.host_bda))
+        } else {
+            None
+        };
         if hit.is_none() {
             crate::pin_demand::missed(self.span_va(addr).unwrap_or(addr));
         }
@@ -2464,7 +2479,16 @@ impl UmaManager {
                     a.host_bda, a.size
                 );
             }
-            self.by_bda.insert(a.host_bda, console_va);
+            let (va_end, bda_end) = (
+                console_va.saturating_add(a.size),
+                a.host_bda.saturating_add(a.size),
+            );
+            let host_bda = a.host_bda;
+            self.by_bda.insert(host_bda, console_va);
+            self.va_min = self.va_min.min(console_va);
+            self.va_max = self.va_max.max(va_end);
+            self.bda_min = self.bda_min.min(host_bda);
+            self.bda_max = self.bda_max.max(bda_end);
         }
     }
 
@@ -2630,6 +2654,10 @@ impl UmaManager {
     pub fn destroy_all(&mut self, runner: &ComputeRunner) {
         self.card().destroy(runner);
         self.by_bda.clear();
+        self.va_min = u64::MAX;
+        self.va_max = 0;
+        self.bda_min = u64::MAX;
+        self.bda_max = 0;
         for (_, alloc) in std::mem::take(&mut self.allocations) {
             if let Some((logical, charge)) = alloc.shadow.as_ref().and_then(|s| s.admission) {
                 self.mirror_policy.release(logical, charge);

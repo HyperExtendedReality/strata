@@ -30,6 +30,12 @@ struct TriSelectPush {
     uint64_t groups_addr;
     uint groups;
     uint pad;
+    // Optional Hi-Z depth pyramid for conservative occlusion culling (0 = disabled).
+    uint64_t hiz_addr;
+    uint hiz_width;
+    uint hiz_height;
+    uint hiz_mips;
+    uint hiz_flags; // bit 0 = reversed-Z (near=1, far=0)
 };
 
 [[vk::push_constant]]
@@ -66,6 +72,7 @@ static const uint NEAR = 128u;
 
 struct Corner {
     float2 at;
+    float z;
     uint sides;
 };
 groupshared Corner corners[MOST];
@@ -76,6 +83,7 @@ groupshared uint stays[MOST / 32];
 Corner corner(float4 v) {
     Corner c;
     c.at = float2(0.0);
+    c.z = 0.0;
     c.sides = 0u;
     // Written so that a NaN is odd.
     if (!all(abs(v) < 1e18)) {
@@ -91,7 +99,42 @@ Corner corner(float4 v) {
     }
     float2 half_ = pc.view.zw * 0.5;
     c.at = v.xy / v.w * half_ + pc.view.xy + half_;
+    c.z = v.z / v.w;
     return c;
+}
+
+bool hiz_occluded(float2 lo, float2 hi, float z0, float z1, float z2) {
+    if (pc.hiz_addr == 0ul || pc.hiz_width == 0u || pc.hiz_height == 0u || pc.hiz_mips == 0u) {
+        return false;
+    }
+    float2 span = max(hi - lo, float2(1.0, 1.0));
+    uint mip = uint(clamp(ceil(log2(max(span.x, span.y))), 0.0, float(pc.hiz_mips - 1u)));
+    uint offset = 0u;
+    uint mw = pc.hiz_width;
+    uint mh = pc.hiz_height;
+    for (uint m = 0u; m < mip; ++m) {
+        offset += mw * mh;
+        mw = max(mw >> 1u, 1u);
+        mh = max(mh >> 1u, 1u);
+    }
+    float *hiz = (float *)pc.hiz_addr + offset;
+    float scale = exp2(-float(mip));
+    int2 p0 = clamp(int2(floor(lo * scale)), int2(0, 0), int2(int(mw) - 1, int(mh) - 1));
+    int2 p1 = clamp(int2(floor(hi * scale)), int2(0, 0), int2(int(mw) - 1, int(mh) - 1));
+    float d00 = hiz[uint(p0.y) * mw + uint(p0.x)];
+    float d10 = hiz[uint(p0.y) * mw + uint(p1.x)];
+    float d01 = hiz[uint(p1.y) * mw + uint(p0.x)];
+    float d11 = hiz[uint(p1.y) * mw + uint(p1.x)];
+    bool rev_z = (pc.hiz_flags & 1u) != 0u;
+    if (rev_z) {
+        float tri_near = max(z0, max(z1, z2));
+        float hiz_far = min(min(d00, d10), min(d01, d11));
+        return tri_near + 1e-4 < hiz_far;
+    } else {
+        float tri_near = min(z0, min(z1, z2));
+        float hiz_far = max(max(d00, d10), max(d01, d11));
+        return tri_near - 1e-4 > hiz_far;
+    }
 }
 
 bool drawn(Corner v0, Corner v1, Corner v2) {
@@ -124,6 +167,9 @@ bool drawn(Corner v0, Corner v1, Corner v2) {
     int2 a = int2(ceil(lo - SLACK - 0.5));
     int2 b = int2(floor(hi + SLACK - 0.5));
     if (any(a > b)) {
+        return false;
+    }
+    if (hiz_occluded(lo, hi, v0.z, v1.z, v2.z)) {
         return false;
     }
     if (any(b - a >= SMALL)) {

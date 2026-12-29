@@ -524,6 +524,46 @@ pub fn gfx10_morton_2d(x: u32, y: u32) -> u32 {
     part1by1(x) | (part1by1(y) << 1)
 }
 
+/// One mip/slice entry inside a [`MultiMipDetileBatch`].
+#[derive(Debug, Clone, Copy)]
+pub struct MultiMipDetileItem {
+    pub job: GpuDetileJob,
+    pub src_bda: u64,
+    pub src_size: u64,
+    pub dst_bda: u64,
+    pub dst_size: u64,
+}
+
+/// Batches multiple mip/slice GPU detile jobs for single-pass validation and dispatch.
+#[derive(Debug, Default, Clone)]
+pub struct MultiMipDetileBatch {
+    pub items: Vec<MultiMipDetileItem>,
+}
+
+impl MultiMipDetileBatch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, item: MultiMipDetileItem) {
+        self.items.push(item);
+    }
+
+    pub fn validate_all(&self) -> Result<(), GpuError> {
+        for item in &self.items {
+            item.job.validate(item.src_size, item.dst_size)?;
+        }
+        Ok(())
+    }
+
+    pub fn total_slice_dispatches(&self) -> usize {
+        self.items
+            .iter()
+            .map(|i| i.job.depth_or_slices as usize)
+            .sum()
+    }
+}
+
 /// GPU compute detile staging ring (`STRATA_GPU_DETILE`) with post-burst trim
 /// from `burst_bytes` (default 512 MiB) down to `steady_bytes` (default 64 MiB)
 /// after `idle_frames_before_trim` frames without burst allocations.
@@ -612,6 +652,37 @@ impl GpuDetileRing {
         }
         self.jobs_dispatched += 1;
         Ok(())
+    }
+
+    /// Dispatches a batched multi-mip detile set, validating every mip/slice up
+    /// front and accounting all jobs in one batch.
+    pub fn dispatch_detile_batch(
+        &mut self,
+        runner: &ComputeRunner,
+        detile_spirv: &[u32],
+        batch: &MultiMipDetileBatch,
+    ) -> Result<usize, GpuError> {
+        if batch.items.is_empty() {
+            return Ok(0);
+        }
+        if !self.enabled {
+            return Err(GpuError::Unsupported("STRATA_GPU_DETILE is disabled"));
+        }
+        batch.validate_all()?;
+        let mut dispatches = 0usize;
+        for item in &batch.items {
+            let groups = item.job.slice_workgroups();
+            for slice in 0..item.job.depth_or_slices {
+                let pc = item
+                    .job
+                    .to_slice_push_constants(item.src_bda, item.dst_bda, slice)
+                    .ok_or(GpuError::Unsupported("detile slice address overflow"))?;
+                runner.dispatch_spirv(detile_spirv, &pc, groups)?;
+                dispatches += 1;
+            }
+            self.jobs_dispatched += 1;
+        }
+        Ok(dispatches)
     }
 
     /// End-of-frame reset: frees the current frame's transient allocations and

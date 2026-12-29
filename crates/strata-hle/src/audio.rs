@@ -698,7 +698,7 @@ impl XmaRingRefill {
 pub fn set_pro_audio_thread_priority() -> bool {
     #[cfg(windows)]
     {
-        type AvSetFn = unsafe extern "system" fn(*const i8, *mut u32) -> *mut core::ffi::c_void;
+        type AvSetFn = unsafe extern "win64" fn(*const i8, *mut u32) -> *mut core::ffi::c_void;
         let ptr = crate::loader::host_export("avrt.dll", "AvSetMmThreadCharacteristicsA");
         if ptr != 0 {
             let f: AvSetFn = unsafe { std::mem::transmute(ptr) };
@@ -2394,7 +2394,7 @@ mod wasapi_ffi {
     pub unsafe fn release(obj: *mut c_void) {
         if !obj.is_null() {
             unsafe {
-                let f: unsafe extern "system" fn(*mut c_void) -> u32 = slot(obj, 2);
+                let f: unsafe extern "win64" fn(*mut c_void) -> u32 = slot(obj, 2);
                 f(obj);
             }
         }
@@ -2420,7 +2420,7 @@ impl WasapiSink {
     ) -> Result<Self, (&'static str, i32)> {
         use std::ffi::c_void;
         use wasapi_ffi::*;
-        let activate: unsafe extern "system" fn(
+        let activate: unsafe extern "win64" fn(
             *mut c_void,
             *const Guid,
             u32,
@@ -2450,7 +2450,7 @@ impl WasapiSink {
             channel_mask: 3, // front left | front right
             sub_format: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
         };
-        let initialize: unsafe extern "system" fn(
+        let initialize: unsafe extern "win64" fn(
             *mut c_void,
             u32,
             u32,
@@ -2474,7 +2474,7 @@ impl WasapiSink {
             release(client);
             return Err(("IAudioClient::Initialize", hr));
         }
-        let get_size: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 = slot(client, 4);
+        let get_size: unsafe extern "win64" fn(*mut c_void, *mut u32) -> i32 = slot(client, 4);
         let mut buffer_frames = 0u32;
         let hr = get_size(client, &mut buffer_frames);
         if hr < 0 || buffer_frames == 0 {
@@ -2484,7 +2484,7 @@ impl WasapiSink {
                 if hr < 0 { hr } else { 0x8000_4005u32 as i32 },
             ));
         }
-        let get_service: unsafe extern "system" fn(
+        let get_service: unsafe extern "win64" fn(
             *mut c_void,
             *const Guid,
             *mut *mut c_void,
@@ -2495,7 +2495,7 @@ impl WasapiSink {
             release(client);
             return Err(("IAudioClient::GetService(IAudioRenderClient)", hr));
         }
-        let start: unsafe extern "system" fn(*mut c_void) -> i32 = slot(client, 10);
+        let start: unsafe extern "win64" fn(*mut c_void) -> i32 = slot(client, 10);
         let hr = start(client);
         if hr < 0 {
             release(render);
@@ -2559,7 +2559,7 @@ impl WasapiSink {
                 );
                 return Err(hr);
             }
-            let get_default: unsafe extern "system" fn(
+            let get_default: unsafe extern "win64" fn(
                 *mut c_void,
                 u32,
                 u32,
@@ -2596,7 +2596,7 @@ impl WasapiSink {
             }
 
             // Fallback: enumerate all active render endpoints (eRender = 0, DEVICE_STATE_ACTIVE = 1).
-            let enum_endpoints: unsafe extern "system" fn(
+            let enum_endpoints: unsafe extern "win64" fn(
                 *mut c_void,
                 u32,
                 u32,
@@ -2605,9 +2605,9 @@ impl WasapiSink {
             let mut collection = std::ptr::null_mut();
             let hr = enum_endpoints(enumerator, 0, 1, &mut collection);
             if hr >= 0 && !collection.is_null() {
-                let get_count: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 =
+                let get_count: unsafe extern "win64" fn(*mut c_void, *mut u32) -> i32 =
                     slot(collection, 3);
-                let item: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+                let item: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
                     slot(collection, 4);
                 let mut count = 0u32;
                 if get_count(collection, &mut count) >= 0 {
@@ -2658,7 +2658,7 @@ impl WasapiSink {
     #[cfg(windows)]
     pub fn writable_frames(&self) -> Result<u32, i32> {
         unsafe {
-            let padding: unsafe extern "system" fn(*mut std::ffi::c_void, *mut u32) -> i32 =
+            let padding: unsafe extern "win64" fn(*mut std::ffi::c_void, *mut u32) -> i32 =
                 wasapi_ffi::slot(self.client, 6);
             let mut p = 0u32;
             let hr = padding(self.client, &mut p);
@@ -2688,9 +2688,9 @@ impl WasapiSink {
             return Ok(());
         }
         unsafe {
-            let get: unsafe extern "system" fn(*mut std::ffi::c_void, u32, *mut *mut f32) -> i32 =
+            let get: unsafe extern "win64" fn(*mut std::ffi::c_void, u32, *mut *mut f32) -> i32 =
                 wasapi_ffi::slot(self.render, 3);
-            let rel: unsafe extern "system" fn(*mut std::ffi::c_void, u32, u32) -> i32 =
+            let rel: unsafe extern "win64" fn(*mut std::ffi::c_void, u32, u32) -> i32 =
                 wasapi_ffi::slot(self.render, 4);
             let mut data = std::ptr::null_mut();
             let hr = get(self.render, frames, &mut data);
@@ -2722,7 +2722,7 @@ impl WasapiSink {
 impl Drop for WasapiSink {
     fn drop(&mut self) {
         unsafe {
-            let stop: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32 =
+            let stop: unsafe extern "win64" fn(*mut std::ffi::c_void) -> i32 =
                 wasapi_ffi::slot(self.client, 11);
             stop(self.client);
             wasapi_ffi::release(self.render);

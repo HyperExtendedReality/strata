@@ -22,7 +22,7 @@ const REPORTS: u32 = 16;
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static FOUND: AtomicU32 = AtomicU32::new(0);
 
-type ReleaseFn = unsafe extern "system" fn(usize, *mut u8) -> usize;
+type ReleaseFn = unsafe extern "win64" fn(usize, *mut u8) -> usize;
 
 /// The chunks of `map` (`{source, destination, size}` of 24 bytes from +16,
 /// their count the sum of bytes +0 and +1) that have a place `known` says is
@@ -47,7 +47,7 @@ unsafe fn sizeless(map: *const u8, known: impl Fn(usize) -> bool) -> Vec<usize> 
     }
 }
 
-unsafe extern "system" fn release(manager: usize, map: *mut u8) -> usize {
+unsafe extern "win64" fn release(manager: usize, map: *mut u8) -> usize {
     // SAFETY: the title's map, alive for the call.
     for i in unsafe { sizeless(map, |at| crate::pager::in_arena(at, 1)) } {
         // SAFETY: chunk `i` of the map, as `sizeless` read it.

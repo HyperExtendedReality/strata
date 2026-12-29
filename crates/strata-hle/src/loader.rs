@@ -814,7 +814,7 @@ impl MappedImage {
             unsafe { run_tls_callbacks(self.module as usize, &tls.callbacks, reason, reserved) };
         }
         if self.is_dll && self.entry_point != 0 {
-            type DllMain = unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> i32;
+            type DllMain = unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> i32;
             // SAFETY: a DLL's entry point is its DllMain.
             let main: DllMain = unsafe { std::mem::transmute(self.entry_point) };
             return unsafe { main(self.module, reason, reserved) } != 0;
@@ -912,7 +912,7 @@ impl MappedImage {
     ///
     /// # Safety
     /// The mapped image must contain valid x86-64 machine code at `entry_point`
-    /// using the Windows x64 ABI (`extern "system" fn() -> i32`).
+    /// using the Windows x64 ABI (`extern "win64" fn() -> i32`).
     pub unsafe fn execute_entry_point(&self) -> Result<i32, MapError> {
         if self.entry_point == 0 || self.base.is_null() {
             return Err(MapError::ExecFailed(
@@ -958,7 +958,7 @@ impl MappedImage {
                     run_tls_callbacks(module, &callbacks, DLL_PROCESS_ATTACH, std::ptr::null_mut())
                 };
                 // An executable's entry point receives the PEB in `rcx`.
-                let entry_fn: unsafe extern "system" fn(*mut c_void) -> i32 =
+                let entry_fn: unsafe extern "win64" fn(*mut c_void) -> i32 =
                     unsafe { std::mem::transmute(ep) };
                 let code = unsafe { entry_fn(current_peb()) };
                 // Only reached when the entry point returns (a title normally
@@ -1018,7 +1018,7 @@ unsafe fn run_tls_callbacks(
     reason: u32,
     reserved: *mut c_void,
 ) {
-    type TlsCallback = unsafe extern "system" fn(*mut c_void, u32, *mut c_void);
+    type TlsCallback = unsafe extern "win64" fn(*mut c_void, u32, *mut c_void);
     for &cb in callbacks {
         // SAFETY: forwarded from the caller.
         let callback: TlsCallback = unsafe { std::mem::transmute(cb) };
@@ -1283,7 +1283,7 @@ fn notify_targets() -> &'static std::sync::RwLock<std::collections::HashMap<usiz
 /// process. Forwards `DLL_THREAD_ATTACH`/`DETACH` to an attached image's TLS
 /// callbacks and `DllMain`. Process events are not forwarded: process attach
 /// is [`MappedImage::attach`]'s, and title code is not run at host exit.
-unsafe extern "system" fn entry_notify(
+unsafe extern "win64" fn entry_notify(
     module: *mut c_void,
     reason: u32,
     _reserved: *mut c_void,
@@ -1304,7 +1304,7 @@ unsafe extern "system" fn entry_notify(
     // SAFETY: the image's imports are bound (it is attached).
     unsafe { run_tls_callbacks(t.module, &t.callbacks, reason, std::ptr::null_mut()) };
     if let Some(main) = t.dll_main {
-        type DllMain = unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> i32;
+        type DllMain = unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> i32;
         // SAFETY: the original entry point of a DLL is its DllMain.
         let f: DllMain = unsafe { std::mem::transmute(main) };
         unsafe { f(module, reason, std::ptr::null_mut()) };
@@ -2173,9 +2173,9 @@ mod tests {
         assert_eq!(resolve_hle("mfplat.dll", "MFCreateMemoryBuffer"), None);
 
         unsafe {
-            let startup: unsafe extern "system" fn(u32, u32) -> i32 = std::mem::transmute(startup);
-            let shutdown: unsafe extern "system" fn() -> i32 = std::mem::transmute(shutdown);
-            let create: unsafe extern "system" fn(u32, *mut *mut c_void) -> i32 =
+            let startup: unsafe extern "win64" fn(u32, u32) -> i32 = std::mem::transmute(startup);
+            let shutdown: unsafe extern "win64" fn() -> i32 = std::mem::transmute(shutdown);
+            let create: unsafe extern "win64" fn(u32, *mut *mut c_void) -> i32 =
                 std::mem::transmute(create);
             assert_eq!(startup(0x0002_0070, 0), 0);
             let mut buffer = std::ptr::null_mut();
@@ -2183,9 +2183,9 @@ mod tests {
             let mut capacity = 0;
             let got_capacity = if created >= 0 && !buffer.is_null() {
                 let vtable = *buffer.cast::<*const usize>();
-                let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                let release: unsafe extern "win64" fn(*mut c_void) -> u32 =
                     std::mem::transmute(*vtable.add(2));
-                let get_max_length: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 =
+                let get_max_length: unsafe extern "win64" fn(*mut c_void, *mut u32) -> i32 =
                     std::mem::transmute(*vtable.add(7));
                 let result = get_max_length(buffer, &mut capacity);
                 release(buffer);
@@ -2363,9 +2363,9 @@ mod tests {
         );
 
         // This thread existed before the load.
-        let crt: extern "system" fn() -> u32 =
+        let crt: extern "win64" fn() -> u32 =
             unsafe { std::mem::transmute(mapped.base.add(0x1010)) };
-        let exe: extern "system" fn() -> u32 = unsafe { std::mem::transmute(mapped.entry_point) };
+        let exe: extern "win64" fn() -> u32 = unsafe { std::mem::transmute(mapped.entry_point) };
         assert_eq!(crt(), 0x5EED_1234);
         assert_eq!(exe(), 0x5EED_1234);
         // And another thread, created later, gets a fresh block.

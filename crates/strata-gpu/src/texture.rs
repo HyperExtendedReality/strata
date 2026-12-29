@@ -860,6 +860,14 @@ struct Entry {
     /// The finest levels left out of the image: their memory was not there
     /// ([`SurfaceModel::absent_levels`]).
     skipped: u32,
+    /// Global watch epoch when `watch` was last verified (`0` = unverified).
+    watch_epoch: u64,
+    /// Cached `(resource_mips, model, console_layout)` for fast `copied_into` tile updates.
+    copied_layout: Option<(
+        u32,
+        SurfaceModel,
+        std::sync::Arc<strata_formats::texture::SurfaceLayout>,
+    )>,
 }
 
 /// `STRATA_UPLOAD_BEHIND=1`: large textures are uploaded beside the frame, and
@@ -893,6 +901,24 @@ pub struct WatchFns {
     pub changes: fn(u64, &mut Vec<(u64, u64)>) -> u64,
 }
 static WATCH: std::sync::OnceLock<WatchFns> = std::sync::OnceLock::new();
+/// Global monotonic watch epoch bumped whenever any watched page is written,
+/// disarmed, or opened (`bump_watch_epoch`). When unchanged since the last
+/// check, `(w.token)(base, len)` is guaranteed unchanged in O(1).
+static WATCH_GLOBAL_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Bumps the global watch epoch (called by `tex_watch` on every write/disarm).
+#[inline]
+pub fn bump_watch_epoch() {
+    if WATCH_GLOBAL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release) == u64::MAX {
+        WATCH_GLOBAL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Returns the current global watch epoch.
+#[inline]
+pub fn current_watch_epoch() -> u64 {
+    WATCH_GLOBAL_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
 /// Whether the title has memory at all of a range.
 static PRESENT: std::sync::OnceLock<fn(u64, u64) -> bool> = std::sync::OnceLock::new();
 
@@ -1831,9 +1857,18 @@ pub struct TextureCache {
     /// Console-layout offset tables by layout ([`Self::land_xfer`]).
     offset_tables: HashMap<String, std::sync::Arc<OffsetTable>>,
     late_wb_len: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    late_wb_min_shared: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    late_wb_max_shared: std::sync::Arc<std::sync::atomic::AtomicU64>,
     wb_gen: u64,
     by_base: std::collections::BTreeMap<u64, Vec<(TextureKey, u64)>>,
     max_footprint: u64,
+    /// Largest footprint among textures with `footprint <= LARGE_FOOTPRINT`
+    /// so `mark_dirty_runs` only scans a small BTreeMap window.
+    small_max_footprint: u64,
+    /// Textures with `footprint > LARGE_FOOTPRINT` (`(key, base, footprint)`).
+    large_textures: Vec<(TextureKey, u64, u64)>,
+    copied_keys_scratch: Vec<TextureKey>,
+    copied_done_scratch: Vec<TextureKey>,
     /// See [`TextureCache::superseded_write_back_count`].
     superseded_write_backs: u64,
     /// Title-memory access for those write-backs; `None`: none is put off.
@@ -1983,9 +2018,15 @@ impl Default for TextureCache {
             offset_tables: HashMap::default(),
             readback_cache: HashMap::default(),
             late_wb_len: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            late_wb_min_shared: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
+            late_wb_max_shared: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             wb_gen: 0,
             by_base: std::collections::BTreeMap::new(),
             max_footprint: 0,
+            small_max_footprint: 0,
+            large_textures: Vec::new(),
+            copied_keys_scratch: Vec::new(),
+            copied_done_scratch: Vec::new(),
             superseded_write_backs: 0,
             late_write_io: None,
             dirty: None,
@@ -2690,6 +2731,7 @@ impl TextureCache {
     }
 
     fn index_texture(&mut self, k: TextureKey, base: u64, footprint: u64) {
+        const LARGE_FOOTPRINT: u64 = 4 * 1024 * 1024;
         // Also where only the image behind the same key is another.
         self.stamps.note(base, footprint);
         let list = self.by_base.entry(base).or_default();
@@ -2702,6 +2744,16 @@ impl TextureCache {
             list.push((k, footprint));
         }
         self.max_footprint = self.max_footprint.max(footprint);
+        if footprint > LARGE_FOOTPRINT {
+            if let Some(slot) = self.large_textures.iter_mut().find(|e| e.0 == k) {
+                *slot = (k, base, footprint);
+            } else {
+                self.large_textures.push((k, base, footprint));
+            }
+        } else {
+            self.small_max_footprint = self.small_max_footprint.max(footprint);
+            self.large_textures.retain(|e| e.0 != k);
+        }
         self.touch(base, footprint);
     }
 
@@ -2770,6 +2822,9 @@ impl TextureCache {
             if list.is_empty() {
                 self.by_base.remove(&base);
             }
+        }
+        if !self.large_textures.is_empty() {
+            self.large_textures.retain(|e| e.0 != k);
         }
     }
 
@@ -2902,26 +2957,43 @@ impl TextureCache {
             crate::dirty_log::run_index_overlaps_sorted(sorted_runs, base, len)
         });
         if !self.by_base.is_empty() {
+            let has_patched = !self.self_patched.is_empty();
             for &(addr, len) in sorted_runs {
                 if len == 0 {
                     continue;
                 }
-                let lo = addr.saturating_sub(self.max_footprint);
+                let lo = addr.saturating_sub(self.small_max_footprint);
                 let hi = addr.saturating_add(len);
                 for (&base, list) in self.by_base.range(lo..hi) {
                     for &(k, foot) in list {
                         if base < hi
                             && addr < base.saturating_add(foot)
-                            && !self.self_patched.iter().any(|&(b, l, pk)| {
-                                pk == k
-                                    && b <= addr
-                                    && addr.saturating_add(len) <= b.saturating_add(l)
-                            })
+                            && (!has_patched
+                                || !self.self_patched.iter().any(|&(b, l, pk)| {
+                                    pk == k
+                                        && b <= addr
+                                        && addr.saturating_add(len) <= b.saturating_add(l)
+                                }))
                             && let Some(entry) = self.textures.get_mut(&k)
                         {
                             entry.dirty = true;
                             entry.clean_epoch = 0;
                         }
+                    }
+                }
+                for &(k, base, foot) in &self.large_textures {
+                    if base < hi
+                        && addr < base.saturating_add(foot)
+                        && (!has_patched
+                            || !self.self_patched.iter().any(|&(b, l, pk)| {
+                                pk == k
+                                    && b <= addr
+                                    && addr.saturating_add(len) <= b.saturating_add(l)
+                            }))
+                        && let Some(entry) = self.textures.get_mut(&k)
+                    {
+                        entry.dirty = true;
+                        entry.clean_epoch = 0;
                     }
                 }
             }
@@ -3413,6 +3485,8 @@ impl TextureCache {
                                 written_gen: 0,
                                 raw_mirror: None,
                                 skipped: 0,
+                                watch_epoch: 0,
+                                copied_layout: None,
                                 reuploads: 0,
                                 base_address: base,
                                 footprint: footprint as usize,
@@ -3731,6 +3805,8 @@ impl TextureCache {
                                         pending: None,
                                         raw_mirror: None,
                                         skipped: 0,
+                                        watch_epoch: 0,
+                                        copied_layout: None,
                                         slot,
                                     },
                                 );
@@ -4063,6 +4139,8 @@ impl TextureCache {
                                     pending: None,
                                     raw_mirror: None,
                                     skipped: 0,
+                                    watch_epoch: 0,
+                                    copied_layout: None,
                                     slot,
                                 },
                             );
@@ -4627,6 +4705,8 @@ impl TextureCache {
                 slot,
                 pending,
                 skipped,
+                watch_epoch: 0,
+                copied_layout: None,
             },
         );
         Ok(&self.textures[&k].image)
@@ -4937,18 +5017,17 @@ impl TextureCache {
             return false;
         };
         let src_fmt = self.textures[&sk].image.format;
-        let dst_key = self
-            .textures
-            .iter()
-            .find(|(k, e)| {
-                **k != sk
-                    && e.base_address == dst_va
-                    && e.pending.is_none()
-                    && e.image.width == width
-                    && e.image.height == height
-                    && e.image.format == src_fmt
+        let dst_key = self.by_base.get(&dst_va).and_then(|list| {
+            list.iter().map(|&(k, _)| k).find(|&k| {
+                k != sk
+                    && self.textures.get(&k).is_some_and(|e| {
+                        e.pending.is_none()
+                            && e.image.width == width
+                            && e.image.height == height
+                            && e.image.format == src_fmt
+                    })
             })
-            .map(|(k, _)| *k);
+        });
         let Some(dk) = dst_key else {
             return false;
         };
@@ -5514,19 +5593,24 @@ impl TextureCache {
     /// Diagnostic lookup: every live (non-pending) GPU image at `base`,
     /// such as a depth attachment and its R32 alias.
     pub fn images_by_base(&self, base: u64) -> Vec<&GpuImage> {
-        self.textures
-            .values()
-            .filter(|e| e.base_address == base && e.pending.is_none())
-            .map(|e| &e.image)
+        let Some(list) = self.by_base.get(&base) else {
+            return Vec::new();
+        };
+        list.iter()
+            .filter_map(|&(k, _)| {
+                let e = self.textures.get(&k)?;
+                e.pending.is_none().then_some(&e.image)
+            })
             .collect()
     }
 
     /// Diagnostic lookup: any live (non-pending) GPU image at `base`.
     pub fn image_by_base(&self, base: u64) -> Option<&GpuImage> {
-        self.textures
-            .values()
-            .find(|e| e.base_address == base && e.pending.is_none())
-            .map(|e| &e.image)
+        let list = self.by_base.get(&base)?;
+        list.iter().find_map(|&(k, _)| {
+            let e = self.textures.get(&k)?;
+            e.pending.is_none().then_some(&e.image)
+        })
     }
 
     /// Resolves the live VRAM descriptor for a PresentX plane without forcing a
@@ -5623,6 +5707,20 @@ impl TextureCache {
         std::sync::Arc::clone(&self.late_wb_len)
     }
 
+    /// Shared atomic `[min, max)` bounds of pending late write-backs for
+    /// lock-free range-disjoint checks before acquiring `TextureCache`.
+    pub fn late_wb_bounds(
+        &self,
+    ) -> (
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) {
+        (
+            std::sync::Arc::clone(&self.late_wb_min_shared),
+            std::sync::Arc::clone(&self.late_wb_max_shared),
+        )
+    }
+
     /// Names the write-backs that came or went for the table of looked-up
     /// textures: any one used to have every entry over an owed image looked
     /// at again, some 3,000 a frame (run G289).
@@ -5658,6 +5756,10 @@ impl TextureCache {
         }
         self.late_wb_min = min_a;
         self.late_wb_max = max_a;
+        self.late_wb_min_shared
+            .store(min_a, std::sync::atomic::Ordering::Release);
+        self.late_wb_max_shared
+            .store(max_a, std::sync::atomic::Ordering::Release);
         self.late_wb_index.clear();
         self.late_wb_index.extend(
             self.late_write_backs
@@ -5705,6 +5807,10 @@ impl TextureCache {
         self.late_wb_keys.insert(key);
         self.late_wb_min = self.late_wb_min.min(base);
         self.late_wb_max = self.late_wb_max.max(base.saturating_add(len));
+        self.late_wb_min_shared
+            .store(self.late_wb_min, std::sync::atomic::Ordering::Release);
+        self.late_wb_max_shared
+            .store(self.late_wb_max, std::sync::atomic::Ordering::Release);
         if len != 0 {
             let item = (base, base.saturating_add(reach), at as u32);
             let p = self.late_wb_index.partition_point(|&x| x < item);
@@ -6826,6 +6932,8 @@ impl TextureCache {
                 pending: None,
                 raw_mirror: None,
                 skipped: 0,
+                watch_epoch: 0,
+                copied_layout: None,
                 slot,
             },
         );
@@ -6973,7 +7081,11 @@ impl TextureCache {
         base: u64,
         len: u64,
     ) -> Result<(), TextureError> {
-        if self.late_write_backs.is_empty() {
+        if len == 0
+            || self.late_write_backs.is_empty()
+            || base >= self.late_wb_max
+            || base.saturating_add(len) <= self.late_wb_min
+        {
             return Ok(());
         }
         self.apply_dirty_log();
@@ -7012,7 +7124,8 @@ impl TextureCache {
         wrote: impl FnOnce(),
     ) {
         self.apply_dirty_log();
-        let mut done: Vec<TextureKey> = Vec::new();
+        let mut done = std::mem::take(&mut self.copied_done_scratch);
+        done.clear();
         if let (Some((buffer, offset)), Some(t)) = (src, c.dst.tiling)
             && let [w, h, 1] = c.extent
             && (t.slice, t.depth, t.three_d) == (0, 1, false)
@@ -7022,14 +7135,13 @@ impl TextureCache {
             && offset.is_multiple_of(u64::from(c.dst.bpe.max(4)))
             && c.src.row_pitch.is_multiple_of(u64::from(c.dst.bpe))
         {
-            let keys: Vec<TextureKey> = self
-                .by_base
-                .get(&base)
-                .into_iter()
-                .flatten()
-                .map(|&(k, _)| k)
-                .collect();
-            for k in keys {
+            let cur_watch_ep = current_watch_epoch();
+            let mut keys = std::mem::take(&mut self.copied_keys_scratch);
+            keys.clear();
+            if let Some(list) = self.by_base.get(&base) {
+                keys.extend(list.iter().map(|&(k, _)| k));
+            }
+            for &k in &keys {
                 let Some(e) = self.textures.get_mut(&k) else {
                     continue;
                 };
@@ -7042,31 +7154,49 @@ impl TextureCache {
                     && !is_depth_stencil(e.image.format)
                     && match (WATCH.get(), e.watch) {
                         (Some(w), Some((tok, _))) => {
-                            (w.token)(base, e.footprint as u64) == Some(tok)
+                            let ok = (cur_watch_ep != 0
+                                && (tok & 1) == 0
+                                && e.watch_epoch == cur_watch_ep)
+                                || (w.token)(base, e.footprint as u64) == Some(tok);
+                            if ok {
+                                e.watch_epoch = cur_watch_ep;
+                            }
+                            ok
                         }
                         // (Nothing watches: writes are told by the log alone.)
                         (w, _) => w.is_none(),
                     };
-                let Some(model) = current
-                    .then(|| Self::model_of_key(&k, t.mips))
-                    .flatten()
-                    .filter(|m| {
+                if !current {
+                    continue;
+                }
+                if !e
+                    .copied_layout
+                    .as_ref()
+                    .is_some_and(|(m, _, _)| *m == t.mips)
+                {
+                    let Some(model) = Self::model_of_key(&k, t.mips).filter(|m| {
                         m.format == e.image.format
                             && matches!(m.repack(), Repack::None)
                             && (m.bpe, m.block) == (c.dst.bpe as usize, t.block)
                             && [m.desc.width, m.desc.height] == [t.width, t.height]
                             && m.desc.sw_mode == t.mode
-                    })
-                else {
+                    }) else {
+                        continue;
+                    };
+                    let Some(layout) = model.console_layout() else {
+                        continue;
+                    };
+                    e.copied_layout = Some((t.mips, model, std::sync::Arc::new(layout)));
+                }
+                let Some((_, model, layout)) = e.copied_layout.as_ref() else {
                     continue;
                 };
-                let Some(layout) = model.console_layout() else {
-                    continue;
-                };
+                let (model_first_level, model_levels) = (model.first_level, model.levels);
+                let layout = std::sync::Arc::clone(layout);
                 let [x, y] = [c.dst_origin[0], c.dst_origin[1]];
-                let level = t.level.wrapping_sub(model.first_level);
+                let level = t.level.wrapping_sub(model_first_level);
                 // (Another level than those it shows: nothing changed in it.)
-                if level < model.levels.min(e.image.mips) {
+                if level < model_levels.min(e.image.mips) {
                     let (lw, lh) = level_extent(t.width, t.height, t.level);
                     let at = [x * t.block, y * t.block];
                     if at[0] >= lw || at[1] >= lh {
@@ -7099,18 +7229,17 @@ impl TextureCache {
                 if known.is_none() {
                     e.chunk_hashes.clear();
                 }
-                e.hash = if e.chunk_hashes.is_empty() {
-                    e.hash.wrapping_add(1).max(1)
-                } else {
-                    fold_chunk_hashes(&e.chunk_hashes)
-                };
+                e.hash = e.hash.wrapping_add(1).max(1);
                 bind_stats::container_patched();
                 done.push(k);
             }
+            keys.clear();
+            self.copied_keys_scratch = keys;
         }
         wrote();
         crate::dirty_log::note(span.0, span.1);
-        for k in done {
+        let post_watch_ep = current_watch_epoch();
+        for &k in &done {
             let Some(e) = self.textures.get_mut(&k) else {
                 continue;
             };
@@ -7119,9 +7248,12 @@ impl TextureCache {
                     continue;
                 };
                 *tok = now;
+                e.watch_epoch = post_watch_ep;
             }
             self.self_patched.push((span.0, span.1, k));
         }
+        done.clear();
+        self.copied_done_scratch = done;
         self.apply_dirty_log();
     }
 
@@ -7571,6 +7703,8 @@ impl TextureCache {
         self.sync_late_wb_len();
         self.by_base.clear();
         self.max_footprint = 0;
+        self.small_max_footprint = 0;
+        self.large_textures.clear();
         for (_, mut e) in self.textures.drain() {
             let _ = settle(runner, &mut e);
             if let Some(m) = e.raw_mirror.take() {

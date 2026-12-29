@@ -641,7 +641,86 @@ mod os {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod os {
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+
+    const PROT_NONE: i32 = 0;
+    const PROT_READ: i32 = 1;
+    const PROT_WRITE: i32 = 2;
+    const MAP_PRIVATE: i32 = 0x02;
+    const MAP_ANONYMOUS: i32 = 0x20;
+    const MAP_NORESERVE: i32 = 0x4000;
+    const MAP_FAILED: isize = -1;
+
+    unsafe extern "C" {
+        fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut c_void;
+        fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+        fn munmap(addr: *mut c_void, len: usize) -> i32;
+    }
+
+    static RESERVATIONS: std::sync::OnceLock<Mutex<std::collections::HashMap<u64, usize>>> =
+        std::sync::OnceLock::new();
+
+    fn map() -> &'static Mutex<std::collections::HashMap<u64, usize>> {
+        RESERVATIONS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+    }
+
+    pub fn reserve(addr: u64, size: usize) -> u64 {
+        let p = unsafe {
+            mmap(
+                addr as *mut c_void,
+                size,
+                PROT_NONE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if p as isize == MAP_FAILED {
+            return 0;
+        }
+        let base = p as u64;
+        map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(base, size);
+        base
+    }
+
+    pub fn commit(addr: u64, size: usize) -> bool {
+        let ok = unsafe { mprotect(addr as *mut c_void, size, PROT_READ | PROT_WRITE) == 0 };
+        if ok {
+            unsafe {
+                let _ = strata_gpu::far_pages::promote_hugepages(addr as *mut u8, size);
+            }
+        }
+        ok
+    }
+
+    pub fn release(base: u64) {
+        if crate::phys_section::enabled() && crate::phys_section::release(base) {
+            return;
+        }
+        if let Some(size) = map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&base)
+        {
+            unsafe { munmap(base as *mut c_void, size) };
+        }
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
 mod os {
     pub fn reserve(_addr: u64, _size: usize) -> u64 {
         0

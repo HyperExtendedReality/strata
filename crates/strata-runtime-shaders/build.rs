@@ -157,6 +157,19 @@ const SHADERS: &[(&str, &str, &str, &str)] = &[
     ),
     ("upscale_easu.slang", "upscale_easu.spv", "main", "compute"),
     ("upscale_rcas.slang", "upscale_rcas.spv", "main", "compute"),
+    ("oidn_denoise.slang", "oidn_denoise.spv", "main", "compute"),
+    (
+        "oidn_temporal.slang",
+        "oidn_temporal.spv",
+        "main",
+        "compute",
+    ),
+    (
+        "surface_cache.slang",
+        "surface_cache.spv",
+        "main",
+        "compute",
+    ),
     ("cas_9tap.slang", "cas_9tap.spv", "main", "compute"),
     (
         "frame_interpolate.slang",
@@ -535,6 +548,7 @@ fn main() {
         _ => {}
     }
     println!("cargo:rerun-if-env-changed=STRATA_SLANGC");
+    println!("cargo:rerun-if-env-changed=STRATA_SLANG_COVERAGE");
     println!("cargo:rerun-if-env-changed=VULKAN_SDK");
     println!("cargo:rerun-if-env-changed=PATH");
     // Also watch directory membership: a newly added include, module, or

@@ -80,7 +80,7 @@ mod imp {
         fn GetCurrentThreadId() -> u32;
     }
 
-    unsafe extern "system" fn on_exception(info: *mut ExceptionPointers) -> i32 {
+    unsafe extern "win64" fn on_exception(info: *mut ExceptionPointers) -> i32 {
         // SAFETY: the OS passes valid exception pointers to a VEH.
         let (rec, ctx) = unsafe { (&*(*info).record, &mut *(*info).context) };
         if rec.code != SINGLE_STEP || ctx.get(CTX_DR6) & 1 == 0 {

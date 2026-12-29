@@ -26,7 +26,7 @@ pub fn write_crash_minidump(
 #[cfg(windows)]
 unsafe extern "system" {
     fn SetUnhandledExceptionFilter(
-        filter: Option<unsafe extern "system" fn(*mut ExceptionPointers) -> i32>,
+        filter: Option<unsafe extern "win64" fn(*mut ExceptionPointers) -> i32>,
     ) -> *mut c_void;
     fn GetModuleHandleExW(flags: u32, addr: *const u16, module: *mut *mut c_void) -> i32;
     fn FreeLibrary(module: *mut c_void) -> i32;
@@ -1073,7 +1073,7 @@ mod report_watchdog {
     }
 }
 
-unsafe extern "system" fn unhandled(info: *mut ExceptionPointers) -> i32 {
+unsafe extern "win64" fn unhandled(info: *mut ExceptionPointers) -> i32 {
     // Capture before logging or cleanup can change the faulting thread's error.
     let last_error = unsafe { GetLastError() };
     let _watch = if info.is_null() || unsafe { (*info).record.is_null() } {
@@ -1309,7 +1309,7 @@ unsafe extern "system" fn unhandled(info: *mut ExceptionPointers) -> i32 {
         unsafe { TerminateProcess(-1, rec.code) };
     }
     if title_filter != 0 {
-        type Filter = unsafe extern "system" fn(*mut ExceptionPointers) -> i32;
+        type Filter = unsafe extern "win64" fn(*mut ExceptionPointers) -> i32;
         // SAFETY: the title registered this as its top-level filter.
         return unsafe { std::mem::transmute::<usize, Filter>(title_filter)(info) };
     }
@@ -1323,7 +1323,7 @@ static TITLE_FILTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 /// `SetUnhandledExceptionFilter` for the title: without this, the title's
 /// filter would replace Strata's and its crashes would go unreported.
 /// Returns the title's previous filter, as the real call would.
-pub unsafe extern "system" fn hook_set_unhandled_exception_filter(filter: usize) -> usize {
+pub unsafe extern "win64" fn hook_set_unhandled_exception_filter(filter: usize) -> usize {
     TITLE_FILTER.swap(filter, std::sync::atomic::Ordering::AcqRel)
 }
 
@@ -1350,13 +1350,13 @@ fn note_debug_output(text: &str) {
 ///
 /// # Safety
 /// `text` is null or a NUL-terminated string.
-pub unsafe extern "system" fn hook_output_debug_string_a(text: *const i8) {
+pub unsafe extern "win64" fn hook_output_debug_string_a(text: *const i8) {
     if !text.is_null() {
         note_debug_output(&unsafe { std::ffi::CStr::from_ptr(text) }.to_string_lossy());
     }
     let real = crate::loader::host_export("kernel32.dll", "OutputDebugStringA");
     if real != 0 {
-        type F = unsafe extern "system" fn(*const i8);
+        type F = unsafe extern "win64" fn(*const i8);
         unsafe { std::mem::transmute::<usize, F>(real)(text) };
     }
 }
@@ -1365,7 +1365,7 @@ pub unsafe extern "system" fn hook_output_debug_string_a(text: *const i8) {
 ///
 /// # Safety
 /// `text` is null or a NUL-terminated UTF-16 string.
-pub unsafe extern "system" fn hook_output_debug_string_w(text: *const u16) {
+pub unsafe extern "win64" fn hook_output_debug_string_w(text: *const u16) {
     if !text.is_null() {
         let mut n = 0usize;
         while n < 4096 && unsafe { *text.add(n) } != 0 {
@@ -1377,7 +1377,7 @@ pub unsafe extern "system" fn hook_output_debug_string_w(text: *const u16) {
     }
     let real = crate::loader::host_export("kernel32.dll", "OutputDebugStringW");
     if real != 0 {
-        type F = unsafe extern "system" fn(*const u16);
+        type F = unsafe extern "win64" fn(*const u16);
         unsafe { std::mem::transmute::<usize, F>(real)(text) };
     }
 }

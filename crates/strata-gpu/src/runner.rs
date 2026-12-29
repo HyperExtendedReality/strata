@@ -978,6 +978,10 @@ impl ComputeRunner {
                 let mut av_pwait = vk::PhysicalDevicePresentWaitFeaturesKHR::default();
                 let mut av_scm1 = vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default();
                 let mut av_m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
+                let mut av_omm = vk::PhysicalDeviceOpacityMicromapFeaturesEXT::default();
+                let mut av_coop = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+                let mut av_sobj = vk::PhysicalDeviceShaderObjectFeaturesEXT::default();
+                let mut av_dbuf = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default();
                 let x = OptionalExtensions::probe(&has_ext);
                 if x.shader_clock {
                     avail_feats2 = avail_feats2.push_next(&mut av_clock);
@@ -1021,6 +1025,18 @@ impl ComputeRunner {
                 if x.maintenance5 {
                     avail_feats2 = avail_feats2.push_next(&mut av_m5);
                 }
+                if x.opacity_micromap {
+                    avail_feats2 = avail_feats2.push_next(&mut av_omm);
+                }
+                if x.cooperative_matrix {
+                    avail_feats2 = avail_feats2.push_next(&mut av_coop);
+                }
+                if x.shader_object {
+                    avail_feats2 = avail_feats2.push_next(&mut av_sobj);
+                }
+                if x.descriptor_buffer {
+                    avail_feats2 = avail_feats2.push_next(&mut av_dbuf);
+                }
                 instance.get_physical_device_features2(pdev, &mut avail_feats2);
                 let t = |b: vk::Bool32| b == vk::TRUE;
                 let optional = OptionalFeatures {
@@ -1061,7 +1077,19 @@ impl ComputeRunner {
                         && t(av_scm1.swapchain_maintenance1),
                     maintenance5: x.maintenance5 && t(av_m5.maintenance5),
                     extended_dynamic_state3: x.extended_dynamic_state3,
-                    shader_object: x.shader_object,
+                    shader_object: x.shader_object && t(av_sobj.shader_object),
+                    descriptor_buffer: x.descriptor_buffer && t(av_dbuf.descriptor_buffer),
+                    push_descriptor: x.push_descriptor,
+                    unified_image_layouts: x.unified_image_layouts,
+                    amd_anti_lag: x.amd_anti_lag,
+                    present_timing: x.present_timing,
+                    opacity_micromap: x.opacity_micromap && t(av_omm.micromap),
+                    cooperative_matrix: x.cooperative_matrix && t(av_coop.cooperative_matrix),
+                    coop_matrix_16x16x16_f16: x.cooperative_matrix
+                        && t(av_coop.cooperative_matrix)
+                        && crate::rt_ext::probe_coop_matrix_16x16x16_f16(&entry, &instance, pdev),
+                    nv_partitioned_acceleration_structure: x.nv_partitioned_acceleration_structure,
+                    nv_cluster_acceleration_structure: x.nv_cluster_acceleration_structure,
                 };
                 let sampler_mirror_clamp_to_edge =
                     avail_f12.sampler_mirror_clamp_to_edge == vk::TRUE;
@@ -1348,6 +1376,10 @@ impl ComputeRunner {
                     .swapchain_maintenance1(true);
                 let mut on_m5 =
                     vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
+                let mut on_omm =
+                    vk::PhysicalDeviceOpacityMicromapFeaturesEXT::default().micromap(true);
+                let mut on_coop = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default()
+                    .cooperative_matrix(true);
                 if o.shader_clock || o.shader_device_clock {
                     enabled_exts.push(ash::khr::shader_clock::NAME.as_ptr());
                 }
@@ -1407,9 +1439,23 @@ impl ComputeRunner {
                 if o.maintenance5 {
                     enabled_exts.push(ash::khr::maintenance5::NAME.as_ptr());
                 }
+                if use_as && o.opacity_micromap {
+                    enabled_exts.push(ash::ext::opacity_micromap::NAME.as_ptr());
+                }
+                if o.cooperative_matrix {
+                    enabled_exts.push(ash::khr::cooperative_matrix::NAME.as_ptr());
+                }
+                if o.push_descriptor {
+                    enabled_exts.push(ash::khr::push_descriptor::NAME.as_ptr());
+                }
+                if o.amd_anti_lag && wsi {
+                    enabled_exts.push(crate::pacing::VK_AMD_ANTI_LAG_NAME.as_ptr());
+                }
+                let amd_anti_lag = o.amd_anti_lag && wsi;
                 let optional = OptionalFeatures {
                     present_wait,
                     swapchain_maintenance1,
+                    amd_anti_lag,
                     ..o
                 };
 
@@ -1450,6 +1496,12 @@ impl ComputeRunner {
                 }
                 if use_as {
                     dev_ci = dev_ci.push_next(&mut as_feats);
+                }
+                if use_as && o.opacity_micromap {
+                    dev_ci = dev_ci.push_next(&mut on_omm);
+                }
+                if o.cooperative_matrix {
+                    dev_ci = dev_ci.push_next(&mut on_coop);
                 }
                 if o.shader_clock || o.shader_device_clock {
                     dev_ci = dev_ci.push_next(&mut on_clock);
@@ -6808,6 +6860,15 @@ struct OptionalExtensions {
     maintenance5: bool,
     extended_dynamic_state3: bool,
     shader_object: bool,
+    descriptor_buffer: bool,
+    push_descriptor: bool,
+    unified_image_layouts: bool,
+    amd_anti_lag: bool,
+    present_timing: bool,
+    opacity_micromap: bool,
+    cooperative_matrix: bool,
+    nv_partitioned_acceleration_structure: bool,
+    nv_cluster_acceleration_structure: bool,
 }
 
 impl OptionalExtensions {
@@ -6833,6 +6894,19 @@ impl OptionalExtensions {
             maintenance5: has(ash::khr::maintenance5::NAME),
             extended_dynamic_state3: has(ash::ext::extended_dynamic_state3::NAME),
             shader_object: has(ash::ext::shader_object::NAME),
+            descriptor_buffer: has(ash::ext::descriptor_buffer::NAME),
+            push_descriptor: has(ash::khr::push_descriptor::NAME),
+            unified_image_layouts: has(c"VK_KHR_unified_image_layouts"),
+            amd_anti_lag: has(crate::pacing::VK_AMD_ANTI_LAG_NAME),
+            present_timing: has(c"VK_EXT_present_timing"),
+            opacity_micromap: has(ash::ext::opacity_micromap::NAME),
+            cooperative_matrix: has(ash::khr::cooperative_matrix::NAME),
+            nv_partitioned_acceleration_structure: has(
+                crate::rt_ext::VK_NV_PARTITIONED_ACCELERATION_STRUCTURE_NAME,
+            ),
+            nv_cluster_acceleration_structure: has(
+                crate::rt_ext::VK_NV_CLUSTER_ACCELERATION_STRUCTURE_NAME,
+            ),
         }
     }
 }
@@ -6881,6 +6955,26 @@ pub struct OptionalFeatures {
     pub extended_dynamic_state3: bool,
     /// `VK_EXT_shader_object` (probed capability).
     pub shader_object: bool,
+    /// `VK_EXT_descriptor_buffer` (probed capability).
+    pub descriptor_buffer: bool,
+    /// `VK_KHR_push_descriptor` (enabled when supported).
+    pub push_descriptor: bool,
+    /// `VK_KHR_unified_image_layouts` (probed capability).
+    pub unified_image_layouts: bool,
+    /// `VK_AMD_anti_lag` (enabled with WSI when supported).
+    pub amd_anti_lag: bool,
+    /// `VK_EXT_present_timing` (probed capability).
+    pub present_timing: bool,
+    /// `VK_EXT_opacity_micromap` (alpha-tested `RayQuery` OMM bypass).
+    pub opacity_micromap: bool,
+    /// `VK_KHR_cooperative_matrix` (hardware matrix cores for neural denoising).
+    pub cooperative_matrix: bool,
+    /// Hardware supports 16×16×16 FP16 subgroup cooperative matrix GEMM.
+    pub coop_matrix_16x16x16_f16: bool,
+    /// `VK_NV_partitioned_acceleration_structure` (PTLAS).
+    pub nv_partitioned_acceleration_structure: bool,
+    /// `VK_NV_cluster_acceleration_structure` (CLAS).
+    pub nv_cluster_acceleration_structure: bool,
 }
 
 fn driver_cache_size_ok(len: u64) -> bool {
@@ -6903,6 +6997,10 @@ fn compatible_pipeline_cache_header(data: &[u8], props: &vk::PhysicalDevicePrope
 /// Called with a host range before it is imported for the GPU (the
 /// runtime's texture watch opens read-only blocks there).
 pub static BEFORE_HOST_IMPORT: std::sync::OnceLock<fn(u64, u64)> = std::sync::OnceLock::new();
+/// Called when `vkQueueSubmit` fails with `OUT_OF_DEVICE_MEMORY` after initial
+/// reclamation (allows the runtime to disarm read-only watch pages that can
+/// block Windows WDDM `MakeResident`).
+pub static ON_SUBMIT_OOM: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
 fn valid_host_import_range(ptr: usize, size: u64, align: u64, required: u64) -> bool {
     ptr != 0

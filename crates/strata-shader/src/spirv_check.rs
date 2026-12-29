@@ -187,6 +187,11 @@ fn layout(op: u32) -> Option<&'static str> {
         4479 | 6018..=6025 | 6027 | 6028 | 6031 | 6032 => "trii",
         6016 | 6017 | 6026 | 6029 | 6030 => "tri",
         5294 => "iii*i",
+        // SPV_KHR_cooperative_matrix
+        4456 => "riiiii",
+        4457 => "triii*l",
+        4458 => "iiii*l",
+        4459 => "triii*l",
         5295 => "ii",
         _ => return None,
     })
@@ -647,7 +652,7 @@ impl<'a> Checker<'a> {
                 };
                 self.define(res_id, def, at);
             }
-            19..=33 | 5341 | 4472 => self.define_type(inst, res_id),
+            19..=33 | 5341 | 4456 | 4472 => self.define_type(inst, res_id),
             41..=52 | 1 if func.is_none() => {
                 let def = Def {
                     kind: Kind::Value,

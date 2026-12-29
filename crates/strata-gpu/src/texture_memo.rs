@@ -75,6 +75,8 @@ struct Answer {
     len: u64,
     /// The watch's token of the image's bytes, where they are title memory's.
     token: Option<(u64, u64)>,
+    /// Global watch epoch when `token` was last verified (`0` = unverified).
+    watch_epoch: u64,
     since: u64,
     /// The second the evictor last heard of it.
     sec: u64,
@@ -225,13 +227,15 @@ impl TextureCache {
         let kept = self.memo.find(at, &words, dim);
         let none = kept.is_none();
         let clock_sec = self.clock_sec;
+        let cur_watch_ep = super::current_watch_epoch();
         let known = kept.filter(|a| {
             let quiet = self.stamps.quiet_since(a.base, a.len, a.since);
             let same = quiet
                 && a.token.is_none_or(|(len, tok)| {
-                    WATCH
-                        .get()
-                        .is_some_and(|w| (w.token)(a.base, len) == Some(tok))
+                    (cur_watch_ep != 0 && (tok & 1) == 0 && a.watch_epoch == cur_watch_ep)
+                        || WATCH
+                            .get()
+                            .is_some_and(|w| (w.token)(a.base, len) == Some(tok))
                 });
             if keep && !same {
                 missed(if quiet { 2 } else { 1 });
@@ -239,6 +243,7 @@ impl TextureCache {
             same
         });
         let known = known.map(|a| {
+            a.watch_epoch = cur_watch_ep;
             let heard = std::mem::replace(&mut a.sec, clock_sec);
             (a.view, a.slot, heard != clock_sec, (a.base, a.len))
         });
@@ -494,6 +499,7 @@ impl TextureCache {
             base: e.base_address,
             len: (e.footprint as u64).max(e.tight_len),
             token,
+            watch_epoch: 0,
             since: self.stamps.now,
             sec: self.clock_sec,
         })
@@ -533,6 +539,7 @@ mod tests {
             base,
             len: 1,
             token: None,
+            watch_epoch: 0,
             since: 0,
             sec: 0,
         }

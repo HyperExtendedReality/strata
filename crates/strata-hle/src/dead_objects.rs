@@ -1854,7 +1854,7 @@ mod tests {
     #[cfg(windows)]
     fn delete_through_stub(vtable: usize) -> u32 {
         static GOT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        extern "system" fn destructor(_: *const usize, how: u32) {
+        extern "win64" fn destructor(_: *const usize, how: u32) {
             GOT.store(how, std::sync::atomic::Ordering::SeqCst);
         }
         GOT.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -1871,7 +1871,7 @@ mod tests {
         // the system's convention.
         unsafe {
             std::ptr::copy_nonoverlapping(stub.as_ptr(), code as *mut u8, stub.len());
-            std::mem::transmute::<usize, extern "system" fn(*const usize)>(code)(object.as_ptr());
+            std::mem::transmute::<usize, extern "win64" fn(*const usize)>(code)(object.as_ptr());
         }
         GOT.load(std::sync::atomic::Ordering::SeqCst)
     }

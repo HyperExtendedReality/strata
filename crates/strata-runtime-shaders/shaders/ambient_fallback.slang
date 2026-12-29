@@ -633,7 +633,13 @@ void main(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             return;
         }
         was *= min(1.0, dot(found, LUMA) / max(dot(was, LUMA), 1e-6));
-        store_hdr(pc.src_addr, idx, src_fmt, lerp(found, was, saturate(pc.air_multiple)), held.w);
+        // Temporal shading-gradient confidence (Remedy LrgLw8mgffo): shorten history on
+        // rapid lighting changes, smooth more aggressively on static surfaces.
+        float l_found = dot(found, LUMA);
+        float l_was = dot(was, LUMA);
+        float grad = abs(l_found - l_was) / max(max(l_found, l_was), 1e-4);
+        float adaptive_share = saturate(pc.air_multiple * lerp(1.0, 0.35, saturate(grad * 1.5)));
+        store_hdr(pc.src_addr, idx, src_fmt, lerp(found, was, adaptive_share), held.w);
     } else if (pc.mode == 7u) {
         // LEARN: before PLACE, so the places are still those of the picture the
         // cells' light was kept from.
@@ -751,9 +757,24 @@ void main(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(pc.width, pc.height) * float2(PX, PY)), uint2(PX - 1u, PY - 1u));
         uint at0 = (q.y * PX + q.x) * 3u;
         float3 seen_there = float3(points[at0].w, points[at0 + 1u].w, points[at0 + 2u].w);
+        // Henyey-Greenstein directional phase modulation along view ray vs local SH gradient
+        // (Enshrouded FPPfbkN2W6I): preserves light shafts without lifting dark interior fog.
+        float3 sh_dir = float3(
+            dot(points[at0].xyz, LUMA),
+            dot(points[at0 + 1u].xyz, LUMA),
+            dot(points[at0 + 2u].xyz, LUMA)
+        );
+        float sh_len = length(sh_dir);
+        float hg = 1.0;
+        if (sh_len > 1e-5) {
+            float cos_t = clamp(sh_dir.z / sh_len, -1.0, 1.0);
+            float g = 0.45;
+            float denom = max(1.0 + g * g - 2.0 * g * cos_t, 1e-3);
+            hg = clamp((1.0 - g * g) / (denom * sqrt(denom)), 0.5, 2.0);
+        }
         float far = float(at.z) / float(max(pc.depth_slices, 1u));
         float room = max(dot(cells[CELLS].xyz, LUMA) * pc.carry, 1e-4);
-        float here = max(dot(seen_there, LUMA) * pc.carry, 1e-4);
+        float here = max(dot(seen_there, LUMA) * pc.carry * hg, 1e-4);
         float ref_luma = sky_cap ? lerp(min(room, here), here, far * far) : lerp(room, here, far);
         float cap = pc.air_multiple * ref_luma;
         float has = dot(c, LUMA);

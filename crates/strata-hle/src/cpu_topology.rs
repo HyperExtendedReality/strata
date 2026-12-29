@@ -211,9 +211,115 @@ pub fn detect_largest_l3_ccd_mask() -> Option<u64> {
     })
 }
 
+/// Returns whether `scx_lavd` (`sched_ext`) is active on Linux so single-core
+/// pinning yields to the kernel's latency-aware virtual-deadline scheduler.
+pub fn is_scx_lavd_active() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/sys/kernel/sched_ext/root/ops")
+            .map(|s| s.trim().contains("lavd"))
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Best-effort Linux EEVDF fair time-slice hint via `SYS_sched_setattr` (nr 314).
+/// `slice_us`: `200` for prompt/present threads, `500` for frame threads, `0` for default.
+pub fn set_linux_eevdf_slice_us(slice_us: u64) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        const SYS_SCHED_SETATTR: i64 = 314;
+        #[repr(C)]
+        struct SchedAttr {
+            size: u32,
+            sched_policy: u32,
+            sched_flags: u64,
+            sched_nice: i32,
+            sched_priority: u32,
+            sched_runtime: u64,
+            sched_deadline: u64,
+            sched_period: u64,
+            sched_util_min: u32,
+            sched_util_max: u32,
+        }
+        let attr = SchedAttr {
+            size: std::mem::size_of::<SchedAttr>() as u32,
+            sched_policy: 0, // SCHED_OTHER
+            sched_flags: 0,
+            sched_nice: 0,
+            sched_priority: 0,
+            sched_runtime: slice_us.saturating_mul(1000),
+            sched_deadline: 0,
+            sched_period: 0,
+            sched_util_min: 0,
+            sched_util_max: 0,
+        };
+        unsafe extern "C" {
+            fn syscall(num: i64, ...) -> i64;
+        }
+        unsafe { syscall(SYS_SCHED_SETATTR, 0i32, &attr as *const SchedAttr, 0u32) == 0 }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = slice_us;
+        false
+    }
+}
+
+/// Parses Linux sysfs `/sys/devices/system/cpu/cpuN` topology (core_id + L3 cache id).
+#[cfg(target_os = "linux")]
+pub fn probe_linux_sysfs_topology() -> Vec<HostCpu> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let Some(idx_str) = s.strip_prefix("cpu") else {
+            continue;
+        };
+        let Ok(index) = idx_str.parse::<u8>() else {
+            continue;
+        };
+        let base = entry.path();
+        let core = std::fs::read_to_string(base.join("topology/core_id"))
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .unwrap_or(index);
+        let l3 = std::fs::read_to_string(base.join("cache/index3/id"))
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .unwrap_or(0);
+        out.push(HostCpu {
+            index,
+            core,
+            efficiency_class: 0,
+            l3_cache_index: l3,
+        });
+    }
+    out.sort_by_key(|c| c.index);
+    out
+}
+
 #[cfg(not(windows))]
 pub fn detect_largest_l3_ccd_mask() -> Option<u64> {
-    None
+    #[cfg(target_os = "linux")]
+    {
+        if is_scx_lavd_active() {
+            return None;
+        }
+        let cpus = probe_linux_sysfs_topology();
+        let mask = primary_ccd_affinity_mask(&cpus);
+        (mask != 0).then_some(mask)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 /// Returns the affinity bitmask of logical processors sharing the primary (first)
@@ -373,7 +479,7 @@ unsafe extern "system" {
 /// Remaps a guest `SetThreadAffinityMask` call onto the host physical-core /
 /// largest-L3 layout (or passes through if `STRATA_RAW_AFFINITY` is set).
 #[cfg(windows)]
-pub unsafe extern "system" fn set_thread_affinity_mask_remapped(
+pub unsafe extern "win64" fn set_thread_affinity_mask_remapped(
     thread: *mut c_void,
     mask: usize,
 ) -> usize {
@@ -393,7 +499,7 @@ pub unsafe extern "system" fn set_thread_affinity_mask_remapped(
 /// Remaps a guest `SetThreadGroupAffinity` call onto the host physical-core /
 /// largest-L3 layout (avoiding SMT sibling crowding on Windows).
 #[cfg(windows)]
-pub unsafe extern "system" fn set_thread_group_affinity_remapped(
+pub unsafe extern "win64" fn set_thread_group_affinity_remapped(
     thread: *mut c_void,
     group_affinity: *const c_void,
     previous_group_affinity: *mut c_void,
@@ -420,7 +526,7 @@ pub unsafe extern "system" fn set_thread_group_affinity_remapped(
 }
 
 #[cfg(not(windows))]
-pub unsafe extern "system" fn set_thread_affinity_mask_remapped(
+pub unsafe extern "win64" fn set_thread_affinity_mask_remapped(
     _thread: *mut c_void,
     mask: usize,
 ) -> usize {
@@ -428,7 +534,7 @@ pub unsafe extern "system" fn set_thread_affinity_mask_remapped(
 }
 
 #[cfg(not(windows))]
-pub unsafe extern "system" fn set_thread_group_affinity_remapped(
+pub unsafe extern "win64" fn set_thread_group_affinity_remapped(
     _thread: *mut c_void,
     group_affinity: *const c_void,
     _previous_group_affinity: *mut c_void,
@@ -437,7 +543,7 @@ pub unsafe extern "system" fn set_thread_group_affinity_remapped(
 }
 
 #[cfg(windows)]
-unsafe extern "system" fn set_thread_ideal_processor(thread: *mut c_void, ideal: u32) -> u32 {
+unsafe extern "win64" fn set_thread_ideal_processor(thread: *mut c_void, ideal: u32) -> u32 {
     // MAXIMUM_PROCESSORS (32) queries the current ideal processor.
     let host = if ideal >= 32 {
         ideal
@@ -448,7 +554,7 @@ unsafe extern "system" fn set_thread_ideal_processor(thread: *mut c_void, ideal:
 }
 
 #[cfg(windows)]
-unsafe extern "system" fn set_process_affinity_mask(process: *mut c_void, mask: usize) -> i32 {
+unsafe extern "win64" fn set_process_affinity_mask(process: *mut c_void, mask: usize) -> i32 {
     let m = host_mask(mask as u64, host_order()) as usize;
     unsafe { host_set_process_affinity_mask(process, m) }
 }
@@ -456,7 +562,7 @@ unsafe extern "system" fn set_process_affinity_mask(process: *mut c_void, mask: 
 /// `XSetThreadProcessor(thread, processor)`: the thread runs on that console
 /// processor (an ideal processor plus a one-processor affinity).
 #[cfg(windows)]
-unsafe extern "system" fn x_set_thread_processor(thread: *mut c_void, processor: u32) -> u32 {
+unsafe extern "win64" fn x_set_thread_processor(thread: *mut c_void, processor: u32) -> u32 {
     let host = host_processor(processor, host_order());
     unsafe {
         host_set_thread_ideal_processor(thread, host);

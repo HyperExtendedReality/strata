@@ -27,14 +27,14 @@ const MODE_AT: usize = 0x3c;
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static WRITES: AtomicU64 = AtomicU64::new(0);
 
-type Unlock = unsafe extern "system" fn(usize, usize, usize, usize) -> usize;
+type Unlock = unsafe extern "win64" fn(usize, usize, usize, usize) -> usize;
 
 /// Whether a lock of `mode` may have written.
 fn writes(mode: u8) -> bool {
     matches!(mode, 2..=5)
 }
 
-unsafe extern "system" fn unlocked(lock: usize, b: usize, c: usize, d: usize) -> usize {
+unsafe extern "win64" fn unlocked(lock: usize, b: usize, c: usize, d: usize) -> usize {
     // Read before the close, which may clear the lock.
     // SAFETY: the title's lock object, valid for the call when non-null.
     let written = (lock != 0)

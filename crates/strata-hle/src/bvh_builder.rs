@@ -64,7 +64,7 @@ pub struct BuildInputsHeader {
     pub descs_layout: u32,
 }
 
-unsafe extern "system" fn bvh_ctor(
+unsafe extern "win64" fn bvh_ctor(
     this: *mut c_void,
     _device: *mut c_void,
     _use_async: u8,
@@ -72,7 +72,7 @@ unsafe extern "system" fn bvh_ctor(
     this
 }
 
-unsafe extern "system" fn bvh_dtor(_this: *mut c_void) {}
+unsafe extern "win64" fn bvh_dtor(_this: *mut c_void) {}
 
 /// `XboxBvhBuilder` operating mode (controlled by `STRATA_RT_MODE=off|native|dual`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,7 +93,7 @@ pub fn builder_mode() -> BvhBuilderMode {
     }
 }
 
-unsafe extern "system" fn bvh_build_batched_2x(
+unsafe extern "win64" fn bvh_build_batched_2x(
     _this: *mut c_void,
     _cmd_list: *const c_void,
     count: u32,
@@ -127,7 +127,7 @@ unsafe extern "system" fn bvh_build_batched_2x(
     }
 }
 
-unsafe extern "system" fn bvh_copy(
+unsafe extern "win64" fn bvh_copy(
     _this: *mut c_void,
     _cmd_list: *const c_void,
     dst_va: u64,
@@ -149,7 +149,7 @@ unsafe extern "system" fn bvh_copy(
     }
 }
 
-unsafe extern "system" fn bvh_prebuild(
+unsafe extern "win64" fn bvh_prebuild(
     _this: *mut c_void,
     inputs: *const BuildInputsHeader,
     _stream_desc: *const c_void,
@@ -256,7 +256,7 @@ pub fn rehydrate_batch_ordered(
     (rehydrated, deferred_copies)
 }
 
-unsafe extern "system" fn bvh_rehydrate_batched_2x(
+unsafe extern "win64" fn bvh_rehydrate_batched_2x(
     _this: *mut c_void,
     _cmd_list: *const c_void,
     count: u32,
@@ -288,7 +288,7 @@ unsafe extern "system" fn bvh_rehydrate_batched_2x(
     S_OK
 }
 
-unsafe extern "system" fn bvh_set_64bit_morton(_this: *mut c_void, enable: u8) {
+unsafe extern "win64" fn bvh_set_64bit_morton(_this: *mut c_void, enable: u8) {
     USE_64BIT_MORTON.store(enable != 0, Ordering::Relaxed);
 }
 

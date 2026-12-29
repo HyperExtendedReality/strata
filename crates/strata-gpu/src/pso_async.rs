@@ -14,6 +14,140 @@ use std::time::{Duration, Instant};
 
 /// Default per-bind backstop timeout in milliseconds (3000 ms).
 pub const DEFAULT_BIND_BACKSTOP_MS: u64 = 3000;
+
+/// Dedicated worker slots reserved for [`CompileLane::Urgent`] and
+/// [`CompileLane::Ahead`] so background shader scans never stall active draws.
+pub const URGENT_WORKERS: usize = 2;
+/// Byte threshold above which a shader compile acquires [`HeavyCompileGate`].
+pub const HEAVY_SHADER_BYTES: usize = 256 * 1024;
+
+/// 9-lane priority scheduling for async shader/pipeline compilation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum CompileLane {
+    Urgent = 0,
+    Ahead = 1,
+    Reach = 2,
+    First = 3,
+    Soon = 4,
+    Follow = 5,
+    Later = 6,
+    Scan = 7,
+    Specialize = 8,
+}
+
+impl CompileLane {
+    pub const fn is_urgent(self) -> bool {
+        matches!(self, Self::Urgent | Self::Ahead)
+    }
+}
+
+/// Multi-lane priority queue with urgent-worker slot reservation.
+#[derive(Debug)]
+pub struct PriorityCompileQueue<T> {
+    lanes: [std::collections::VecDeque<T>; 9],
+    total_workers: usize,
+    active_workers: usize,
+}
+
+impl<T> PriorityCompileQueue<T> {
+    pub fn new(total_workers: usize) -> Self {
+        Self {
+            lanes: std::array::from_fn(|_| std::collections::VecDeque::new()),
+            total_workers: total_workers.max(1),
+            active_workers: 0,
+        }
+    }
+
+    pub fn push(&mut self, lane: CompileLane, item: T) {
+        self.lanes[lane as usize].push_back(item);
+    }
+
+    /// Pops the highest-priority eligible job, reserving [`URGENT_WORKERS`] slots
+    /// exclusively for urgent/ahead lanes when `total_workers > URGENT_WORKERS`.
+    pub fn pop_next(&mut self) -> Option<(CompileLane, T)> {
+        if self.active_workers >= self.total_workers {
+            return None;
+        }
+        let bg_cap = self.total_workers.saturating_sub(URGENT_WORKERS).max(1);
+        let allow_bg = self.active_workers < bg_cap;
+        let all = [
+            CompileLane::Urgent,
+            CompileLane::Ahead,
+            CompileLane::Reach,
+            CompileLane::First,
+            CompileLane::Soon,
+            CompileLane::Follow,
+            CompileLane::Later,
+            CompileLane::Scan,
+            CompileLane::Specialize,
+        ];
+        for lane in all {
+            if !lane.is_urgent() && !allow_bg {
+                continue;
+            }
+            if let Some(item) = self.lanes[lane as usize].pop_front() {
+                self.active_workers += 1;
+                return Some((lane, item));
+            }
+        }
+        None
+    }
+
+    pub fn finish_one(&mut self) {
+        self.active_workers = self.active_workers.saturating_sub(1);
+    }
+
+    pub fn len(&self) -> usize {
+        self.lanes.iter().map(|q| q.len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Bounds concurrent heavy (>256 KiB) shader compiles to cap peak driver RAM.
+#[derive(Debug)]
+pub struct HeavyCompileGate {
+    max_concurrent: usize,
+    in_flight: AtomicUsize,
+}
+
+impl HeavyCompileGate {
+    pub const fn new(max_concurrent: usize) -> Self {
+        Self {
+            max_concurrent: if max_concurrent == 0 {
+                1
+            } else {
+                max_concurrent
+            },
+            in_flight: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn try_acquire(&self) -> bool {
+        let mut cur = self.in_flight.load(AtomicOrdering::Acquire);
+        loop {
+            if cur >= self.max_concurrent {
+                return false;
+            }
+            match self.in_flight.compare_exchange_weak(
+                cur,
+                cur + 1,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    pub fn release(&self) {
+        self.in_flight.fetch_sub(1, AtomicOrdering::Release);
+    }
+}
 /// Default cumulative per-frame graphics bind stall budget in milliseconds (1000 ms).
 pub const DEFAULT_FRAME_STALL_BUDGET_MS: u64 = 1000;
 /// Default non-screen pass PSO wait budget (`STRATA_PIPELINE_WAIT_MS`, 40 ms).
@@ -1243,5 +1377,31 @@ mod tests {
         assert!(should_retain_drawn_pso(true, 4096, 2048));
         assert!(!should_retain_drawn_pso(false, 4096, 2048));
         assert!(!should_retain_drawn_pso(true, 1024, 2048));
+    }
+
+    #[test]
+    fn priority_compile_queue_reserves_urgent_slots_and_heavy_gate_caps() {
+        let mut q = PriorityCompileQueue::new(4);
+        q.push(CompileLane::Scan, "scan1");
+        q.push(CompileLane::Scan, "scan2");
+        q.push(CompileLane::Scan, "scan3");
+        // With 4 total workers and URGENT_WORKERS=2, bg cap is 2.
+        assert_eq!(q.pop_next(), Some((CompileLane::Scan, "scan1")));
+        assert_eq!(q.pop_next(), Some((CompileLane::Scan, "scan2")));
+        assert_eq!(q.pop_next(), None);
+
+        // Urgent work still runs in the reserved slots.
+        q.push(CompileLane::Urgent, "urgent1");
+        assert_eq!(q.pop_next(), Some((CompileLane::Urgent, "urgent1")));
+        q.finish_one();
+        q.finish_one();
+        assert_eq!(q.pop_next(), Some((CompileLane::Scan, "scan3")));
+
+        let gate = HeavyCompileGate::new(2);
+        assert!(gate.try_acquire());
+        assert!(gate.try_acquire());
+        assert!(!gate.try_acquire());
+        gate.release();
+        assert!(gate.try_acquire());
     }
 }

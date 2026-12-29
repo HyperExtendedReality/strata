@@ -41,6 +41,189 @@ const PAGE_GUARD: u32 = 0x100;
 const WRITE_WATCH_FLAG_RESET: u32 = 1;
 pub const PAGE: usize = 4096;
 
+/// Lock-free 2-level atomic dirty-page bitmap for O(dirty) page draining.
+pub struct DirtyRadix {
+    words: Vec<std::sync::atomic::AtomicU64>,
+    pages: usize,
+}
+
+impl DirtyRadix {
+    pub fn new(pages: usize) -> Self {
+        let n_words = pages.div_ceil(64).max(1);
+        let words = (0..n_words)
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect();
+        Self { words, pages }
+    }
+
+    #[inline]
+    pub fn mark(&self, page_idx: usize) {
+        if page_idx < self.pages {
+            self.words[page_idx / 64].fetch_or(
+                1u64 << (page_idx % 64),
+                std::sync::atomic::Ordering::Release,
+            );
+        }
+    }
+
+    /// Drains all marked page byte-offsets `(offset, len)` joined into contiguous runs.
+    pub fn drain_ranges(&self, reset: bool) -> Vec<(usize, usize)> {
+        let mut offsets = Vec::new();
+        for (wi, atom) in self.words.iter().enumerate() {
+            let mut bits = if reset {
+                atom.swap(0, std::sync::atomic::Ordering::AcqRel)
+            } else {
+                atom.load(std::sync::atomic::Ordering::Acquire)
+            };
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                let page_idx = wi * 64 + bit;
+                if page_idx < self.pages {
+                    offsets.push(page_idx * PAGE);
+                }
+                bits &= bits - 1;
+            }
+        }
+        join_pages(&offsets, PAGE)
+    }
+}
+
+/// Probes whether Linux `SYS_userfaultfd` (user-mode-only) is permitted by the kernel.
+pub fn probe_linux_pagemap_scan() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        const SYS_USERFAULTFD: i64 = 323;
+        const O_CLOEXEC: i64 = 0x80000;
+        const O_NONBLOCK: i64 = 0x800;
+        const UFFD_USER_MODE_ONLY: i64 = 1;
+        unsafe extern "C" {
+            fn syscall(num: i64, ...) -> i64;
+            fn close(fd: i32) -> i32;
+        }
+        let fd = unsafe {
+            syscall(
+                SYS_USERFAULTFD,
+                O_CLOEXEC | O_NONBLOCK | UFFD_USER_MODE_ONLY,
+            )
+        } as i32;
+        if fd >= 0 {
+            unsafe { close(fd) };
+            return true;
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Minimum contiguous all-zero modified span (64 KiB) to coalesce into a
+/// `vkCmdFillBuffer(..., 0)` instead of staging a host copy.
+pub const MIN_ZERO_FILL_BYTES: usize = 64 * 1024;
+
+/// `STRATA_ZERO_FILL_COALESCE`: coalesce modified >=64 KiB all-zero spans into
+/// `vkCmdFillBuffer` (default on; `0`/`off`/`false` disables).
+pub fn zero_fill_coalesce_enabled() -> bool {
+    !matches!(
+        crate::envx::var("STRATA_ZERO_FILL_COALESCE")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+/// Word-granular dirty upload operation produced by [`diff_dirty_words_and_zeros`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirtyOp {
+    Copy { offset: usize, len: usize },
+    ZeroFill { offset: usize, len: usize },
+}
+
+/// Diffs `current` against `baseline` at 4-byte word granularity so unchanged
+/// words inside a dirty page are skipped (avoiding clobbering adjacent GPU
+/// writes). When `coalesce_zeros` is true, contiguous modified all-zero runs
+/// of at least [`MIN_ZERO_FILL_BYTES`] emit [`DirtyOp::ZeroFill`].
+pub fn diff_dirty_words_and_zeros(
+    current: &[u8],
+    baseline: &[u8],
+    coalesce_zeros: bool,
+) -> Vec<DirtyOp> {
+    let n = current.len().min(baseline.len());
+    let mut ops = Vec::new();
+    let words = n / 4;
+    let mut i = 0usize;
+    while i < words {
+        let off = i * 4;
+        let cur = u32::from_ne_bytes(current[off..off + 4].try_into().unwrap());
+        let old = u32::from_ne_bytes(baseline[off..off + 4].try_into().unwrap());
+        if cur == old {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        if coalesce_zeros && cur == 0 {
+            let mut z = i;
+            while z < words {
+                let o = z * 4;
+                let c = u32::from_ne_bytes(current[o..o + 4].try_into().unwrap());
+                let b = u32::from_ne_bytes(baseline[o..o + 4].try_into().unwrap());
+                if c == 0 && b != 0 {
+                    z += 1;
+                } else {
+                    break;
+                }
+            }
+            let z_bytes = (z - run_start) * 4;
+            if z_bytes >= MIN_ZERO_FILL_BYTES {
+                ops.push(DirtyOp::ZeroFill {
+                    offset: run_start * 4,
+                    len: z_bytes,
+                });
+                i = z;
+                continue;
+            }
+        }
+        while i < words {
+            let o = i * 4;
+            let c = u32::from_ne_bytes(current[o..o + 4].try_into().unwrap());
+            let b = u32::from_ne_bytes(baseline[o..o + 4].try_into().unwrap());
+            if c == b {
+                break;
+            }
+            i += 1;
+        }
+        let copy_off = run_start * 4;
+        let copy_len = (i - run_start) * 4;
+        if let Some(DirtyOp::Copy { offset, len }) = ops.last_mut()
+            && *offset + *len == copy_off
+        {
+            *len += copy_len;
+        } else {
+            ops.push(DirtyOp::Copy {
+                offset: copy_off,
+                len: copy_len,
+            });
+        }
+    }
+    let tail_start = words * 4;
+    if tail_start < n && current[tail_start..n] != baseline[tail_start..n] {
+        let tail_len = n - tail_start;
+        if let Some(DirtyOp::Copy { offset, len }) = ops.last_mut()
+            && *offset + *len == tail_start
+        {
+            *len += tail_len;
+        } else {
+            ops.push(DirtyOp::Copy {
+                offset: tail_start,
+                len: tail_len,
+            });
+        }
+    }
+    ops
+}
+
 /// Default gap threshold (8 MiB) for coalescing nearby `GetWriteWatch` queries
 /// into a single kernel call (eliminating 30–70 µs per-buffer syscall overhead).
 pub const WATCH_AHEAD_GAP: u64 = 8 * 1024 * 1024;
@@ -869,5 +1052,41 @@ mod write_watch_hardening_tests {
             merged,
             vec![(0x1000_0000, 0x30_0000), (0x2000_0000, 0x10_0000)]
         );
+    }
+
+    #[test]
+    fn diff_dirty_words_skips_unchanged_and_coalesces_large_zeros() {
+        let mut base = vec![0x55u8; MIN_ZERO_FILL_BYTES + 16];
+        let mut cur = base.clone();
+        // Modify 1 word at offset 4, leave offset 0 and 8 untouched.
+        cur[4..8].copy_from_slice(&0x1234_5678u32.to_ne_bytes());
+        // Zero-fill a 64 KiB region starting at offset 16.
+        cur[16..16 + MIN_ZERO_FILL_BYTES].fill(0);
+
+        let ops = diff_dirty_words_and_zeros(&cur, &base, true);
+        assert_eq!(
+            ops,
+            vec![
+                DirtyOp::Copy { offset: 4, len: 4 },
+                DirtyOp::ZeroFill {
+                    offset: 16,
+                    len: MIN_ZERO_FILL_BYTES
+                },
+            ]
+        );
+
+        // With coalescing disabled, the zeroed region becomes a Copy.
+        let ops_no_zero = diff_dirty_words_and_zeros(&cur, &base, false);
+        assert_eq!(
+            ops_no_zero,
+            vec![
+                DirtyOp::Copy { offset: 4, len: 4 },
+                DirtyOp::Copy {
+                    offset: 16,
+                    len: MIN_ZERO_FILL_BYTES
+                },
+            ]
+        );
+        let _ = &mut base;
     }
 }

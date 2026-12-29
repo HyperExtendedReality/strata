@@ -70,7 +70,7 @@ fn set_last_error(code: u32) {
 }
 
 /// `BOOL AllocateTitlePhysicalPages(HANDLE process, ULONG type, SIZE_T* count, ULONG_PTR* pages)`.
-pub unsafe extern "system" fn allocate_title_physical_pages(
+pub unsafe extern "win64" fn allocate_title_physical_pages(
     _process: *mut c_void,
     _page_type: u32,
     count: *mut usize,
@@ -90,7 +90,7 @@ pub unsafe extern "system" fn allocate_title_physical_pages(
 }
 
 /// `BOOL FreeTitlePhysicalPages(HANDLE process, SIZE_T count, ULONG_PTR* pages)`.
-pub unsafe extern "system" fn free_title_physical_pages(
+pub unsafe extern "win64" fn free_title_physical_pages(
     _process: *mut c_void,
     count: usize,
     pages: *mut usize,
@@ -103,7 +103,7 @@ pub unsafe extern "system" fn free_title_physical_pages(
 }
 
 /// `PVOID MapTitlePhysicalPages(PVOID address, SIZE_T count, ULONG type, ULONG protect, ULONG_PTR* pages)`.
-pub unsafe extern "system" fn map_title_physical_pages(
+pub unsafe extern "win64" fn map_title_physical_pages(
     address: *mut c_void,
     count: usize,
     _page_type: u32,
@@ -128,7 +128,7 @@ pub unsafe extern "system" fn map_title_physical_pages(
 }
 
 /// `UINT GetConsoleType()`: the same device-type value `XSystemGetDeviceType` reports.
-pub unsafe extern "system" fn get_console_type() -> u32 {
+pub unsafe extern "win64" fn get_console_type() -> u32 {
     crate::config::runtime().console.model.xsystem_device_type()
 }
 
@@ -164,7 +164,7 @@ fn host_os_version() -> (u32, u32, u32) {
 }
 
 /// `void GetSystemOSVersion(SYSTEM_OS_VERSION_INFO* out)`.
-pub unsafe extern "system" fn get_system_os_version(out: *mut SystemOsVersionInfo) {
+pub unsafe extern "win64" fn get_system_os_version(out: *mut SystemOsVersionInfo) {
     if out.is_null() {
         return;
     }
@@ -175,7 +175,7 @@ pub unsafe extern "system" fn get_system_os_version(out: *mut SystemOsVersionInf
 /// `BOOL GetThreadName(HANDLE thread, PWSTR buffer, SIZE_T length, SIZE_T* required)`:
 /// the thread description in UTF-16 code units (no terminator counted in
 /// `required`; the buffer must have room for it).
-pub unsafe extern "system" fn get_thread_name(
+pub unsafe extern "win64" fn get_thread_name(
     thread: *mut c_void,
     buffer: *mut u16,
     length: usize,
@@ -286,7 +286,7 @@ pub(crate) fn title_memory_used_bytes(total: u64, phys_bytes: u64) -> u64 {
 }
 
 /// `BOOL TitleMemoryStatus(TITLEMEMORYSTATUS*)` (and the job-object variant).
-pub unsafe extern "system" fn title_memory_status(out: *mut TitleMemoryStatus) -> i32 {
+pub unsafe extern "win64" fn title_memory_status(out: *mut TitleMemoryStatus) -> i32 {
     if out.is_null()
         || unsafe { (out as *const u32).read_unaligned() }
             < std::mem::size_of::<TitleMemoryStatus>() as u32
@@ -332,7 +332,7 @@ pub(crate) fn apply_title_memory_status(status: &mut MemoryStatusEx, limit: u64,
 /// `BOOL GlobalMemoryStatusEx(LPMEMORYSTATUSEX)`: reports the console title
 /// memory budget rather than raw host RAM so titles size their pools for the
 /// target console profile.
-pub unsafe extern "system" fn global_memory_status_ex(status: *mut MemoryStatusEx) -> i32 {
+pub unsafe extern "win64" fn global_memory_status_ex(status: *mut MemoryStatusEx) -> i32 {
     if status.is_null()
         || unsafe { (*status).length } < std::mem::size_of::<MemoryStatusEx>() as u32
     {
@@ -355,7 +355,7 @@ pub unsafe extern "system" fn global_memory_status_ex(status: *mut MemoryStatusE
 
 /// `BOOL DisableThreadLibraryCalls(HMODULE)`: succeeds for title-loaded DLLs
 /// (which are not registered with the Windows loader) and forwards host modules.
-pub unsafe extern "system" fn disable_thread_library_calls(module: *mut c_void) -> i32 {
+pub unsafe extern "win64" fn disable_thread_library_calls(module: *mut c_void) -> i32 {
     if module.is_null() {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
@@ -363,7 +363,7 @@ pub unsafe extern "system" fn disable_thread_library_calls(module: *mut c_void) 
     if crate::title::module_by_handle(module as usize).is_some() {
         return 1;
     }
-    type F = unsafe extern "system" fn(*mut c_void) -> i32;
+    type F = unsafe extern "win64" fn(*mut c_void) -> i32;
     match unsafe { host_kernel32::<F>("DisableThreadLibraryCalls") } {
         Some(real) => unsafe { real(module) },
         None => 1,
@@ -372,7 +372,7 @@ pub unsafe extern "system" fn disable_thread_library_calls(module: *mut c_void) 
 
 /// `BOOL SetThreadGroupAffinity(HANDLE, const GROUP_AFFINITY*, PGROUP_AFFINITY)`:
 /// remaps the guest processor mask onto the host physical-core / largest-L3 layout.
-pub unsafe extern "system" fn set_thread_group_affinity(
+pub unsafe extern "win64" fn set_thread_group_affinity(
     thread: *mut c_void,
     group_affinity: *const c_void,
     previous_group_affinity: *mut c_void,
@@ -391,7 +391,7 @@ pub unsafe extern "system" fn set_thread_group_affinity(
 }
 
 /// `BOOL ToolingMemoryStatus(UINT32* status)`: no tooling memory in retail.
-pub unsafe extern "system" fn tooling_memory_status(out: *mut u32) -> i32 {
+pub unsafe extern "win64" fn tooling_memory_status(out: *mut u32) -> i32 {
     if out.is_null() || unsafe { out.read_unaligned() } < 40 {
         set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
@@ -411,11 +411,11 @@ unsafe fn host_kernel32<F: Copy>(name: &str) -> Option<F> {
 }
 
 type ReadFileFn =
-    unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut u32, *mut c_void) -> i32;
+    unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut u32, *mut c_void) -> i32;
 type ReadFileExFn =
-    unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void, *mut c_void) -> i32;
+    unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *mut c_void, *mut c_void) -> i32;
 type WriteFileFn =
-    unsafe extern "system" fn(*mut c_void, *const c_void, u32, *mut u32, *mut c_void) -> i32;
+    unsafe extern "win64" fn(*mut c_void, *const c_void, u32, *mut u32, *mut c_void) -> i32;
 
 fn prepare_kernel_io_buffer(ptr: u64, len: u64, async_io: bool, write: bool) {
     if ptr == 0 || len == 0 {
@@ -434,7 +434,7 @@ fn prepare_kernel_io_buffer(ptr: u64, len: u64, async_io: bool, write: bool) {
 
 /// `ReadFile` wrapper: commits demand-commit reservations and opens guarded
 /// mirrors before the OS kernel writes directly to the title buffer.
-unsafe extern "system" fn read_file_guarded(
+unsafe extern "win64" fn read_file_guarded(
     file: *mut c_void,
     buf: *mut c_void,
     len: u32,
@@ -471,7 +471,7 @@ unsafe extern "system" fn read_file_guarded(
 }
 
 /// `ReadFileEx` wrapper: always asynchronous.
-unsafe extern "system" fn read_file_ex_guarded(
+unsafe extern "win64" fn read_file_ex_guarded(
     file: *mut c_void,
     buf: *mut c_void,
     len: u32,
@@ -489,7 +489,7 @@ unsafe extern "system" fn read_file_ex_guarded(
 
 /// `WriteFile` wrapper: commits demand-commit reservations before the OS kernel
 /// reads `buf` or writes `*written`.
-unsafe extern "system" fn write_file_guarded(
+unsafe extern "win64" fn write_file_guarded(
     file: *mut c_void,
     buf: *const c_void,
     len: u32,
@@ -602,7 +602,7 @@ fn console_mode_dword() -> u32 {
     }
 }
 
-unsafe extern "system" fn reg_open_key_w(
+unsafe extern "win64" fn reg_open_key_w(
     hkey: *mut c_void,
     subkey: *const u16,
     out: *mut *mut c_void,
@@ -623,12 +623,12 @@ unsafe extern "system" fn reg_open_key_w(
     unsafe {
         std::mem::transmute::<
             usize,
-            unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> i32,
+            unsafe extern "win64" fn(*mut c_void, *const u16, *mut *mut c_void) -> i32,
         >(real)(hkey, subkey, out)
     }
 }
 
-unsafe extern "system" fn reg_open_key_ex_w(
+unsafe extern "win64" fn reg_open_key_ex_w(
     hkey: *mut c_void,
     subkey: *const u16,
     options: u32,
@@ -651,12 +651,12 @@ unsafe extern "system" fn reg_open_key_ex_w(
     unsafe {
         std::mem::transmute::<
             usize,
-            unsafe extern "system" fn(*mut c_void, *const u16, u32, u32, *mut *mut c_void) -> i32,
+            unsafe extern "win64" fn(*mut c_void, *const u16, u32, u32, *mut *mut c_void) -> i32,
         >(real)(hkey, subkey, options, sam, out)
     }
 }
 
-unsafe extern "system" fn reg_query_value_ex_w(
+unsafe extern "win64" fn reg_query_value_ex_w(
     hkey: *mut c_void,
     value_name: *const u16,
     reserved: *mut u32,
@@ -709,7 +709,7 @@ unsafe extern "system" fn reg_query_value_ex_w(
     unsafe {
         std::mem::transmute::<
             usize,
-            unsafe extern "system" fn(
+            unsafe extern "win64" fn(
                 *mut c_void,
                 *const u16,
                 *mut u32,
@@ -721,7 +721,7 @@ unsafe extern "system" fn reg_query_value_ex_w(
     }
 }
 
-unsafe extern "system" fn reg_close_key(hkey: *mut c_void) -> i32 {
+unsafe extern "win64" fn reg_close_key(hkey: *mut c_void) -> i32 {
     if hkey as usize == OEM_KEY_HANDLE {
         return ERROR_SUCCESS;
     }
@@ -731,7 +731,7 @@ unsafe extern "system" fn reg_close_key(hkey: *mut c_void) -> i32 {
     }
     // SAFETY: advapi32's `RegCloseKey`.
     unsafe {
-        std::mem::transmute::<usize, unsafe extern "system" fn(*mut c_void) -> i32>(real)(hkey)
+        std::mem::transmute::<usize, unsafe extern "win64" fn(*mut c_void) -> i32>(real)(hkey)
     }
 }
 

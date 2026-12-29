@@ -131,7 +131,7 @@ static LONGEST_US: AtomicU64 = AtomicU64::new(0);
 
 /// In place of the wait: `counter` is the queue's second counter, `mine` the
 /// place before this thread's, `next` its own.
-extern "system" fn open_in_turn(counter: usize, mine: u32, next: u32) {
+extern "win64" fn open_in_turn(counter: usize, mine: u32, next: u32) {
     // SAFETY: the 16-bit counter the title's `lock cmpxchg` changes.
     let counter = unsafe { &*(counter as *const AtomicU16) };
     let (mine, next) = (mine as u16, next as u16);
@@ -283,7 +283,7 @@ mod tests {
         code.extend_from_slice(&wait);
         let at = place_code(&code).unwrap();
         // SAFETY: the code just placed, `(queue, mine, next)`.
-        let put: extern "system" fn(*mut u16, u32, u32) -> u32 = unsafe { std::mem::transmute(at) };
+        let put: extern "win64" fn(*mut u16, u32, u32) -> u32 = unsafe { std::mem::transmute(at) };
         let mut queue = [0u16; 16];
         queue[10] = 7;
         assert_eq!(put(queue.as_mut_ptr(), 7, 8), 7);

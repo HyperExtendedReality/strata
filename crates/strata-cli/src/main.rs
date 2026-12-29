@@ -115,7 +115,7 @@ fn cpu_baseline_ok() -> bool {
 /// title's programs in about three quarters (compute) and two thirds (mesh) of
 /// the time. Only Rust's allocations go through it; the title's own and the
 /// driver's stay on the system's heaps.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -123,7 +123,7 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// it is used, for a lower commit charge. The numbers are mimalloc v3's
 /// `mi_option_e`, which `libmimalloc-sys` 0.1.49 builds: check them again when
 /// it changes. `MIMALLOC_*` variables still win over these defaults.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn tune_allocator() {
     const PURGE_DELAY: i32 = 15;
     const PAGE_COMMIT_ON_DEMAND: i32 = 40;
@@ -140,8 +140,50 @@ fn tune_allocator() {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn cmd_run_linux(path: &str) {
+    let pe_path = std::path::Path::new(path);
+    let _peb = strata_hle::linux_teb::ensure_process_peb();
+    let _teb = strata_hle::linux_teb::install_thread_teb();
+    let _veh = strata_hle::veh::VehGuard::install();
+
+    let bytes = match std::fs::read(pe_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("[FAIL] failed to read {}: {e}", pe_path.display());
+            std::process::exit(1);
+        }
+    };
+    let mapped =
+        match strata_hle::linux_loader::LinuxMappedImage::load(&bytes, pe_path.to_path_buf()) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("[FAIL] native Linux PE mapping failed: {e}");
+                std::process::exit(1);
+            }
+        };
+    // Promote mapped code/data sections to 2 MiB transparent huge pages.
+    unsafe {
+        let _ = strata_gpu::far_pages::promote_hugepages(mapped.base, mapped.size);
+    }
+    eprintln!(
+        "[strata-linux] mapped {} at {:#x} ({} bytes), entry {:#x}",
+        pe_path.display(),
+        mapped.base as usize,
+        mapped.size,
+        mapped.entry_point
+    );
+    if mapped.entry_point == 0 {
+        eprintln!("[FAIL] PE32+ image has no entry point");
+        std::process::exit(1);
+    }
+    let entry: extern "win64" fn() -> i32 = unsafe { std::mem::transmute(mapped.entry_point) };
+    let code = entry();
+    std::process::exit(code);
+}
+
 fn main() {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     tune_allocator();
     #[cfg(target_arch = "x86_64")]
     if !cpu_baseline_ok() {
@@ -233,19 +275,24 @@ fn main() {
             strata_hle::working_set::keep();
             cmd_run(path);
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        "run" => {
+            let usage = "Usage: strata-cli run <path-to-exe> [options...]";
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            if has_help_flag(&args) {
+                println!("{usage}");
+                return;
+            }
+            let Some(path) = first_positional_path(&args, RUN_VALUE_FLAGS) else {
+                eprintln!("{usage}");
+                std::process::exit(1);
+            };
+            cmd_run_linux(path);
+        }
+        #[cfg(all(not(windows), not(target_os = "linux")))]
         "run" => {
             eprintln!(
-                "[UNSUPPORTED] Native non-Windows guest execution via `strata-cli run` is not yet wired."
-            );
-            eprintln!(
-                "  - PE32+ mapping, relocation, IAT binding, and TLS template helpers exist in `strata-hle/src/linux_loader.rs` (dry-run / unit-tested only)."
-            );
-            eprintln!(
-                "  - For Linux GPU pipeline verification, run `strata-cli smoke --require-gpu`."
-            );
-            eprintln!(
-                "  - For Wine/Proton host runner status, see `docs/HOST_RUNNERS.md` and `docs/LINUX_PROTON.md`."
+                "[UNSUPPORTED] Native non-Windows guest execution via `strata-cli run` is not supported on this OS."
             );
             std::process::exit(2);
         }

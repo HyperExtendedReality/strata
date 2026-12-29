@@ -29,9 +29,9 @@ const E_OUTOFMEMORY: i32 = 0x8007_000E_u32 as i32;
 const E_NOTIMPL: i32 = 0x8000_4001_u32 as i32;
 const QUEUE_MAGIC: u64 = 0x5354_5251_5545_5545; // "STRQUEUE"
 
-type NativeCallback = unsafe extern "system" fn(*mut c_void, bool);
-type TerminatedCallback = unsafe extern "system" fn(*mut c_void);
-type MonitorCallback = unsafe extern "system" fn(*mut c_void, *mut Queue, u32);
+type NativeCallback = unsafe extern "win64" fn(*mut c_void, bool);
+type TerminatedCallback = unsafe extern "win64" fn(*mut c_void);
+type MonitorCallback = unsafe extern "win64" fn(*mut c_void, *mut Queue, u32);
 
 /// What a port runs: a title callback `(context, canceled)` or Strata's own.
 enum Work {
@@ -563,7 +563,7 @@ pub fn submit_completion(queue_handle: usize, cb: Box<dyn FnOnce() + Send>) -> b
 // XTaskQueue exports
 // ---------------------------------------------------------------------------
 
-unsafe extern "system" fn xtq_create(work: u32, completion: u32, out: *mut *mut Queue) -> i32 {
+unsafe extern "win64" fn xtq_create(work: u32, completion: u32, out: *mut *mut Queue) -> i32 {
     let (Some(w), Some(c)) = (Mode::from_raw(work), Mode::from_raw(completion)) else {
         return E_INVALIDARG;
     };
@@ -581,7 +581,7 @@ fn ports() -> &'static Mutex<HashMap<usize, Arc<Port>>> {
     P.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-unsafe extern "system" fn xtq_get_port(h: *mut Queue, port: u32, out: *mut *mut c_void) -> i32 {
+unsafe extern "win64" fn xtq_get_port(h: *mut Queue, port: u32, out: *mut *mut c_void) -> i32 {
     let h = resolve_queue(h);
     let (Some(q), false) = (queue(h), out.is_null()) else {
         return E_INVALIDARG;
@@ -598,7 +598,7 @@ unsafe extern "system" fn xtq_get_port(h: *mut Queue, port: u32, out: *mut *mut 
     S_OK
 }
 
-unsafe extern "system" fn xtq_create_composite(
+unsafe extern "win64" fn xtq_create_composite(
     work: *mut c_void,
     completion: *mut c_void,
     out: *mut *mut Queue,
@@ -616,7 +616,7 @@ unsafe extern "system" fn xtq_create_composite(
     S_OK
 }
 
-unsafe extern "system" fn xtq_duplicate(h: *mut Queue, out: *mut *mut Queue) -> i32 {
+unsafe extern "win64" fn xtq_duplicate(h: *mut Queue, out: *mut *mut Queue) -> i32 {
     let h = resolve_queue(h);
     let (Some(q), false) = (queue(h), out.is_null()) else {
         return E_INVALIDARG;
@@ -626,7 +626,7 @@ unsafe extern "system" fn xtq_duplicate(h: *mut Queue, out: *mut *mut Queue) -> 
     S_OK
 }
 
-unsafe extern "system" fn xtq_close(h: *mut Queue) {
+unsafe extern "win64" fn xtq_close(h: *mut Queue) {
     let Some(q) = queue(h) else { return };
     if h as usize == *process_queue().lock().unwrap_or_else(|e| e.into_inner())
         && q.refs.load(Ordering::Acquire) <= 1
@@ -644,7 +644,7 @@ unsafe extern "system" fn xtq_close(h: *mut Queue) {
     }
 }
 
-unsafe extern "system" fn xtq_dispatch(h: *mut Queue, port: u32, timeout_ms: u32) -> bool {
+unsafe extern "win64" fn xtq_dispatch(h: *mut Queue, port: u32, timeout_ms: u32) -> bool {
     let h = resolve_queue(h);
     let Some(q) = queue(h) else { return false };
     match q.port(port) {
@@ -655,7 +655,7 @@ unsafe extern "system" fn xtq_dispatch(h: *mut Queue, port: u32, timeout_ms: u32
     }
 }
 
-unsafe extern "system" fn xtq_submit(
+unsafe extern "win64" fn xtq_submit(
     h: *mut Queue,
     port: u32,
     ctx: *mut c_void,
@@ -668,7 +668,7 @@ unsafe extern "system" fn xtq_submit(
     q.submit(h, port, Work::Native(cb, ctx as usize))
 }
 
-unsafe extern "system" fn xtq_submit_delayed(
+unsafe extern "win64" fn xtq_submit_delayed(
     h: *mut Queue,
     port: u32,
     delay_ms: u32,
@@ -698,7 +698,7 @@ unsafe extern "system" {
     fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
 }
 
-unsafe extern "system" fn xtq_register_waiter(
+unsafe extern "win64" fn xtq_register_waiter(
     h: *mut Queue,
     port: u32,
     wait: *mut c_void,
@@ -781,7 +781,7 @@ unsafe extern "system" fn xtq_register_waiter(
     }
 }
 
-unsafe extern "system" fn xtq_unregister_waiter(h: *mut Queue, token: u64) {
+unsafe extern "win64" fn xtq_unregister_waiter(h: *mut Queue, token: u64) {
     if let Some(q) = queue(resolve_queue(h))
         && let Some(stop) = q
             .waiters
@@ -793,7 +793,7 @@ unsafe extern "system" fn xtq_unregister_waiter(h: *mut Queue, token: u64) {
     }
 }
 
-unsafe extern "system" fn xtq_register_monitor(
+unsafe extern "win64" fn xtq_register_monitor(
     h: *mut Queue,
     ctx: *mut c_void,
     cb: Option<MonitorCallback>,
@@ -813,7 +813,7 @@ unsafe extern "system" fn xtq_register_monitor(
     S_OK
 }
 
-unsafe extern "system" fn xtq_unregister_monitor(h: *mut Queue, token: u64) {
+unsafe extern "win64" fn xtq_unregister_monitor(h: *mut Queue, token: u64) {
     if let Some(q) = queue(resolve_queue(h)) {
         let mut monitors = q.monitors.lock().unwrap_or_else(|e| e.into_inner());
         monitors.retain(|m| m.0 != token);
@@ -825,7 +825,7 @@ unsafe extern "system" fn xtq_unregister_monitor(h: *mut Queue, token: u64) {
 /// `bool XTaskQueueIsEmpty(XTaskQueueHandle, XTaskQueuePort)`: nothing queued on the
 /// port, and nothing admitted but unfinished on the queue (delayed callbacks count
 /// as admitted). An invalid port or handle reports empty.
-unsafe extern "system" fn xtq_is_empty(handle: *mut Queue, port: u32) -> bool {
+unsafe extern "win64" fn xtq_is_empty(handle: *mut Queue, port: u32) -> bool {
     let Some(q) = queue(handle) else { return true };
     let Some(p) = q.port(port) else { return true };
     let queued = !p.items.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
@@ -838,7 +838,7 @@ unsafe extern "system" fn xtq_is_empty(handle: *mut Queue, port: u32) -> bool {
     !queued && in_flight == 0
 }
 
-unsafe extern "system" fn xtq_terminate(
+unsafe extern "win64" fn xtq_terminate(
     h: *mut Queue,
     wait: bool,
     ctx: *mut c_void,
@@ -888,7 +888,7 @@ unsafe extern "system" fn xtq_terminate(
     S_OK
 }
 
-unsafe extern "system" fn xtq_get_process_queue(out: *mut *mut Queue) -> bool {
+unsafe extern "win64" fn xtq_get_process_queue(out: *mut *mut Queue) -> bool {
     if out.is_null() {
         return false;
     }
@@ -906,7 +906,7 @@ unsafe extern "system" fn xtq_get_process_queue(out: *mut *mut Queue) -> bool {
     }
 }
 
-unsafe extern "system" fn xtq_set_process_queue(h: *mut Queue) {
+unsafe extern "win64" fn xtq_set_process_queue(h: *mut Queue) {
     if let Some(q) = queue(h) {
         q.refs.fetch_add(1, Ordering::AcqRel);
     }
@@ -932,8 +932,8 @@ struct ProviderData {
     context: *mut c_void,
 }
 
-type Provider = unsafe extern "system" fn(u32, *const ProviderData) -> i32;
-type AsyncWork = unsafe extern "system" fn(*mut XAsyncBlock) -> i32;
+type Provider = unsafe extern "win64" fn(u32, *const ProviderData) -> i32;
+type AsyncWork = unsafe extern "win64" fn(*mut XAsyncBlock) -> i32;
 
 #[derive(Clone, Copy)]
 struct ProviderState {
@@ -994,7 +994,7 @@ fn notify(block: *mut XAsyncBlock) {
     }
 }
 
-unsafe extern "system" fn xasync_begin(
+unsafe extern "win64" fn xasync_begin(
     block: *mut XAsyncBlock,
     context: *mut c_void,
     _identity: *const c_void,
@@ -1037,7 +1037,7 @@ unsafe extern "system" fn xasync_begin(
     S_OK
 }
 
-unsafe extern "system" fn xasync_schedule(block: *mut XAsyncBlock, delay_ms: u32) -> i32 {
+unsafe extern "win64" fn xasync_schedule(block: *mut XAsyncBlock, delay_ms: u32) -> i32 {
     if block.is_null() {
         return E_INVALIDARG;
     }
@@ -1090,7 +1090,7 @@ unsafe extern "system" fn xasync_schedule(block: *mut XAsyncBlock, delay_ms: u32
     )
 }
 
-unsafe extern "system" fn xasync_complete(block: *mut XAsyncBlock, hr: i32, required: usize) {
+unsafe extern "win64" fn xasync_complete(block: *mut XAsyncBlock, hr: i32, required: usize) {
     if block.is_null() {
         return;
     }
@@ -1116,7 +1116,7 @@ unsafe extern "system" fn xasync_complete(block: *mut XAsyncBlock, hr: i32, requ
     notify(block);
 }
 
-unsafe extern "system" fn xasync_get_result(
+unsafe extern "win64" fn xasync_get_result(
     block: *mut XAsyncBlock,
     _identity: *const c_void,
     size: usize,
@@ -1188,7 +1188,7 @@ fn legacy_result(block: *mut c_void, size: usize, buffer: *mut c_void, used: *mu
     status
 }
 
-unsafe extern "system" fn xasync_get_status(block: *mut XAsyncBlock, wait: bool) -> i32 {
+unsafe extern "win64" fn xasync_get_status(block: *mut XAsyncBlock, wait: bool) -> i32 {
     if block.is_null() {
         return E_INVALIDARG;
     }
@@ -1213,7 +1213,7 @@ unsafe extern "system" fn xasync_get_status(block: *mut XAsyncBlock, wait: bool)
     crate::gdk_services::status(block.cast(), wait)
 }
 
-unsafe extern "system" fn xasync_get_result_size(block: *mut XAsyncBlock, out: *mut usize) -> i32 {
+unsafe extern "win64" fn xasync_get_result_size(block: *mut XAsyncBlock, out: *mut usize) -> i32 {
     if block.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
@@ -1239,7 +1239,7 @@ unsafe extern "system" fn xasync_get_result_size(block: *mut XAsyncBlock, out: *
     }
 }
 
-unsafe extern "system" fn xasync_cancel(block: *mut XAsyncBlock) {
+unsafe extern "win64" fn xasync_cancel(block: *mut XAsyncBlock) {
     let Some(st) = providers()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1256,7 +1256,7 @@ unsafe extern "system" fn xasync_cancel(block: *mut XAsyncBlock) {
 }
 
 /// `XAsyncRun`: a provider whose DoWork is `work`.
-unsafe extern "system" fn run_provider(op: u32, data: *const ProviderData) -> i32 {
+unsafe extern "win64" fn run_provider(op: u32, data: *const ProviderData) -> i32 {
     let d = unsafe { &*data };
     match op {
         OP_BEGIN => unsafe { xasync_schedule(d.async_block, 0) },
@@ -1269,7 +1269,7 @@ unsafe extern "system" fn run_provider(op: u32, data: *const ProviderData) -> i3
     }
 }
 
-unsafe extern "system" fn xasync_run(block: *mut XAsyncBlock, work: Option<AsyncWork>) -> i32 {
+unsafe extern "win64" fn xasync_run(block: *mut XAsyncBlock, work: Option<AsyncWork>) -> i32 {
     let Some(work) = work else {
         return E_INVALIDARG;
     };
@@ -1326,7 +1326,7 @@ mod tests {
     static HITS: AtomicUsize = AtomicUsize::new(0);
     static CANCELED: AtomicUsize = AtomicUsize::new(0);
 
-    unsafe extern "system" fn count(_: *mut c_void, canceled: bool) {
+    unsafe extern "win64" fn count(_: *mut c_void, canceled: bool) {
         if canceled {
             CANCELED.fetch_add(1, Ordering::SeqCst);
         } else {
@@ -1393,7 +1393,7 @@ mod tests {
         }
     }
 
-    unsafe extern "system" fn provider(op: u32, d: *const ProviderData) -> i32 {
+    unsafe extern "win64" fn provider(op: u32, d: *const ProviderData) -> i32 {
         let d = unsafe { &*d };
         match op {
             OP_BEGIN => unsafe { xasync_schedule(d.async_block, 0) },
@@ -1409,7 +1409,7 @@ mod tests {
         }
     }
 
-    unsafe extern "system" fn work(_: *mut XAsyncBlock) -> i32 {
+    unsafe extern "win64" fn work(_: *mut XAsyncBlock) -> i32 {
         0x8000_4005_u32 as i32 // E_FAIL
     }
 
@@ -1521,7 +1521,7 @@ mod tests {
             ran: AtomicUsize,
             canceled: AtomicUsize,
         }
-        unsafe extern "system" fn cb(ctx: *mut c_void, canceled: bool) {
+        unsafe extern "win64" fn cb(ctx: *mut c_void, canceled: bool) {
             let r = unsafe { &*(ctx as *const Rec) };
             if canceled {
                 r.canceled.fetch_add(1, Ordering::Relaxed);
@@ -1604,7 +1604,7 @@ mod tests {
             started: AtomicBool,
             finished: AtomicBool,
         }
-        unsafe extern "system" fn slow_cb(ctx: *mut c_void, canceled: bool) {
+        unsafe extern "win64" fn slow_cb(ctx: *mut c_void, canceled: bool) {
             let st = unsafe { &*(ctx as *const State) };
             if !canceled {
                 st.started.store(true, Ordering::Release);
@@ -1696,7 +1696,7 @@ mod tests {
             ran: AtomicUsize,
             canceled_at_termination: AtomicUsize,
         }
-        unsafe extern "system" fn cb(ctx: *mut c_void, canceled: bool) {
+        unsafe extern "win64" fn cb(ctx: *mut c_void, canceled: bool) {
             let r = unsafe { &*(ctx as *const Rec) };
             if canceled {
                 r.canceled.fetch_add(1, Ordering::SeqCst);
@@ -1704,7 +1704,7 @@ mod tests {
                 r.ran.fetch_add(1, Ordering::SeqCst);
             }
         }
-        unsafe extern "system" fn done(ctx: *mut c_void) {
+        unsafe extern "win64" fn done(ctx: *mut c_void) {
             let r = unsafe { &*(ctx as *const Rec) };
             r.canceled_at_termination
                 .store(r.canceled.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
@@ -1753,7 +1753,7 @@ mod tests {
         }
         static FIRED: AtomicUsize = AtomicUsize::new(0);
         static CANCELED_WAITS: AtomicUsize = AtomicUsize::new(0);
-        unsafe extern "system" fn on_wait(_: *mut c_void, canceled: bool) {
+        unsafe extern "win64" fn on_wait(_: *mut c_void, canceled: bool) {
             if canceled {
                 CANCELED_WAITS.fetch_add(1, Ordering::SeqCst);
             } else {

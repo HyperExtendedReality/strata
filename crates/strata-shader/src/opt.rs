@@ -69,6 +69,7 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
     // `s_and_saveexec_b64` + `s_cbranch_execnz`) into straight-line NonUniformEXT
     // indexing before constant folding, CSE, and DCE.
     let waterfall_report = crate::sampler::rewrite_sampler_waterfalls(module);
+    let _fused_waterfalls = crate::waterfall::fuse_waterfalls(module);
     __phase("opt:waterfalls");
     crate::ballots::take_where_made(module);
     for tag in &waterfall_report.non_uniform_tags {

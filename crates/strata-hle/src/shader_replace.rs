@@ -13,6 +13,33 @@ use std::sync::OnceLock;
 const SPIRV_MAGIC: u32 = 0x0723_0203;
 const STAGES: [&str; 4] = ["vertex", "pixel", "compute", "mesh"];
 
+/// Policy for native shader replacements (`STRATA_FAST_SHADERS`: `auto` | `1` | `0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FastShaderPolicy {
+    #[default]
+    Auto,
+    All,
+    Off,
+}
+
+impl FastShaderPolicy {
+    pub fn from_env() -> Self {
+        Self::parse(crate::envx::var("STRATA_FAST_SHADERS").ok().as_deref())
+    }
+
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("0" | "false" | "off" | "no") => Self::Off,
+            Some("1" | "true" | "on" | "yes" | "all") => Self::All,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn enabled(self) -> bool {
+        self != Self::Off
+    }
+}
+
 struct Store {
     by_stage: HashMap<(u64, &'static str), Vec<u32>>,
     hashes: std::collections::HashSet<u64>,
@@ -141,5 +168,14 @@ mod tests {
         assert_eq!(decode_spirv(&valid[..19]), None);
         let bad_magic = [0u8; 20];
         assert_eq!(decode_spirv(&bad_magic), None);
+    }
+
+    #[test]
+    fn fast_shader_policy_parses_defaults_and_overrides() {
+        assert_eq!(FastShaderPolicy::parse(None), FastShaderPolicy::Auto);
+        assert_eq!(FastShaderPolicy::parse(Some("1")), FastShaderPolicy::All);
+        assert_eq!(FastShaderPolicy::parse(Some("off")), FastShaderPolicy::Off);
+        assert!(FastShaderPolicy::Auto.enabled());
+        assert!(!FastShaderPolicy::Off.enabled());
     }
 }

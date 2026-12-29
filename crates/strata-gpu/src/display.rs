@@ -665,17 +665,14 @@ pub fn apply_post_passes(
         let tail = &hud.frametimes_ms[hud.frametimes_ms.len().saturating_sub(120)..];
         samples[..tail.len()].copy_from_slice(tail);
         let bytes: Vec<u8> = samples.iter().flat_map(|f| f.to_le_bytes()).collect();
-        let mut times = runner.alloc_bda_buffer(bytes.len() as u64)?;
-        // SAFETY: the buffer holds `bytes.len()` bytes.
-        unsafe { times.as_mut_slice::<u8>(bytes.len()) }.copy_from_slice(&bytes);
-        let times_bda = times.bda;
-        let r = region_pass(
+        region_pass_with_host(
             runner,
             frame,
             rect,
             4,
             strata_runtime_shaders::OVERLAY_HUD_SPV,
-            |bda| {
+            Some(&bytes),
+            |bda, times_bda| {
                 // The region buffer is the box itself: a `w`×`h` framebuffer.
                 crate::passes::overlay_hud_push(
                     bda,
@@ -689,9 +686,7 @@ pub fn apply_post_passes(
                     tail.len() as u32,
                 )
             },
-        );
-        runner.free_bda_buffer(times);
-        r?;
+        )?;
     }
     if let Some(b) = &post.banner
         && hud_format(frame.format)
@@ -900,6 +895,245 @@ pub fn upscale_image(
 
 /// Copies `rect` of `img` into a tight BDA buffer, dispatches `spv` over it
 /// (8×8 groups; `push` gets the buffer address) and copies it back.
+/// `STRATA_ASYNC_POST_PASSES`: submit HUD/ambient/banner post-passes
+/// asynchronously on a 4-slot command+scratch ring instead of stalling on a
+/// synchronous CPU fence wait (default on; `0` / `off` / `false` disables).
+pub fn async_post_passes_enabled() -> bool {
+    parse_async_post_passes(crate::envx::var("STRATA_ASYNC_POST_PASSES").ok().as_deref())
+}
+
+fn parse_async_post_passes(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+const POST_RING_SLOTS: usize = 4;
+
+struct PostSlot {
+    pool: vk::CommandPool,
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    vram_buf: Option<crate::runner::BdaBuffer>,
+    vram_cap: u64,
+    host_buf: Option<crate::runner::BdaBuffer>,
+    host_cap: u64,
+}
+
+struct PostRing {
+    device_raw: u64,
+    slots: Vec<PostSlot>,
+    next: usize,
+}
+
+// SAFETY: Vulkan handles are only accessed while holding `POST_RING` mutex
+// and submitted under `runner.queue_lock`.
+unsafe impl Send for PostRing {}
+
+static POST_RING: std::sync::Mutex<Option<PostRing>> = std::sync::Mutex::new(None);
+
+fn region_pass_async(
+    runner: &ComputeRunner,
+    img: &GpuImage,
+    rect: [u32; 4],
+    bpp: u64,
+    spv: &[u8],
+    host_bytes: Option<&[u8]>,
+    push: impl FnOnce(u64, u64) -> Vec<u8>,
+) -> Result<(), GpuError> {
+    use ash::vk::Handle as _;
+    let [x, y, w, h] = rect;
+    let needed = u64::from(w) * u64::from(h) * bpp;
+    let pipeline = runner.pipeline_for_now(&crate::passes::spirv_words(spv), None)?;
+    let layout = runner.pipe_layout;
+    let dev_raw = runner.device.handle().as_raw();
+
+    let mut guard = POST_RING.lock().unwrap_or_else(|e| e.into_inner());
+    let needs_init = guard
+        .as_ref()
+        .is_none_or(|r| r.device_raw != dev_raw || r.slots.len() != POST_RING_SLOTS);
+    if needs_init {
+        let mut slots = Vec::with_capacity(POST_RING_SLOTS);
+        for _ in 0..POST_RING_SLOTS {
+            let pool = unsafe {
+                runner.device.create_command_pool(
+                    &vk::CommandPoolCreateInfo::default()
+                        .queue_family_index(runner.queue_family)
+                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                    None,
+                )?
+            };
+            let cmd = unsafe {
+                runner.device.allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )?[0]
+            };
+            let fence = unsafe {
+                runner.device.create_fence(
+                    &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
+                    None,
+                )?
+            };
+            slots.push(PostSlot {
+                pool,
+                cmd,
+                fence,
+                vram_buf: None,
+                vram_cap: 0,
+                host_buf: None,
+                host_cap: 0,
+            });
+        }
+        *guard = Some(PostRing {
+            device_raw: dev_raw,
+            slots,
+            next: 0,
+        });
+    }
+    let ring = guard.as_mut().unwrap();
+    let idx = ring.next % POST_RING_SLOTS;
+    ring.next = ring.next.wrapping_add(1);
+    let slot = &mut ring.slots[idx];
+
+    // Wait only on this slot from 4 frames ago (already signaled in steady state).
+    unsafe {
+        runner
+            .device
+            .wait_for_fences(&[slot.fence], true, 5_000_000_000)?;
+        runner.device.reset_fences(&[slot.fence])?;
+    }
+    if slot.vram_cap < needed || slot.vram_buf.is_none() {
+        if let Some(old) = slot.vram_buf.take() {
+            runner.free_bda_buffer(old);
+        }
+        let alloc_size = needed.max(4096).next_power_of_two();
+        slot.vram_buf = Some(runner.alloc_vram_bda_buffer(alloc_size, &[])?);
+        slot.vram_cap = alloc_size;
+    }
+    let host_bda = if let Some(bytes) = host_bytes {
+        let h_needed = bytes.len() as u64;
+        if slot.host_cap < h_needed || slot.host_buf.is_none() {
+            if let Some(old) = slot.host_buf.take() {
+                runner.free_bda_buffer(old);
+            }
+            let alloc_size = h_needed.max(512).next_power_of_two();
+            slot.host_buf = Some(runner.alloc_bda_buffer(alloc_size)?);
+            slot.host_cap = alloc_size;
+        }
+        let hbuf = slot.host_buf.as_mut().unwrap();
+        // SAFETY: `hbuf` was allocated with at least `bytes.len()` bytes.
+        unsafe { hbuf.as_mut_slice::<u8>(bytes.len()) }.copy_from_slice(bytes);
+        hbuf.bda
+    } else {
+        0
+    };
+    let buf = slot.vram_buf.as_ref().unwrap();
+    let pc = push(buf.bda, host_bda);
+    let buffer = buf.buffer;
+    let region = [vk::BufferImageCopy::default()
+        .image_subresource(
+            vk::ImageSubresourceLayers::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .layer_count(1),
+        )
+        .image_offset(vk::Offset3D {
+            x: x as i32,
+            y: y as i32,
+            z: 0,
+        })
+        .image_extent(vk::Extent3D {
+            width: w,
+            height: h,
+            depth: 1,
+        })];
+
+    let cmd = slot.cmd;
+    let fence = slot.fence;
+    unsafe {
+        runner
+            .device
+            .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
+        runner.device.begin_command_buffer(
+            cmd,
+            &vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+        )?;
+        let mem = |src_stage, src_access, dst_stage, dst_access| {
+            [vk::MemoryBarrier2::default()
+                .src_stage_mask(src_stage)
+                .src_access_mask(src_access)
+                .dst_stage_mask(dst_stage)
+                .dst_access_mask(dst_access)]
+        };
+        barrier_image(
+            &runner.device,
+            cmd,
+            img,
+            vk::ImageLayout::GENERAL,
+            vk::ImageLayout::GENERAL,
+        );
+        runner.device.cmd_copy_image_to_buffer(
+            cmd,
+            img.image,
+            vk::ImageLayout::GENERAL,
+            buffer,
+            &region,
+        );
+        let b = mem(
+            vk::PipelineStageFlags2::COPY,
+            vk::AccessFlags2::TRANSFER_WRITE,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+        );
+        runner
+            .device
+            .cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&b));
+        runner
+            .device
+            .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+        runner
+            .device
+            .cmd_push_constants(cmd, layout, crate::layout::PUSH_STAGES, 0, &pc);
+        runner
+            .device
+            .cmd_dispatch(cmd, w.div_ceil(8), h.div_ceil(8), 1);
+        let b = mem(
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_WRITE,
+            vk::PipelineStageFlags2::COPY,
+            vk::AccessFlags2::TRANSFER_READ,
+        );
+        runner
+            .device
+            .cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&b));
+        runner.device.cmd_copy_buffer_to_image(
+            cmd,
+            buffer,
+            img.image,
+            vk::ImageLayout::GENERAL,
+            &region,
+        );
+        barrier_image(
+            &runner.device,
+            cmd,
+            img,
+            vk::ImageLayout::GENERAL,
+            vk::ImageLayout::GENERAL,
+        );
+        runner.device.end_command_buffer(cmd)?;
+        let _q = runner.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let cmds = [cmd];
+        let submits = [vk::SubmitInfo::default().command_buffers(&cmds)];
+        runner.device.queue_submit(runner.queue, &submits, fence)?;
+    }
+    let _ = slot.pool;
+    Ok(())
+}
+
 fn region_pass(
     runner: &ComputeRunner,
     img: &GpuImage,
@@ -908,10 +1142,34 @@ fn region_pass(
     spv: &[u8],
     push: impl FnOnce(u64) -> Vec<u8>,
 ) -> Result<(), GpuError> {
+    region_pass_with_host(runner, img, rect, bpp, spv, None, |bda, _| push(bda))
+}
+
+fn region_pass_with_host(
+    runner: &ComputeRunner,
+    img: &GpuImage,
+    rect: [u32; 4],
+    bpp: u64,
+    spv: &[u8],
+    host_bytes: Option<&[u8]>,
+    push: impl FnOnce(u64, u64) -> Vec<u8>,
+) -> Result<(), GpuError> {
+    if async_post_passes_enabled() && !cfg!(test) {
+        return region_pass_async(runner, img, rect, bpp, spv, host_bytes, push);
+    }
+    let host_buf = if let Some(bytes) = host_bytes {
+        let mut b = runner.alloc_bda_buffer(bytes.len() as u64)?;
+        // SAFETY: the buffer holds `bytes.len()` bytes.
+        unsafe { b.as_mut_slice::<u8>(bytes.len()) }.copy_from_slice(bytes);
+        Some(b)
+    } else {
+        None
+    };
+    let host_bda = host_buf.as_ref().map_or(0, |b| b.bda);
     let [x, y, w, h] = rect;
     let pipeline = runner.pipeline_for_now(&crate::passes::spirv_words(spv), None)?;
     let buf = runner.alloc_vram_bda_buffer(u64::from(w) * u64::from(h) * bpp, &[])?;
-    let pc = push(buf.bda);
+    let pc = push(buf.bda, host_bda);
     let layout = runner.pipe_layout;
     let region = [vk::BufferImageCopy::default()
         .image_subresource(
@@ -973,6 +1231,9 @@ fn region_pass(
         );
     });
     runner.free_bda_buffer(buf);
+    if let Some(hb) = host_buf {
+        runner.free_bda_buffer(hb);
+    }
     result
 }
 

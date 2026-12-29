@@ -41,6 +41,9 @@ pub struct FrontBackTrackConfig {
     pub mask_split: bool,
     /// Default-off on RDNA 4 to avoid closest-hit `AnyHit` `Proceed()` stalls.
     pub closest_hit_anyhit_proceed: bool,
+    /// When `true` (`STRATA_RT_OMM=1` or `VK_EXT_opacity_micromap` active),
+    /// resolved opaque/transparent OMM micro-triangles bypass shader `AnyHit`.
+    pub opacity_micromap_bypass: bool,
 }
 
 impl Default for FrontBackTrackConfig {
@@ -49,6 +52,7 @@ impl Default for FrontBackTrackConfig {
             two_pass_tmax_preshrink: false,
             mask_split: true,
             closest_hit_anyhit_proceed: false,
+            opacity_micromap_bypass: false,
         }
     }
 }
@@ -60,6 +64,7 @@ impl FrontBackTrackConfig {
             two_pass_tmax_preshrink: false,
             mask_split: true,
             closest_hit_anyhit_proceed: false,
+            opacity_micromap_bypass: false,
         }
     }
 
@@ -69,16 +74,20 @@ impl FrontBackTrackConfig {
             two_pass_tmax_preshrink: true,
             mask_split: true,
             closest_hit_anyhit_proceed: false,
+            opacity_micromap_bypass: false,
         }
     }
 
     /// Reads `FrontBackTrackConfig` from environment (`STRATA_FBT_TWO_PASS=1`
-    /// enables two-pass `t_max` pre-shrink; default is single-pass).
+    /// enables two-pass `t_max` pre-shrink; `STRATA_RT_OMM=1` enables OMM AnyHit bypass).
     pub fn from_env() -> Self {
         let two_pass =
             crate::envx::var_os("STRATA_FBT_TWO_PASS").is_some_and(|v| v != "0" && !v.is_empty());
+        let omm_bypass =
+            crate::envx::var_os("STRATA_RT_OMM").is_some_and(|v| v != "0" && !v.is_empty());
         Self {
             two_pass_tmax_preshrink: two_pass,
+            opacity_micromap_bypass: omm_bypass,
             ..Self::default()
         }
     }

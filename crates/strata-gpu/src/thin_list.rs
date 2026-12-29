@@ -217,6 +217,12 @@ pub struct AccelBuild {
     pub geometries: Vec<AccelGeometry>,
     /// Top level: `D3D12_RAYTRACING_INSTANCE_DESC` array address and count.
     pub instances: (u64, u32),
+    /// Optional source acceleration structure VA for `PERFORM_UPDATE` refits (0 = in-place `dest`).
+    #[serde(default)]
+    pub source: u64,
+    /// Sanitized `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS`.
+    #[serde(default)]
+    pub flags: u32,
 }
 
 /// Which depth/stencil aspects a clear writes.

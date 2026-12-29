@@ -33,7 +33,7 @@ pub fn register_page_guard_tracker(tracker: Arc<PageGuardTracker>) {
 unsafe extern "system" {
     fn AddVectoredExceptionHandler(
         first: u32,
-        handler: unsafe extern "system" fn(*mut ExceptionPointers) -> i32,
+        handler: unsafe extern "win64" fn(*mut ExceptionPointers) -> i32,
     ) -> *mut c_void;
     fn RemoveVectoredExceptionHandler(handle: *mut c_void) -> u32;
     #[cfg(not(target_arch = "x86_64"))]
@@ -275,10 +275,15 @@ impl VehGuard {
 
     #[cfg(not(windows))]
     pub fn install() -> Option<Self> {
-        // On Unix, illegal-instruction emulation hooks SIGILL via sigaction.
-        Some(Self {
-            handle: std::ptr::null_mut(),
-        })
+        if crate::linux_fault::install() {
+            strata_gpu::guard_blocks::handler_installed(true);
+            crate::tex_watch::handler_installed(true);
+            Some(Self {
+                handle: 1usize as *mut c_void,
+            })
+        } else {
+            None
+        }
     }
 
     pub fn emulated_count() -> u64 {
@@ -306,11 +311,17 @@ impl Drop for VehGuard {
             crate::tex_watch::handler_installed(false);
             unsafe { RemoveVectoredExceptionHandler(self.handle) };
         }
+        #[cfg(not(windows))]
+        if !self.handle.is_null() {
+            strata_gpu::guard_blocks::handler_installed(false);
+            crate::tex_watch::handler_installed(false);
+            crate::linux_fault::uninstall();
+        }
     }
 }
 
 #[cfg(windows)]
-unsafe extern "system" fn console_veh_handler(info: *mut ExceptionPointers) -> i32 {
+unsafe extern "win64" fn console_veh_handler(info: *mut ExceptionPointers) -> i32 {
     if info.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
     }

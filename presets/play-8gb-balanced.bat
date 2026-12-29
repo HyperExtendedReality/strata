@@ -1,7 +1,7 @@
 @echo off
 setlocal
-REM Strata Turnkey Preset: 8 GB VRAM Balanced Profile
-set STRATA_MEMORY_PROFILE=balanced
+REM Strata Turnkey Preset: 8 GB VRAM Balanced Profile (Series S matches preflight.rs)
+set STRATA_MEMORY_PROFILE=light
 set STRATA_BORDERLESS=1
 set STRATA_FRAME_CAP=60
 if "%~1"=="" (
@@ -11,4 +11,4 @@ if "%~1"=="" (
 set EXE=%~1
 shift
 strata-cli.exe preflight "%EXE%"
-strata-cli.exe run "%EXE%" --borderless --console series-x --vram-budget-gib 8 --frame-cap 60 %*
+strata-cli.exe run "%EXE%" --borderless --console series-s --vram-budget-gib 8 --frame-cap 60 %*

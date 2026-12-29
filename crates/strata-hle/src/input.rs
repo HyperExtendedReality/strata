@@ -203,8 +203,8 @@ impl XInputState {
     }
 }
 
-type GetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
-type SetStateFn = unsafe extern "system" fn(u32, *const [u16; 2]) -> u32;
+type GetStateFn = unsafe extern "win64" fn(u32, *mut XInputState) -> u32;
+type SetStateFn = unsafe extern "win64" fn(u32, *const [u16; 2]) -> u32;
 
 struct XInput {
     get_state: GetStateFn,

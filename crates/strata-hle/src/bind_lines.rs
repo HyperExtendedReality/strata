@@ -30,6 +30,25 @@ impl Lines {
         }
     }
 
+    /// Runs `f` with a thread-local `Lines` buffer whose tags are cleared
+    /// (`forget()`, 64 B) instead of zero-initializing the 2 KiB `dwords`
+    /// array on every draw. Falls back to a fresh `Lines` if nested.
+    #[inline]
+    pub(crate) fn with_reused<R>(f: impl FnOnce(&mut Self) -> R) -> R {
+        thread_local! {
+            static REUSED: std::cell::RefCell<Lines> = std::cell::RefCell::new(Lines::new());
+        }
+        REUSED.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                guard.forget();
+                f(&mut guard)
+            } else {
+                let mut fresh = Self::new();
+                f(&mut fresh)
+            }
+        })
+    }
+
     /// Reads `dst` at `addr` out of its line, which `fill` reads if it was
     /// not yet. False where that cannot be: to be read by itself.
     #[inline]

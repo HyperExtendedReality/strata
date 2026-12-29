@@ -120,12 +120,75 @@ impl TlsSetup {
     /// thread running its code yet.
     #[cfg(not(windows))]
     pub unsafe fn init_for_loaded_image(
-        _base: *mut u8,
-        _pe: &Pe64Info,
-        _original_callbacks: u64,
+        base: *mut u8,
+        pe: &Pe64Info,
+        original_callbacks: u64,
         _reloc_targets: &[u32],
     ) -> Result<Option<Self>, &'static str> {
-        Err("static TLS needs the Windows loader")
+        let size = pe.size_of_image as usize;
+        let rva = pe.tls_dir_rva as usize;
+        if rva == 0 {
+            return Ok(None);
+        }
+        if rva.saturating_add(std::mem::size_of::<ImageTlsDirectory64>()) > size {
+            return Err("TLS directory lies outside the image");
+        }
+        let base_addr = base as u64;
+        let end_addr = base_addr + size as u64;
+        let in_image = |va: u64, len: u64| va >= base_addr && va.saturating_add(len) <= end_addr;
+        let dir = unsafe { (base.add(rva) as *const ImageTlsDirectory64).read_unaligned() };
+        if in_image(dir.address_of_index, 4) {
+            unsafe { (dir.address_of_index as *mut u32).write_unaligned(0) };
+        }
+        let raw_len = dir
+            .end_address_of_raw_data
+            .saturating_sub(dir.start_address_of_raw_data) as usize;
+        let zero_len = dir.size_of_zero_fill as usize;
+        let total = check_tls_block_size(raw_len, zero_len)
+            .map_err(|_| "static TLS block exceeds limit")?;
+        let mut block = vec![0u8; total.max(16)].into_boxed_slice();
+        if raw_len > 0 && in_image(dir.start_address_of_raw_data, raw_len as u64) {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    dir.start_address_of_raw_data as *const u8,
+                    block.as_mut_ptr(),
+                    raw_len,
+                );
+            }
+        }
+        let block_ptr = Box::into_raw(block) as *mut c_void;
+        crate::linux_teb::set_tls_slot(0, block_ptr);
+        note_title_index(0);
+
+        let mut callbacks = Vec::new();
+        let cb_va = if original_callbacks != 0 {
+            base_addr.wrapping_add(original_callbacks.wrapping_sub(pe.image_base))
+        } else {
+            dir.address_of_callbacks
+        };
+        if in_image(cb_va, 8) {
+            let mut p = cb_va as *const u64;
+            for _ in 0..64 {
+                if !in_image(p as u64, 8) {
+                    break;
+                }
+                let cb = unsafe { p.read_unaligned() };
+                if cb == 0 {
+                    break;
+                }
+                callbacks.push(cb as usize);
+                p = unsafe { p.add(1) };
+            }
+        }
+        Ok(Some(Self {
+            os_index: 0,
+            patched_loads: 0,
+            skipped_gs_loads: Vec::new(),
+            raw_template_bytes: raw_len,
+            zero_fill_bytes: zero_len,
+            callbacks,
+            thunks: std::ptr::null_mut(),
+        }))
     }
 
     /// As above.

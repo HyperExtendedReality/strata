@@ -111,9 +111,9 @@ unsafe fn planes(player: usize) -> Option<(u32, Vec<(u32, usize, usize)>)> {
     }
 }
 
-type Writeback = unsafe extern "system" fn(usize, usize, usize, usize) -> usize;
+type Writeback = unsafe extern "win64" fn(usize, usize, usize, usize) -> usize;
 
-unsafe extern "system" fn written_back(player: usize, b: usize, c: usize, d: usize) -> usize {
+unsafe extern "win64" fn written_back(player: usize, b: usize, c: usize, d: usize) -> usize {
     // SAFETY: the function as it was (stored before the jump was written).
     let original =
         unsafe { std::mem::transmute::<usize, Writeback>(ORIGINAL.load(Ordering::Acquire)) };

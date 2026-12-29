@@ -1115,7 +1115,205 @@ mod os {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod os {
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+
+    const VIEW_GRANULARITY: u64 = 0x1_0000;
+
+    const PROT_NONE: i32 = 0;
+    const PROT_READ: i32 = 1;
+    const PROT_WRITE: i32 = 2;
+    const PROT_EXEC: i32 = 4;
+    const MAP_SHARED: i32 = 0x01;
+    const MAP_PRIVATE: i32 = 0x02;
+    const MAP_FIXED: i32 = 0x10;
+    const MAP_ANONYMOUS: i32 = 0x20;
+    const MAP_NORESERVE: i32 = 0x4000;
+    const MAP_FAILED: isize = -1;
+    const SYS_MEMFD_CREATE: i64 = 319;
+    const MFD_CLOEXEC: u32 = 1;
+
+    unsafe extern "C" {
+        fn syscall(num: i64, ...) -> i64;
+        fn ftruncate(fd: i32, length: i64) -> i32;
+        fn close(fd: i32) -> i32;
+        fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> i32;
+        fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+    }
+
+    static SECTION_SIZES: std::sync::OnceLock<Mutex<std::collections::HashMap<usize, usize>>> =
+        std::sync::OnceLock::new();
+
+    fn sizes() -> &'static Mutex<std::collections::HashMap<usize, usize>> {
+        SECTION_SIZES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+    }
+
+    fn win_prot_to_unix(protect: u32) -> i32 {
+        match protect & 0xff {
+            0x01 => PROT_NONE,
+            0x02 => PROT_READ,
+            0x04 | 0x08 => PROT_READ | PROT_WRITE,
+            0x10 => PROT_EXEC,
+            0x20 => PROT_READ | PROT_EXEC,
+            0x40 | 0x80 => PROT_READ | PROT_WRITE | PROT_EXEC,
+            _ => PROT_READ | PROT_WRITE,
+        }
+    }
+
+    pub fn new_section(bytes: u64) -> Option<(usize, u64)> {
+        let len = usize::try_from(bytes).ok()?;
+        let name = c"strata-phys";
+        let fd = unsafe { syscall(SYS_MEMFD_CREATE, name.as_ptr(), MFD_CLOEXEC) } as i32;
+        if fd < 0 {
+            return None;
+        }
+        if unsafe { ftruncate(fd, bytes as i64) } != 0 {
+            unsafe { close(fd) };
+            return None;
+        }
+        let home = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if home as isize == MAP_FAILED {
+            unsafe { close(fd) };
+            return None;
+        }
+        unsafe {
+            let _ = strata_gpu::far_pages::promote_hugepages(home.cast(), len);
+        }
+        let handle = fd as usize;
+        sizes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(handle, len);
+        Some((handle, home as u64))
+    }
+
+    pub fn close_section(handle: usize, home: u64) {
+        let len = sizes()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&handle)
+            .unwrap_or(0);
+        if home != 0 && len != 0 {
+            unsafe { munmap(home as *mut c_void, len) };
+        }
+        if handle != 0 {
+            unsafe { close(handle as i32) };
+        }
+    }
+
+    pub fn commit(_at: u64, _len: u64) -> bool {
+        true
+    }
+
+    pub fn reserved_view_page(_va: u64) -> bool {
+        false
+    }
+
+    pub fn reserve_placeholder(addr: u64, size: u64) -> u64 {
+        let Ok(len) = usize::try_from(size) else {
+            return 0;
+        };
+        let p = unsafe {
+            mmap(
+                addr as *mut c_void,
+                len,
+                PROT_NONE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if p as isize == MAP_FAILED {
+            0
+        } else {
+            p as u64
+        }
+    }
+
+    pub fn split_placeholder(_at: u64) -> bool {
+        true
+    }
+
+    pub fn map_view(handle: usize, offset: u64, at: u64) -> bool {
+        let p = unsafe {
+            mmap(
+                at as *mut c_void,
+                VIEW_GRANULARITY as usize,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED | MAP_FIXED,
+                handle as i32,
+                offset as i64,
+            )
+        };
+        p as isize != MAP_FAILED && p as u64 == at
+    }
+
+    pub fn unmap_view_keep_placeholder(at: u64) -> bool {
+        let p = unsafe {
+            mmap(
+                at as *mut c_void,
+                VIEW_GRANULARITY as usize,
+                PROT_NONE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        p as isize != MAP_FAILED && p as u64 == at
+    }
+
+    pub fn replace_private(at: u64) -> bool {
+        let p = unsafe {
+            mmap(
+                at as *mut c_void,
+                VIEW_GRANULARITY as usize,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        p as isize != MAP_FAILED && p as u64 == at
+    }
+
+    pub fn free_keep_placeholder(at: u64) -> bool {
+        unmap_view_keep_placeholder(at)
+    }
+
+    pub fn release_placeholders(base: u64, len: u64) {
+        if let Ok(n) = usize::try_from(len) {
+            unsafe { munmap(base as *mut c_void, n) };
+        }
+    }
+
+    pub fn protect(at: u64, len: u64, protect: u32) -> bool {
+        let Ok(n) = usize::try_from(len) else {
+            return false;
+        };
+        unsafe { mprotect(at as *mut c_void, n, win_prot_to_unix(protect)) == 0 }
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
 mod os {
     pub fn new_section(_bytes: u64) -> Option<(usize, u64)> {
         None
@@ -1148,6 +1346,32 @@ mod os {
     pub fn release_placeholders(_base: u64, _len: u64) {}
     pub fn protect(_at: u64, _len: u64, _protect: u32) -> bool {
         false
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+
+    #[test]
+    fn memfd_double_mapped_views_share_backing_memory() {
+        const G: u64 = 0x1_0000;
+        let (handle, home) = os::new_section(2 * G).expect("memfd section");
+        let base = os::reserve_placeholder(0, 2 * G);
+        assert_ne!(base, 0);
+        let va_a = base;
+        let va_b = base + G;
+        assert!(os::map_view(handle, 0, va_a));
+        assert!(os::map_view(handle, 0, va_b));
+        unsafe {
+            *(va_a as *mut u32) = 0xCAFE_BABE;
+            assert_eq!(*(va_b as *const u32), 0xCAFE_BABE);
+            assert_eq!(*(home as *const u32), 0xCAFE_BABE);
+        }
+        assert!(os::unmap_view_keep_placeholder(va_a));
+        assert!(os::unmap_view_keep_placeholder(va_b));
+        os::release_placeholders(base, 2 * G);
+        os::close_section(handle, home);
     }
 }
 
@@ -1381,8 +1605,11 @@ fn spans_wait(
 /// What a read in place holds ([`reading`]).
 pub struct Reading(u64);
 
+static ACTIVE_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl Drop for Reading {
     fn drop(&mut self) {
+        ACTIVE_READS.fetch_sub(1, std::sync::atomic::Ordering::Release);
         spans().reads.retain(|r| r.0 != self.0);
         SPANS_CHANGED.notify_all();
     }
@@ -1409,11 +1636,15 @@ pub fn reading(at: u64, len: u64) -> Option<Reading> {
     s.next += 1;
     let id = s.next;
     s.reads.push((id, at, end, std::thread::current().id()));
+    ACTIVE_READS.fetch_add(1, std::sync::atomic::Ordering::Release);
     Some(Reading(id))
 }
 
 /// Whether a read in place ([`reading`]) is under way over `[at, at + len)`.
 pub fn read_under_way(at: u64, len: u64) -> bool {
+    if ACTIVE_READS.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
     let end = at.saturating_add(len);
     spans().reads.iter().any(|r| meet(r.1, r.2, at, end))
 }
@@ -1478,6 +1709,7 @@ mod span_tests {
             let id = s.next;
             s.reads
                 .push((id, base, base + 0x100, std::thread::current().id()));
+            ACTIVE_READS.fetch_add(1, std::sync::atomic::Ordering::Release);
             Reading(id)
         };
         // This thread's own change over it does not wait for it.

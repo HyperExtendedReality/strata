@@ -577,6 +577,10 @@ pub struct RtStats {
     pub rebuilds: u64,
     pub compactions: u64,
     pub total_allocated_bytes: u64,
+    pub blas_dedup_hits: u64,
+    pub ptlas_partitions_skipped: u64,
+    pub omm_geometries_built: u64,
+    pub clas_clusters_built: u64,
 }
 
 /// Maximum cached `(as_type, num_descs) -> max_bytes` prebuild size entries.
@@ -630,6 +634,14 @@ pub struct AccelStructManager {
     pub last_diff_report: Option<RtDiffReport>,
     /// BVH traversal page sampler & loop probe (`STRATA_PAGE_SAMPLE` / `STRATA_LOOP_PROBE`).
     pub loop_probe: BvhLoopProbe,
+    /// Static BLAS content-hash deduplication cache.
+    pub blas_dedup: crate::rt_ext::BlasDedupCache,
+    /// PTLAS / RT-MLAS spatial & static/dynamic TLAS partition planner.
+    pub ptlas: crate::rt_ext::PartitionedTlasManager,
+    /// CLAS cluster planner for dynamic/skinned BLASes.
+    pub clas: crate::rt_ext::ClusterBlasManager,
+    /// Opacity MicroMap (`VK_EXT_opacity_micromap`) builder & cache.
+    pub omm: crate::rt_ext::OpacityMicromapManager,
 }
 
 impl Default for AccelStructManager {
@@ -668,6 +680,10 @@ impl AccelStructManager {
             diff_validator: RtDiffValidator::new(RtDiffConfig::from_env()),
             last_diff_report: None,
             loop_probe: BvhLoopProbe::from_env(),
+            blas_dedup: crate::rt_ext::BlasDedupCache::new(),
+            ptlas: crate::rt_ext::PartitionedTlasManager::default(),
+            clas: crate::rt_ext::ClusterBlasManager::new(),
+            omm: crate::rt_ext::OpacityMicromapManager::new(),
         }
     }
 
@@ -735,7 +751,13 @@ impl AccelStructManager {
     }
 
     pub fn stats(&self) -> RtStats {
-        self.stats
+        RtStats {
+            blas_dedup_hits: self.blas_dedup.hits,
+            ptlas_partitions_skipped: self.ptlas.total_skipped,
+            omm_geometries_built: self.omm.built_count,
+            clas_clusters_built: self.clas.clusters_built,
+            ..self.stats
+        }
     }
 
     pub fn tlas_bda(&self) -> u64 {

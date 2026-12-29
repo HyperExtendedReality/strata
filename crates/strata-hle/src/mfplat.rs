@@ -91,16 +91,15 @@ const ID3D12_DEVICE_GET_ADAPTER_LUID: usize = 43;
 /// `IDXGIFactory4::EnumAdapterByLuid` is vtable slot 26.
 const IDXGI_FACTORY4_ENUM_ADAPTER_BY_LUID: usize = 26;
 
-type QueryInterfaceFn =
-    unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
-type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
-type ResetDeviceFn = unsafe extern "system" fn(*mut c_void, *mut c_void, u32) -> i32;
-type SetMultithreadProtectedFn = unsafe extern "system" fn(*mut c_void, i32) -> i32;
-type GetAdapterLuidFn = unsafe extern "system" fn(*mut c_void, *mut Luid) -> *mut Luid;
-type CreateDxgiFactory1Fn = unsafe extern "system" fn(*const Guid, *mut *mut c_void) -> i32;
+type QueryInterfaceFn = unsafe extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
+type ReleaseFn = unsafe extern "win64" fn(*mut c_void) -> u32;
+type ResetDeviceFn = unsafe extern "win64" fn(*mut c_void, *mut c_void, u32) -> i32;
+type SetMultithreadProtectedFn = unsafe extern "win64" fn(*mut c_void, i32) -> i32;
+type GetAdapterLuidFn = unsafe extern "win64" fn(*mut c_void, *mut Luid) -> *mut Luid;
+type CreateDxgiFactory1Fn = unsafe extern "win64" fn(*const Guid, *mut *mut c_void) -> i32;
 type EnumAdapterByLuidFn =
-    unsafe extern "system" fn(*mut c_void, Luid, *const Guid, *mut *mut c_void) -> i32;
-type D3D11CreateDeviceFn = unsafe extern "system" fn(
+    unsafe extern "win64" fn(*mut c_void, Luid, *const Guid, *mut *mut c_void) -> i32;
+type D3D11CreateDeviceFn = unsafe extern "win64" fn(
     pAdapter: *mut c_void,
     DriverType: i32,
     Software: *mut c_void,
@@ -270,7 +269,7 @@ pub unsafe fn create_d3d11_bridge(luid: Option<Luid>) -> Result<*mut c_void, i32
 }
 
 /// Xbox GDK `MFResetDXGIDeviceManagerX(IMFDXGIDeviceManager*, IUnknown*, UINT32) -> HRESULT`.
-pub unsafe extern "system" fn MFResetDXGIDeviceManagerX(
+pub unsafe extern "win64" fn MFResetDXGIDeviceManagerX(
     pDeviceManager: *mut c_void,
     pDevice: *mut c_void,
     resetToken: u32,
@@ -495,7 +494,7 @@ mod tests {
     #[test]
     fn direct_reset_device_succeeds_for_compatible_device() {
         static CALLS: AtomicU32 = AtomicU32::new(0);
-        unsafe extern "system" fn mock_reset(
+        unsafe extern "win64" fn mock_reset(
             _mgr: *mut c_void,
             _dev: *mut c_void,
             token: u32,

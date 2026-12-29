@@ -269,13 +269,13 @@ pub use console::{
     set_title_gxdk_edition, title_edition, xbox_create_device,
 };
 
-unsafe extern "system" fn stub_ok(_this: *mut c_void) -> i32 {
+unsafe extern "win64" fn stub_ok(_this: *mut c_void) -> i32 {
     S_OK
 }
 
-unsafe extern "system" fn stub_void(_this: *mut c_void) {}
+unsafe extern "win64" fn stub_void(_this: *mut c_void) {}
 
-unsafe extern "system" fn stub_notimpl(_this: *mut c_void) -> i32 {
+unsafe extern "win64" fn stub_notimpl(_this: *mut c_void) -> i32 {
     E_NOTIMPL
 }
 
@@ -419,7 +419,7 @@ unsafe fn inner<'a, T>(p: *mut c_void) -> Option<&'a T> {
     (!p.is_null()).then(|| unsafe { &Com::<T>::from(p).inner })
 }
 
-unsafe extern "system" fn com_qi(
+unsafe extern "win64" fn com_qi(
     this: *mut c_void,
     riid: *const c_void,
     out: *mut *mut c_void,
@@ -468,12 +468,12 @@ unsafe extern "system" fn com_qi(
     S_OK
 }
 
-unsafe extern "system" fn com_add_ref(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn com_add_ref(this: *mut c_void) -> u32 {
     let b = unsafe { &*(this as *const ComBase) };
     b.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-unsafe extern "system" fn com_release(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn com_release(this: *mut c_void) -> u32 {
     let b = unsafe { &*(this as *const ComBase) };
     let prev = b.refs.fetch_sub(1, Ordering::Release);
     if prev != 1 {
@@ -512,7 +512,7 @@ unsafe fn release(p: *mut c_void) {
     }
     unsafe {
         let vt = *(p as *const *const VTableSlot);
-        let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute((*vt.add(2)).0);
+        let f: unsafe extern "win64" fn(*mut c_void) -> u32 = std::mem::transmute((*vt.add(2)).0);
         f(p);
     }
 }
@@ -524,12 +524,12 @@ unsafe fn add_ref(p: *mut c_void) {
     }
     unsafe {
         let vt = *(p as *const *const VTableSlot);
-        let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute((*vt.add(1)).0);
+        let f: unsafe extern "win64" fn(*mut c_void) -> u32 = std::mem::transmute((*vt.add(1)).0);
         f(p);
     }
 }
 
-unsafe extern "system" fn com_get_private_data(
+unsafe extern "win64" fn com_get_private_data(
     this: *mut c_void,
     guid: *const [u8; 16],
     data_size: *mut u32,
@@ -569,7 +569,7 @@ unsafe extern "system" fn com_get_private_data(
     S_OK
 }
 
-unsafe extern "system" fn com_set_private_data(
+unsafe extern "win64" fn com_set_private_data(
     this: *mut c_void,
     guid: *const [u8; 16],
     data_size: u32,
@@ -591,7 +591,7 @@ unsafe extern "system" fn com_set_private_data(
     S_OK
 }
 
-unsafe extern "system" fn com_set_private_data_interface(
+unsafe extern "win64" fn com_set_private_data_interface(
     this: *mut c_void,
     guid: *const [u8; 16],
     iface: *mut c_void,
@@ -617,7 +617,7 @@ unsafe extern "system" fn com_set_private_data_interface(
     S_OK
 }
 
-unsafe extern "system" fn com_set_name(this: *mut c_void, name: *const u16) -> i32 {
+unsafe extern "win64" fn com_set_name(this: *mut c_void, name: *const u16) -> i32 {
     if name.is_null() {
         return E_INVALIDARG;
     }
@@ -633,7 +633,7 @@ unsafe extern "system" fn com_set_name(this: *mut c_void, name: *const u16) -> i
     S_OK
 }
 
-unsafe extern "system" fn com_get_device(
+unsafe extern "win64" fn com_get_device(
     this: *mut c_void,
     riid: *const c_void,
     out: *mut *mut c_void,
@@ -1249,7 +1249,7 @@ impl FenceInner {
     }
 }
 
-unsafe extern "system" fn fence_get_completed(this: *mut c_void) -> u64 {
+unsafe extern "win64" fn fence_get_completed(this: *mut c_void) -> u64 {
     let fence = unsafe { Com::<FenceInner>::from(this) };
     if device_removed(fence.base.device) {
         u64::MAX
@@ -1258,7 +1258,7 @@ unsafe extern "system" fn fence_get_completed(this: *mut c_void) -> u64 {
     }
 }
 
-unsafe extern "system" fn fence_set_event_on_completion(
+unsafe extern "win64" fn fence_set_event_on_completion(
     this: *mut c_void,
     value: u64,
     h_event: *mut c_void,
@@ -1337,7 +1337,7 @@ fn watch_fence_wait(fence: usize, progress: &Arc<FenceProgress>, value: u64) {
     }
 }
 
-unsafe extern "system" fn fence_signal(this: *mut c_void, val: u64) -> i32 {
+unsafe extern "win64" fn fence_signal(this: *mut c_void, val: u64) -> i32 {
     let fence = unsafe { Com::<FenceInner>::from(this) };
     if device_removed(fence.base.device) {
         return DXGI_ERROR_DEVICE_REMOVED;
@@ -1469,7 +1469,7 @@ unsafe fn resource<'a>(p: *mut c_void) -> Option<&'a ResourceInner> {
     unsafe { inner::<ResourceInner>(p) }
 }
 
-unsafe extern "system" fn res_map(
+unsafe extern "win64" fn res_map(
     this: *mut c_void,
     sub: u32,
     read_range: *const c_void,
@@ -1532,9 +1532,9 @@ unsafe extern "system" fn res_map(
     S_OK
 }
 
-unsafe extern "system" fn res_unmap(_this: *mut c_void, _sub: u32, _range: *const c_void) {}
+unsafe extern "win64" fn res_unmap(_this: *mut c_void, _sub: u32, _range: *const c_void) {}
 
-unsafe extern "system" fn res_get_desc(
+unsafe extern "win64" fn res_get_desc(
     this: *mut c_void,
     out: *mut ResourceDesc,
 ) -> *mut ResourceDesc {
@@ -1545,7 +1545,7 @@ unsafe extern "system" fn res_get_desc(
     out
 }
 
-unsafe extern "system" fn res_get_gpu_va(this: *mut c_void) -> u64 {
+unsafe extern "win64" fn res_get_gpu_va(this: *mut c_void) -> u64 {
     unsafe { Com::<ResourceInner>::from(this) }.inner.mem.gpu_va
 }
 
@@ -1653,7 +1653,7 @@ unsafe fn subresource_copy(
     S_OK
 }
 
-unsafe extern "system" fn res_write_to_subresource(
+unsafe extern "win64" fn res_write_to_subresource(
     this: *mut c_void,
     dst_sub: u32,
     dst_box: *const Box3,
@@ -1675,7 +1675,7 @@ unsafe extern "system" fn res_write_to_subresource(
     }
 }
 
-unsafe extern "system" fn res_read_from_subresource(
+unsafe extern "win64" fn res_read_from_subresource(
     this: *mut c_void,
     dst: *mut c_void,
     dst_row_pitch: u32,
@@ -1697,7 +1697,7 @@ unsafe extern "system" fn res_read_from_subresource(
     }
 }
 
-unsafe extern "system" fn res_get_heap_props(
+unsafe extern "win64" fn res_get_heap_props(
     this: *mut c_void,
     out_props: *mut HeapProperties,
     out_flags: *mut u32,
@@ -1929,7 +1929,7 @@ pub struct DescriptorHeapInner {
     _owned: Option<Owned>,
 }
 
-unsafe extern "system" fn heap_get_desc(
+unsafe extern "win64" fn heap_get_desc(
     this: *mut c_void,
     out: *mut DescriptorHeapDesc,
 ) -> *mut DescriptorHeapDesc {
@@ -1939,14 +1939,14 @@ unsafe extern "system" fn heap_get_desc(
     out
 }
 
-unsafe extern "system" fn heap_cpu_start(this: *mut c_void, out: *mut u64) -> *mut u64 {
+unsafe extern "win64" fn heap_cpu_start(this: *mut c_void, out: *mut u64) -> *mut u64 {
     if !out.is_null() {
         unsafe { *out = Com::<DescriptorHeapInner>::from(this).inner.mem.host };
     }
     out
 }
 
-unsafe extern "system" fn heap_gpu_start(this: *mut c_void, out: *mut u64) -> *mut u64 {
+unsafe extern "win64" fn heap_gpu_start(this: *mut c_void, out: *mut u64) -> *mut u64 {
     if !out.is_null() {
         unsafe { *out = Com::<DescriptorHeapInner>::from(this).inner.mem.gpu_va };
     }
@@ -2149,7 +2149,7 @@ unsafe fn graphics_pso_digest(
     d
 }
 
-unsafe extern "system" fn pso_get_cached_blob(_this: *mut c_void, out: *mut *mut c_void) -> i32 {
+unsafe extern "win64" fn pso_get_cached_blob(_this: *mut c_void, out: *mut *mut c_void) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -2197,10 +2197,7 @@ impl Drop for HeapInner {
     }
 }
 
-unsafe extern "system" fn d3d_heap_get_desc(
-    this: *mut c_void,
-    out: *mut HeapDesc,
-) -> *mut HeapDesc {
+unsafe extern "win64" fn d3d_heap_get_desc(this: *mut c_void, out: *mut HeapDesc) -> *mut HeapDesc {
     if !out.is_null() {
         unsafe { *out = Com::<HeapInner>::from(this).inner.desc };
     }
@@ -2400,7 +2397,7 @@ impl Drop for UploadArena {
 
 /// #148 `AllocateUploadMemory(size, alignment)`: CPU-writable, GPU-visible
 /// memory for this recording (null when it cannot be had).
-unsafe extern "system" fn cl_allocate_upload_memory(
+unsafe extern "win64" fn cl_allocate_upload_memory(
     this: *mut c_void,
     size: usize,
     align: usize,
@@ -2799,20 +2796,16 @@ fn param_sgpr(this: *mut c_void, graphics: bool, idx: u32) -> Option<(usize, Roo
     Some((p.sgpr() as usize, p))
 }
 
-unsafe extern "system" fn cl_get_type(this: *mut c_void) -> u32 {
+unsafe extern "win64" fn cl_get_type(this: *mut c_void) -> u32 {
     cl(this).list_type
 }
 
-unsafe extern "system" fn cl_close(this: *mut c_void) -> i32 {
+unsafe extern "win64" fn cl_close(this: *mut c_void) -> i32 {
     cl(this).closed.store(true, Ordering::Release);
     S_OK
 }
 
-unsafe extern "system" fn cl_reset(
-    this: *mut c_void,
-    _alloc: *mut c_void,
-    pso: *mut c_void,
-) -> i32 {
+unsafe extern "win64" fn cl_reset(this: *mut c_void, _alloc: *mut c_void, pso: *mut c_void) -> i32 {
     let l = cl(this);
     l.closed.store(false, Ordering::Release);
     l.thin.lock().unwrap_or_else(|e| e.into_inner()).reset();
@@ -2833,14 +2826,14 @@ unsafe extern "system" fn cl_reset(
     S_OK
 }
 
-unsafe extern "system" fn cl_clear_state(this: *mut c_void, pso: *mut c_void) {
+unsafe extern "win64" fn cl_clear_state(this: *mut c_void, pso: *mut c_void) {
     *cl(this).state.lock().unwrap_or_else(|e| e.into_inner()) = ListState::default();
     if !pso.is_null() {
         unsafe { cl_set_pso(this, pso) };
     }
 }
 
-unsafe extern "system" fn cl_draw_instanced(this: *mut c_void, vc: u32, ic: u32, sv: u32, si: u32) {
+unsafe extern "win64" fn cl_draw_instanced(this: *mut c_void, vc: u32, ic: u32, sv: u32, si: u32) {
     crate::d3d12x::LAST_DRAW_SRC.store(2, Ordering::Relaxed);
     flush_root(this, true);
     cl(this)
@@ -2850,7 +2843,7 @@ unsafe extern "system" fn cl_draw_instanced(this: *mut c_void, vc: u32, ic: u32,
         .draw_instanced(vc, ic, sv, si);
 }
 
-unsafe extern "system" fn cl_draw_indexed_instanced(
+unsafe extern "win64" fn cl_draw_indexed_instanced(
     this: *mut c_void,
     index_count: u32,
     ic: u32,
@@ -2866,7 +2859,7 @@ unsafe extern "system" fn cl_draw_indexed_instanced(
         .draw_indexed_instanced(index_count, ic, start_index, base_vertex, si);
 }
 
-unsafe extern "system" fn cl_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
+unsafe extern "win64" fn cl_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
     flush_root(this, false);
     cl(this)
         .thin
@@ -2888,13 +2881,13 @@ fn record_dispatch(thin: &mut ThinCommandList, [x, y, z]: [u32; 3], is_thread_co
 
 /// `DispatchX(x, y, z, flags)`: bit 5 (`USE_THREAD_DIMENSIONS`) makes x, y
 /// and z count threads.
-unsafe extern "system" fn cl_dispatch_x(this: *mut c_void, x: u32, y: u32, z: u32, flags: u32) {
+unsafe extern "win64" fn cl_dispatch_x(this: *mut c_void, x: u32, y: u32, z: u32, flags: u32) {
     flush_root(this, false);
     let mut thin = cl(this).thin.lock().unwrap_or_else(|e| e.into_inner());
     record_dispatch(&mut thin, [x, y, z], flags & 0x20 != 0);
 }
 
-unsafe extern "system" fn cl_copy_buffer_region(
+unsafe extern "win64" fn cl_copy_buffer_region(
     this: *mut c_void,
     dst: *mut c_void,
     dst_offset: u64,
@@ -3044,7 +3037,7 @@ fn copy_source_box(b: Box3, blk: u32, ext: [u32; 3]) -> Option<([u32; 3], [u32; 
     ))
 }
 
-unsafe extern "system" fn cl_copy_texture_region(
+unsafe extern "win64" fn cl_copy_texture_region(
     this: *mut c_void,
     dst: *const TextureCopyLocation,
     dx: u32,
@@ -3154,7 +3147,7 @@ unsafe extern "system" fn cl_copy_texture_region(
     );
 }
 
-unsafe extern "system" fn cl_copy_resource(this: *mut c_void, dst: *mut c_void, src: *mut c_void) {
+unsafe extern "win64" fn cl_copy_resource(this: *mut c_void, dst: *mut c_void, src: *mut c_void) {
     let (Some(d), Some(s)) = (unsafe { resource(dst) }, unsafe { resource(src) }) else {
         return;
     };
@@ -3179,7 +3172,7 @@ const RESOLVE_MODE_DECOMPRESS: u32 = 0;
 /// `D3D12_RESOLVE_MODE_AVERAGE`: what `ResolveSubresource` performs.
 const RESOLVE_MODE_AVERAGE: u32 = 3;
 
-unsafe extern "system" fn cl_resolve_subresource(
+unsafe extern "win64" fn cl_resolve_subresource(
     this: *mut c_void,
     dst: *mut c_void,
     dst_sub: u32,
@@ -3204,7 +3197,7 @@ unsafe extern "system" fn cl_resolve_subresource(
     };
 }
 
-unsafe extern "system" fn cl_ia_set_topology(this: *mut c_void, t: u32) {
+unsafe extern "win64" fn cl_ia_set_topology(this: *mut c_void, t: u32) {
     crate::d3d12x::LAST_TOPO_INFO.store((2u64 << 32) | u64::from(t), Ordering::Relaxed);
     if t != 4 && t != 5 {
         static SEEN: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
@@ -3229,7 +3222,7 @@ unsafe extern "system" fn cl_ia_set_topology(this: *mut c_void, t: u32) {
 const MAX_VIEWPORTS: u32 = 16;
 
 /// How many of `items` a draw sees: Strata's draw state holds one viewport
-unsafe extern "system" fn cl_rs_set_viewports(this: *mut c_void, n: u32, vps: *const Viewport) {
+unsafe extern "win64" fn cl_rs_set_viewports(this: *mut c_void, n: u32, vps: *const Viewport) {
     if n == 0 || vps.is_null() || n > MAX_VIEWPORTS {
         log_once("RSSetViewports: empty, null or over-long viewport list ignored");
         return;
@@ -3252,7 +3245,7 @@ unsafe extern "system" fn cl_rs_set_viewports(this: *mut c_void, n: u32, vps: *c
     }
 }
 
-unsafe extern "system" fn cl_rs_set_scissor_rects(this: *mut c_void, n: u32, rects: *const Rect) {
+unsafe extern "win64" fn cl_rs_set_scissor_rects(this: *mut c_void, n: u32, rects: *const Rect) {
     if n == 0 || rects.is_null() || n > MAX_VIEWPORTS {
         log_once("RSSetScissorRects: empty, null or over-long rect list ignored");
         return;
@@ -3273,7 +3266,7 @@ unsafe extern "system" fn cl_rs_set_scissor_rects(this: *mut c_void, n: u32, rec
     }
 }
 
-unsafe extern "system" fn cl_om_set_blend_factor(this: *mut c_void, f: *const f32) {
+unsafe extern "win64" fn cl_om_set_blend_factor(this: *mut c_void, f: *const f32) {
     let v = if f.is_null() {
         [1.0; 4]
     } else {
@@ -3282,11 +3275,11 @@ unsafe extern "system" fn cl_om_set_blend_factor(this: *mut c_void, f: *const f3
     record(this, ThinCommand::SetBlendFactor(v.map(f32::to_bits)));
 }
 
-unsafe extern "system" fn cl_om_set_stencil_ref(this: *mut c_void, r: u32) {
+unsafe extern "win64" fn cl_om_set_stencil_ref(this: *mut c_void, r: u32) {
     record(this, ThinCommand::SetStencilRef(r));
 }
 
-unsafe extern "system" fn cl_set_pso(this: *mut c_void, pso: *mut c_void) {
+unsafe extern "win64" fn cl_set_pso(this: *mut c_void, pso: *mut c_void) {
     let Some(p) = (unsafe { inner::<PipelineStateInner>(pso) }) else {
         return;
     };
@@ -3300,7 +3293,7 @@ unsafe extern "system" fn cl_set_pso(this: *mut c_void, pso: *mut c_void) {
     com.base.console.set_current_pipeline(pso as u64);
 }
 
-unsafe extern "system" fn cl_resource_barrier(
+unsafe extern "win64" fn cl_resource_barrier(
     this: *mut c_void,
     n: u32,
     barriers: *const ResourceBarrier,
@@ -3324,7 +3317,7 @@ unsafe extern "system" fn cl_resource_barrier(
     }
 }
 
-unsafe extern "system" fn cl_execute_bundle(this: *mut c_void, bundle: *mut c_void) {
+unsafe extern "win64" fn cl_execute_bundle(this: *mut c_void, bundle: *mut c_void) {
     let Some(b) = (unsafe { inner::<CommandListInner>(bundle) }) else {
         return;
     };
@@ -3346,7 +3339,7 @@ unsafe extern "system" fn cl_execute_bundle(this: *mut c_void, bundle: *mut c_vo
         .dirty = true;
 }
 
-unsafe extern "system" fn cl_set_descriptor_heaps(
+unsafe extern "win64" fn cl_set_descriptor_heaps(
     this: *mut c_void,
     n: u32,
     heaps: *const *mut c_void,
@@ -3407,11 +3400,11 @@ fn set_root_signature(this: *mut c_void, rs: *mut c_void, graphics: bool) {
     st.dirty = true;
 }
 
-unsafe extern "system" fn cl_set_compute_root_signature(this: *mut c_void, rs: *mut c_void) {
+unsafe extern "win64" fn cl_set_compute_root_signature(this: *mut c_void, rs: *mut c_void) {
     set_root_signature(this, rs, false);
 }
 
-unsafe extern "system" fn cl_set_graphics_root_signature(this: *mut c_void, rs: *mut c_void) {
+unsafe extern "win64" fn cl_set_graphics_root_signature(this: *mut c_void, rs: *mut c_void) {
     set_root_signature(this, rs, true);
 }
 
@@ -3431,11 +3424,11 @@ fn root_address(this: *mut c_void, graphics: bool, idx: u32, va: u64) {
     }
 }
 
-unsafe extern "system" fn cl_set_compute_root_table(this: *mut c_void, idx: u32, handle: u64) {
+unsafe extern "win64" fn cl_set_compute_root_table(this: *mut c_void, idx: u32, handle: u64) {
     root_address(this, false, idx, handle);
 }
 
-unsafe extern "system" fn cl_set_graphics_root_table(this: *mut c_void, idx: u32, handle: u64) {
+unsafe extern "win64" fn cl_set_graphics_root_table(this: *mut c_void, idx: u32, handle: u64) {
     root_address(this, true, idx, handle);
 }
 
@@ -3447,7 +3440,7 @@ fn root_constants(this: *mut c_void, graphics: bool, idx: u32, values: &[u32], o
     }
 }
 
-unsafe extern "system" fn cl_set_compute_root_constant(
+unsafe extern "win64" fn cl_set_compute_root_constant(
     this: *mut c_void,
     idx: u32,
     v: u32,
@@ -3456,7 +3449,7 @@ unsafe extern "system" fn cl_set_compute_root_constant(
     root_constants(this, false, idx, &[v], off);
 }
 
-unsafe extern "system" fn cl_set_graphics_root_constant(
+unsafe extern "win64" fn cl_set_graphics_root_constant(
     this: *mut c_void,
     idx: u32,
     v: u32,
@@ -3473,7 +3466,7 @@ unsafe fn slice_u32<'a>(p: *const u32, n: u32) -> &'a [u32] {
     }
 }
 
-unsafe extern "system" fn cl_set_compute_root_constants(
+unsafe extern "win64" fn cl_set_compute_root_constants(
     this: *mut c_void,
     idx: u32,
     n: u32,
@@ -3483,7 +3476,7 @@ unsafe extern "system" fn cl_set_compute_root_constants(
     root_constants(this, false, idx, unsafe { slice_u32(src, n) }, off);
 }
 
-unsafe extern "system" fn cl_set_graphics_root_constants(
+unsafe extern "win64" fn cl_set_graphics_root_constants(
     this: *mut c_void,
     idx: u32,
     n: u32,
@@ -3493,15 +3486,15 @@ unsafe extern "system" fn cl_set_graphics_root_constants(
     root_constants(this, true, idx, unsafe { slice_u32(src, n) }, off);
 }
 
-unsafe extern "system" fn cl_set_compute_root_view(this: *mut c_void, idx: u32, va: u64) {
+unsafe extern "win64" fn cl_set_compute_root_view(this: *mut c_void, idx: u32, va: u64) {
     root_address(this, false, idx, va);
 }
 
-unsafe extern "system" fn cl_set_graphics_root_view(this: *mut c_void, idx: u32, va: u64) {
+unsafe extern "win64" fn cl_set_graphics_root_view(this: *mut c_void, idx: u32, va: u64) {
     root_address(this, true, idx, va);
 }
 
-unsafe extern "system" fn cl_ia_set_index_buffer(this: *mut c_void, view: *const IndexBufferView) {
+unsafe extern "win64" fn cl_ia_set_index_buffer(this: *mut c_void, view: *const IndexBufferView) {
     let cmd = if view.is_null() {
         ThinCommand::SetIndexBuffer {
             va: 0,
@@ -3519,7 +3512,7 @@ unsafe extern "system" fn cl_ia_set_index_buffer(this: *mut c_void, view: *const
     record(this, cmd);
 }
 
-unsafe extern "system" fn cl_ia_set_vertex_buffers(
+unsafe extern "win64" fn cl_ia_set_vertex_buffers(
     this: *mut c_void,
     start: u32,
     n: u32,
@@ -3542,7 +3535,7 @@ unsafe extern "system" fn cl_ia_set_vertex_buffers(
     );
 }
 
-unsafe extern "system" fn cl_so_set_targets(
+unsafe extern "win64" fn cl_so_set_targets(
     this: *mut c_void,
     start: u32,
     n: u32,
@@ -3580,7 +3573,7 @@ fn read_descriptor(handle: u64) -> Option<[u32; 8]> {
     (handle != 0).then(|| unsafe { std::ptr::read_unaligned(handle as *const [u32; 8]) })
 }
 
-unsafe extern "system" fn cl_om_set_render_targets(
+unsafe extern "win64" fn cl_om_set_render_targets(
     this: *mut c_void,
     n: u32,
     rtvs: *const u64,
@@ -3608,7 +3601,7 @@ unsafe extern "system" fn cl_om_set_render_targets(
     record(this, ThinCommand::BindTargets { colors, depth });
 }
 
-unsafe extern "system" fn cl_clear_dsv(
+unsafe extern "win64" fn cl_clear_dsv(
     this: *mut c_void,
     handle: u64,
     flags: u32,
@@ -3639,7 +3632,7 @@ unsafe extern "system" fn cl_clear_dsv(
     );
 }
 
-unsafe extern "system" fn cl_clear_rtv(
+unsafe extern "win64" fn cl_clear_rtv(
     this: *mut c_void,
     handle: u64,
     color: *const f32,
@@ -3706,7 +3699,7 @@ fn clear_uav(this: *mut c_void, cpu_handle: u64, values: [u32; 4]) {
     }
 }
 
-unsafe extern "system" fn cl_clear_uav_uint(
+unsafe extern "win64" fn cl_clear_uav_uint(
     this: *mut c_void,
     _gpu: u64,
     cpu: u64,
@@ -3783,7 +3776,7 @@ fn an_integer_clear_leaves_the_integers_bits() {
     assert_eq!(clear(1, 255), 1.0f32.to_bits());
 }
 
-unsafe extern "system" fn cl_clear_uav_float(
+unsafe extern "win64" fn cl_clear_uav_float(
     this: *mut c_void,
     _gpu: u64,
     cpu: u64,
@@ -3800,14 +3793,14 @@ unsafe extern "system" fn cl_clear_uav_float(
     clear_uav(this, cpu, v.map(f32::to_bits));
 }
 
-unsafe extern "system" fn cl_discard_resource(
+unsafe extern "win64" fn cl_discard_resource(
     _this: *mut c_void,
     _res: *mut c_void,
     _region: *const c_void,
 ) {
 }
 
-unsafe extern "system" fn cl_begin_query(this: *mut c_void, heap: *mut c_void, t: u32, i: u32) {
+unsafe extern "win64" fn cl_begin_query(this: *mut c_void, heap: *mut c_void, t: u32, i: u32) {
     let Some(h) = (unsafe { inner::<QueryHeapInner>(heap) }) else {
         return;
     };
@@ -3825,7 +3818,7 @@ unsafe extern "system" fn cl_begin_query(this: *mut c_void, heap: *mut c_void, t
     record(this, ThinCommand::BeginQuery { va, query_type: t });
 }
 
-unsafe extern "system" fn cl_end_query(this: *mut c_void, heap: *mut c_void, t: u32, i: u32) {
+unsafe extern "win64" fn cl_end_query(this: *mut c_void, heap: *mut c_void, t: u32, i: u32) {
     let Some(h) = (unsafe { inner::<QueryHeapInner>(heap) }) else {
         return;
     };
@@ -3836,7 +3829,7 @@ unsafe extern "system" fn cl_end_query(this: *mut c_void, heap: *mut c_void, t: 
     record(this, ThinCommand::EndQuery { va, query_type: t });
 }
 
-unsafe extern "system" fn cl_resolve_query_data(
+unsafe extern "win64" fn cl_resolve_query_data(
     this: *mut c_void,
     heap: *mut c_void,
     t: u32,
@@ -3869,7 +3862,7 @@ unsafe extern "system" fn cl_resolve_query_data(
     record(this, ThinCommand::CopyMemory { dst, src, len });
 }
 
-unsafe extern "system" fn cl_set_predication(
+unsafe extern "win64" fn cl_set_predication(
     this: *mut c_void,
     buf: *mut c_void,
     offset: u64,
@@ -3885,7 +3878,7 @@ unsafe extern "system" fn cl_set_predication(
     );
 }
 
-unsafe extern "system" fn cl_marker(
+unsafe extern "win64" fn cl_marker(
     _this: *mut c_void,
     _meta: u32,
     _data: *const c_void,
@@ -3893,9 +3886,9 @@ unsafe extern "system" fn cl_marker(
 ) {
 }
 
-unsafe extern "system" fn cl_end_event(_this: *mut c_void) {}
+unsafe extern "win64" fn cl_end_event(_this: *mut c_void) {}
 
-unsafe extern "system" fn cl_execute_indirect(
+unsafe extern "win64" fn cl_execute_indirect(
     this: *mut c_void,
     sig: *mut c_void,
     max_count: u32,
@@ -3932,7 +3925,7 @@ unsafe extern "system" fn cl_execute_indirect(
     );
 }
 
-unsafe extern "system" fn cl_atomic_copy_buffer_uint(
+unsafe extern "win64" fn cl_atomic_copy_buffer_uint(
     this: *mut c_void,
     dst: *mut c_void,
     dst_offset: u64,
@@ -3945,7 +3938,7 @@ unsafe extern "system" fn cl_atomic_copy_buffer_uint(
     atomic_copy(this, dst, dst_offset, src, src_offset, 4);
 }
 
-unsafe extern "system" fn cl_atomic_copy_buffer_uint64(
+unsafe extern "win64" fn cl_atomic_copy_buffer_uint64(
     this: *mut c_void,
     dst: *mut c_void,
     dst_offset: u64,
@@ -3981,7 +3974,7 @@ fn atomic_copy(
     );
 }
 
-unsafe extern "system" fn cl_om_set_depth_bounds(this: *mut c_void, min: f32, max: f32) {
+unsafe extern "win64" fn cl_om_set_depth_bounds(this: *mut c_void, min: f32, max: f32) {
     record(
         this,
         ThinCommand::SetDepthBounds {
@@ -4092,7 +4085,7 @@ fn copy_tile_coords(
 /// a texture copy between the tile's texel box and a row-major tile in the
 /// buffer (the documented linear-buffer side of the copy). Edge tiles are
 /// clipped to the subresource; the buffer still advances a whole tile.
-unsafe extern "system" fn cl_copy_tiles(
+unsafe extern "win64" fn cl_copy_tiles(
     this: *mut c_void,
     tiled_resource: *mut c_void,
     tile_region_start_coordinate: *const c_void,
@@ -4243,7 +4236,7 @@ fn resolve_contract(
     }
 }
 
-unsafe extern "system" fn cl_resolve_subresource_region(
+unsafe extern "win64" fn cl_resolve_subresource_region(
     this: *mut c_void,
     dst: *mut c_void,
     dst_sub: u32,
@@ -4317,7 +4310,7 @@ unsafe extern "system" fn cl_resolve_subresource_region(
     );
 }
 
-unsafe extern "system" fn cl_end_render_pass(this: *mut c_void) {
+unsafe extern "win64" fn cl_end_render_pass(this: *mut c_void) {
     let resolves = {
         let Some(cl) = (unsafe { inner::<CommandListInner>(this) }) else {
             return;
@@ -4330,7 +4323,7 @@ unsafe extern "system" fn cl_end_render_pass(this: *mut c_void) {
     }
 }
 
-unsafe extern "system" fn cl_write_buffer_immediate(
+unsafe extern "win64" fn cl_write_buffer_immediate(
     this: *mut c_void,
     n: u32,
     params: *const [u32; 4],
@@ -4360,7 +4353,7 @@ unsafe extern "system" fn cl_write_buffer_immediate(
 /// `D3D12_RENDER_PASS_DEPTH_STENCIL_DESC` is 168 bytes (handle, depth
 /// beginning access at 8 with its depth at 16, stencil access at 32 with its
 /// stencil at 44).
-unsafe extern "system" fn cl_begin_render_pass(
+unsafe extern "win64" fn cl_begin_render_pass(
     this: *mut c_void,
     n: u32,
     rts: *const u8,
@@ -4471,7 +4464,7 @@ unsafe fn build_inputs(inputs: &BuildRaytracingInputs) -> (Vec<AccelGeometry>, (
     (geoms, (0, 0))
 }
 
-unsafe extern "system" fn cl_build_raytracing_as(
+unsafe extern "win64" fn cl_build_raytracing_as(
     this: *mut c_void,
     desc: *const BuildRaytracingDesc,
     n_post: u32,
@@ -4517,6 +4510,8 @@ unsafe extern "system" fn cl_build_raytracing_as(
             top_level: d.inputs.as_type == 0,
             geometries,
             instances,
+            source: d.source,
+            flags: crate::d3d12_rt::sanitize_build_flags(d.inputs.flags),
         })),
     );
     if n_post > 0 && !post.is_null() {
@@ -4527,7 +4522,7 @@ unsafe extern "system" fn cl_build_raytracing_as(
 
 /// `EmitRaytracingAccelerationStructurePostbuildInfo`: every info type is
 /// answered from the structure's used size (header bytes 8..16).
-unsafe extern "system" fn cl_emit_postbuild(
+unsafe extern "win64" fn cl_emit_postbuild(
     this: *mut c_void,
     desc: *const u8,
     n: u32,
@@ -4561,17 +4556,17 @@ unsafe extern "system" fn cl_emit_postbuild(
     }
 }
 
-unsafe extern "system" fn cl_copy_raytracing_as(this: *mut c_void, dst: u64, src: u64, _mode: u32) {
+unsafe extern "win64" fn cl_copy_raytracing_as(this: *mut c_void, dst: u64, src: u64, _mode: u32) {
     record(this, ThinCommand::CopyAccel { dst, src });
 }
 
-unsafe extern "system" fn cl_set_pipeline_state1(this: *mut c_void, so: *mut c_void) {
+unsafe extern "win64" fn cl_set_pipeline_state1(this: *mut c_void, so: *mut c_void) {
     if let Some(s) = unsafe { inner::<StateObjectInner>(so) } {
         record(this, ThinCommand::BindPipeline(s.key));
     }
 }
 
-unsafe extern "system" fn cl_dispatch_rays(this: *mut c_void, desc: *const c_void) {
+unsafe extern "win64" fn cl_dispatch_rays(this: *mut c_void, desc: *const c_void) {
     if desc.is_null() {
         return;
     }
@@ -4598,7 +4593,7 @@ unsafe extern "system" fn cl_dispatch_rays(this: *mut c_void, desc: *const c_voi
     );
 }
 
-unsafe extern "system" fn cl_rs_set_shading_rate(
+unsafe extern "win64" fn cl_rs_set_shading_rate(
     this: *mut c_void,
     rate: u32,
     combiners: *const u32,
@@ -4621,12 +4616,12 @@ unsafe extern "system" fn cl_rs_set_shading_rate(
     );
 }
 
-unsafe extern "system" fn cl_rs_set_shading_rate_image(this: *mut c_void, image: *mut c_void) {
+unsafe extern "win64" fn cl_rs_set_shading_rate_image(this: *mut c_void, image: *mut c_void) {
     let va = unsafe { resource(image) }.map_or(0, |r| r.mem.gpu_va);
     record(this, ThinCommand::SetShadingRateImage { va });
 }
 
-unsafe extern "system" fn cl_dispatch_mesh(this: *mut c_void, x: u32, y: u32, z: u32) {
+unsafe extern "win64" fn cl_dispatch_mesh(this: *mut c_void, x: u32, y: u32, z: u32) {
     flush_root(this, true);
     record(this, ThinCommand::DispatchMesh { x, y, z });
 }
@@ -4635,7 +4630,7 @@ unsafe extern "system" fn cl_dispatch_mesh(this: *mut c_void, x: u32, y: u32, z:
 /// view-instance masks, meta commands, protected sessions, ...). These
 /// return nothing, so the drop cannot be reported to the caller; it is
 /// logged instead of passing silently.
-unsafe extern "system" fn cl_unimplemented(_this: *mut c_void) {
+unsafe extern "win64" fn cl_unimplemented(_this: *mut c_void) {
     log_once("ID3D12GraphicsCommandList: an unimplemented method was called and dropped");
 }
 
@@ -4783,7 +4778,7 @@ impl Drop for EnginePtr {
 
 pub type StandardCommandQueue = Com<QueueInner>;
 
-unsafe extern "system" fn q_execute_command_lists(
+unsafe extern "win64" fn q_execute_command_lists(
     this: *mut c_void,
     n: u32,
     lists: *const *mut c_void,
@@ -4860,7 +4855,7 @@ unsafe fn run_lists(e: &EnginePtr, slice: &[*mut c_void]) {
     }
 }
 
-unsafe extern "system" fn q_present_x(
+unsafe extern "win64" fn q_present_x(
     this: *mut c_void,
     plane_count: u32,
     planes: *const c_void,
@@ -4961,7 +4956,7 @@ fn signal_completer() {
     }
 }
 
-unsafe extern "system" fn q_signal(this: *mut c_void, fence: *mut c_void, value: u64) -> i32 {
+unsafe extern "win64" fn q_signal(this: *mut c_void, fence: *mut c_void, value: u64) -> i32 {
     if unsafe { inner::<FenceInner>(fence) }.is_none() {
         return E_INVALIDARG;
     }
@@ -5026,7 +5021,7 @@ unsafe fn signal_now(q: &QueueInner, fence: *mut c_void, value: u64) {
     f.signal(value);
 }
 
-unsafe extern "system" fn q_wait(this: *mut c_void, fence: *mut c_void, value: u64) -> i32 {
+unsafe extern "win64" fn q_wait(this: *mut c_void, fence: *mut c_void, value: u64) -> i32 {
     let Some(f) = (unsafe { inner::<FenceInner>(fence) }) else {
         return E_INVALIDARG;
     };
@@ -5059,7 +5054,7 @@ unsafe extern "system" fn q_wait(this: *mut c_void, fence: *mut c_void, value: u
     status
 }
 
-unsafe extern "system" fn q_get_timestamp_frequency(this: *mut c_void, out: *mut u64) -> i32 {
+unsafe extern "win64" fn q_get_timestamp_frequency(this: *mut c_void, out: *mut u64) -> i32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -5074,7 +5069,7 @@ unsafe extern "system" fn q_get_timestamp_frequency(this: *mut c_void, out: *mut
     S_OK
 }
 
-unsafe extern "system" fn q_get_clock_calibration(
+unsafe extern "win64" fn q_get_clock_calibration(
     this: *mut c_void,
     gpu: *mut u64,
     cpu: *mut u64,
@@ -5099,7 +5094,7 @@ unsafe extern "system" fn q_get_clock_calibration(
     S_OK
 }
 
-unsafe extern "system" fn q_get_desc(
+unsafe extern "win64" fn q_get_desc(
     this: *mut c_void,
     out: *mut D3D12CommandQueueDesc,
 ) -> *mut D3D12CommandQueueDesc {
@@ -5152,7 +5147,7 @@ fn tile_range_origin(
     straight_sparse_tile_index(coords, shape)
 }
 
-unsafe extern "system" fn q_update_tile_mappings(
+unsafe extern "win64" fn q_update_tile_mappings(
     this: *mut c_void,
     res: *mut c_void,
     num_regions: u32,
@@ -5289,7 +5284,7 @@ unsafe extern "system" fn q_update_tile_mappings(
     }
 }
 
-unsafe extern "system" fn q_copy_tile_mappings(
+unsafe extern "win64" fn q_copy_tile_mappings(
     this: *mut c_void,
     dst_res: *mut c_void,
     dst_coord: *const c_void,
@@ -5375,7 +5370,7 @@ unsafe extern "system" fn q_copy_tile_mappings(
             .copy_tile_mappings(dst, src, tiles);
     }
 }
-unsafe extern "system" fn q_suspend_x(this: *mut c_void, _flags: u32) -> i32 {
+unsafe extern "win64" fn q_suspend_x(this: *mut c_void, _flags: u32) -> i32 {
     if !this.is_null() {
         let q = unsafe { &(*(this as *const Com<QueueInner>)).inner };
         q.suspended.store(true, Ordering::Release);
@@ -5383,7 +5378,7 @@ unsafe extern "system" fn q_suspend_x(this: *mut c_void, _flags: u32) -> i32 {
     S_OK
 }
 
-unsafe extern "system" fn q_resume_x(this: *mut c_void) -> i32 {
+unsafe extern "win64" fn q_resume_x(this: *mut c_void) -> i32 {
     if !this.is_null() {
         let q = unsafe { &(*(this as *const Com<QueueInner>)).inner };
         q.suspended.store(false, Ordering::Release);
@@ -5456,7 +5451,7 @@ impl Com<QueueInner> {
 // ID3D12Device (65 slots)
 // ============================================================================
 
-unsafe extern "system" fn dev_get_node_count(_this: *mut c_void) -> u32 {
+unsafe extern "win64" fn dev_get_node_count(_this: *mut c_void) -> u32 {
     1
 }
 
@@ -5468,7 +5463,7 @@ fn device_removed(device: *mut c_void) -> bool {
             .is_some_and(|backend| backend.runner.is_device_lost())
 }
 
-unsafe extern "system" fn dev_get_removed_reason(this: *mut c_void) -> i32 {
+unsafe extern "win64" fn dev_get_removed_reason(this: *mut c_void) -> i32 {
     if device_removed(this) {
         DXGI_ERROR_DEVICE_REMOVED
     } else {
@@ -5476,7 +5471,7 @@ unsafe extern "system" fn dev_get_removed_reason(this: *mut c_void) -> i32 {
     }
 }
 
-unsafe extern "system" fn dev_create_command_queue(
+unsafe extern "win64" fn dev_create_command_queue(
     this: *mut c_void,
     desc: *const D3D12CommandQueueDesc,
     _riid: *const c_void,
@@ -5490,7 +5485,7 @@ unsafe extern "system" fn dev_create_command_queue(
     unsafe { hand_out(Com::<QueueInner>::new_boxed(d, this), out) }
 }
 
-unsafe extern "system" fn dev_create_command_allocator(
+unsafe extern "win64" fn dev_create_command_allocator(
     this: *mut c_void,
     list_type: u32,
     _riid: *const c_void,
@@ -6312,7 +6307,7 @@ fn translate_dx_compute(
     })
 }
 
-unsafe extern "system" fn dev_create_graphics_pso(
+unsafe extern "win64" fn dev_create_graphics_pso(
     this: *mut c_void,
     desc: *const GraphicsPipelineStateDesc,
     _riid: *const c_void,
@@ -6329,7 +6324,7 @@ unsafe extern "system" fn dev_create_graphics_pso(
     }
 }
 
-unsafe extern "system" fn dev_create_compute_pso(
+unsafe extern "win64" fn dev_create_compute_pso(
     this: *mut c_void,
     desc: *const ComputePipelineStateDesc,
     _riid: *const c_void,
@@ -6358,7 +6353,7 @@ unsafe fn create_compute_pso(
         }
     }
 }
-unsafe extern "system" fn dev_create_command_list(
+unsafe extern "win64" fn dev_create_command_list(
     this: *mut c_void,
     _node: u32,
     list_type: u32,
@@ -6374,7 +6369,7 @@ unsafe extern "system" fn dev_create_command_list(
     unsafe { hand_out(l, out) }
 }
 
-unsafe extern "system" fn dev_create_command_list1(
+unsafe extern "win64" fn dev_create_command_list1(
     this: *mut c_void,
     _node: u32,
     list_type: u32,
@@ -6601,7 +6596,7 @@ fn format_support(dxgi: u32, caps: DeviceCaps) -> (u32, u32) {
 /// `CheckFeatureSupport`: what Strata's model and the device's backend
 /// provide. Unknown features and undersized structures return
 /// `E_INVALIDARG`.
-unsafe extern "system" fn dev_check_feature_support(
+unsafe extern "win64" fn dev_check_feature_support(
     this: *mut c_void,
     feature: u32,
     data: *mut u8,
@@ -6831,7 +6826,7 @@ pub fn is_opaque_sampler_feedback_format(dxgi_format: u32) -> bool {
     matches!(dxgi_format, 189 | 190)
 }
 
-unsafe extern "system" fn dev_create_descriptor_heap(
+unsafe extern "win64" fn dev_create_descriptor_heap(
     this: *mut c_void,
     desc: *const DescriptorHeapDesc,
     _riid: *const c_void,
@@ -6859,11 +6854,11 @@ unsafe extern "system" fn dev_create_descriptor_heap(
     unsafe { hand_out(Com::boxed(&DESCRIPTOR_HEAP_VTABLE, this, inner), out) }
 }
 
-unsafe extern "system" fn dev_get_descriptor_handle_inc(_this: *mut c_void, heap_type: u32) -> u32 {
+unsafe extern "win64" fn dev_get_descriptor_handle_inc(_this: *mut c_void, heap_type: u32) -> u32 {
     descriptor_increment(heap_type)
 }
 
-unsafe extern "system" fn dev_create_root_signature(
+unsafe extern "win64" fn dev_create_root_signature(
     this: *mut c_void,
     _node: u32,
     blob: *const u8,
@@ -6972,7 +6967,7 @@ fn cbv_view(base: u64, size: u32) -> [u32; 8] {
     buffer_view(base, 16, size.div_ceil(16), 77, u64::from(size))
 }
 
-unsafe extern "system" fn dev_create_cbv(
+unsafe extern "win64" fn dev_create_cbv(
     this: *mut c_void,
     desc: *const ConstantBufferViewDesc,
     handle: u64,
@@ -7072,7 +7067,7 @@ fn compute_buffer_view_bounds(
     Some((base_va, records, byte_len))
 }
 
-unsafe extern "system" fn dev_create_srv(
+unsafe extern "win64" fn dev_create_srv(
     this: *mut c_void,
     res: *mut c_void,
     desc: *const ShaderResourceViewDesc,
@@ -7177,7 +7172,7 @@ unsafe extern "system" fn dev_create_srv(
     }
 }
 
-unsafe extern "system" fn dev_create_uav(
+unsafe extern "win64" fn dev_create_uav(
     this: *mut c_void,
     res: *mut c_void,
     _counter: *mut c_void,
@@ -7264,7 +7259,7 @@ unsafe extern "system" fn dev_create_uav(
     }
 }
 
-unsafe extern "system" fn dev_create_rtv(
+unsafe extern "win64" fn dev_create_rtv(
     _this: *mut c_void,
     res: *mut c_void,
     desc: *const RenderTargetViewDesc,
@@ -7301,7 +7296,7 @@ unsafe extern "system" fn dev_create_rtv(
     }
 }
 
-unsafe extern "system" fn dev_create_dsv(
+unsafe extern "win64" fn dev_create_dsv(
     _this: *mut c_void,
     res: *mut c_void,
     desc: *const DepthStencilViewDesc,
@@ -7340,7 +7335,7 @@ unsafe extern "system" fn dev_create_dsv(
     }
 }
 
-unsafe extern "system" fn dev_create_sampler(
+unsafe extern "win64" fn dev_create_sampler(
     _this: *mut c_void,
     desc: *const SamplerDesc,
     handle: u64,
@@ -7352,7 +7347,7 @@ unsafe extern "system" fn dev_create_sampler(
     unsafe { (handle as *mut [u32; 4]).write_unaligned(s) };
 }
 
-unsafe extern "system" fn dev_copy_descriptors(
+unsafe extern "win64" fn dev_copy_descriptors(
     _this: *mut c_void,
     n_dst: u32,
     dst_starts: *const u64,
@@ -7388,7 +7383,7 @@ unsafe extern "system" fn dev_copy_descriptors(
     }
 }
 
-unsafe extern "system" fn dev_copy_descriptors_simple(
+unsafe extern "win64" fn dev_copy_descriptors_simple(
     _this: *mut c_void,
     n: u32,
     dst: u64,
@@ -7507,7 +7502,7 @@ impl BottomOfPipeCpuWrites {
     }
 }
 
-unsafe extern "system" fn dev_get_resource_allocation_info(
+unsafe extern "win64" fn dev_get_resource_allocation_info(
     arg0: *mut c_void,
     arg1: *mut c_void,
     _mask: u32,
@@ -7536,7 +7531,7 @@ unsafe extern "system" fn dev_get_resource_allocation_info(
     out
 }
 
-unsafe extern "system" fn dev_get_resource_allocation_info1(
+unsafe extern "win64" fn dev_get_resource_allocation_info1(
     this: *mut c_void,
     out: *mut c_void,
     mask: u32,
@@ -7560,7 +7555,7 @@ unsafe extern "system" fn dev_get_resource_allocation_info1(
 /// Memory is unified and coherent, so default heaps are not CPU-visible, upload and readback heaps
 /// are write-back, and both are in pool L0; any other type has no answer (unknown page property and
 /// pool).
-unsafe extern "system" fn dev_get_custom_heap_properties(
+unsafe extern "win64" fn dev_get_custom_heap_properties(
     arg0: *mut c_void,
     arg1: *mut c_void,
     node_mask: u32,
@@ -7592,7 +7587,7 @@ unsafe extern "system" fn dev_get_custom_heap_properties(
     out
 }
 
-unsafe extern "system" fn dev_create_committed_resource(
+unsafe extern "win64" fn dev_create_committed_resource(
     this: *mut c_void,
     heap_props: *const HeapProperties,
     _heap_flags: u32,
@@ -7621,7 +7616,7 @@ unsafe extern "system" fn dev_create_committed_resource(
     unsafe { hand_out(r, out) }
 }
 
-unsafe extern "system" fn dev_create_committed_resource1(
+unsafe extern "win64" fn dev_create_committed_resource1(
     this: *mut c_void,
     heap_props: *const HeapProperties,
     heap_flags: u32,
@@ -7637,7 +7632,7 @@ unsafe extern "system" fn dev_create_committed_resource1(
     }
 }
 
-unsafe extern "system" fn dev_create_heap(
+unsafe extern "win64" fn dev_create_heap(
     this: *mut c_void,
     desc: *const HeapDesc,
     _riid: *const c_void,
@@ -7658,7 +7653,7 @@ unsafe extern "system" fn dev_create_heap(
     unsafe { hand_out(Com::boxed(&HEAP_VTABLE, this, inner), out) }
 }
 
-unsafe extern "system" fn dev_create_heap1(
+unsafe extern "win64" fn dev_create_heap1(
     this: *mut c_void,
     desc: *const HeapDesc,
     _session: *mut c_void,
@@ -7668,7 +7663,7 @@ unsafe extern "system" fn dev_create_heap1(
     unsafe { dev_create_heap(this, desc, riid, out) }
 }
 
-unsafe extern "system" fn dev_create_placed_resource(
+unsafe extern "win64" fn dev_create_placed_resource(
     this: *mut c_void,
     heap: *mut c_void,
     offset: u64,
@@ -7702,7 +7697,7 @@ unsafe extern "system" fn dev_create_placed_resource(
     unsafe { hand_out(r, out) }
 }
 
-unsafe extern "system" fn dev_create_reserved_resource(
+unsafe extern "win64" fn dev_create_reserved_resource(
     this: *mut c_void,
     desc: *const ResourceDesc,
     _state: u32,
@@ -7721,7 +7716,7 @@ unsafe extern "system" fn dev_create_reserved_resource(
     unsafe { hand_out(r, out) }
 }
 
-unsafe extern "system" fn dev_create_reserved_resource1(
+unsafe extern "win64" fn dev_create_reserved_resource1(
     this: *mut c_void,
     desc: *const ResourceDesc,
     state: u32,
@@ -7733,7 +7728,7 @@ unsafe extern "system" fn dev_create_reserved_resource1(
     unsafe { dev_create_reserved_resource(this, desc, state, clear, riid, out) }
 }
 
-unsafe extern "system" fn dev_create_fence(
+unsafe extern "win64" fn dev_create_fence(
     this: *mut c_void,
     initial: u64,
     flags: u32,
@@ -7744,7 +7739,7 @@ unsafe extern "system" fn dev_create_fence(
     unsafe { hand_out(Com::<FenceInner>::new_boxed_with_device(initial, this), out) }
 }
 
-unsafe extern "system" fn dev_set_residency_priority(
+unsafe extern "win64" fn dev_set_residency_priority(
     _this: *mut c_void,
     num_objects: u32,
     _objects: *const *mut c_void,
@@ -7759,7 +7754,7 @@ unsafe extern "system" fn dev_set_residency_priority(
     S_OK
 }
 
-unsafe extern "system" fn dev_get_copyable_footprints(
+unsafe extern "win64" fn dev_get_copyable_footprints(
     _this: *mut c_void,
     desc: *const ResourceDesc,
     first: u32,
@@ -7794,7 +7789,7 @@ unsafe extern "system" fn dev_get_copyable_footprints(
     }
 }
 
-unsafe extern "system" fn dev_create_query_heap(
+unsafe extern "win64" fn dev_create_query_heap(
     this: *mut c_void,
     desc: *const QueryHeapDesc,
     _riid: *const c_void,
@@ -7829,7 +7824,7 @@ unsafe extern "system" fn dev_create_query_heap(
 /// an `int3` (+0x19f4f58).
 const CONSOLE_INDIRECT_DISPATCH: u32 = 105;
 
-unsafe extern "system" fn dev_create_command_signature(
+unsafe extern "win64" fn dev_create_command_signature(
     this: *mut c_void,
     desc: *const CommandSignatureDesc,
     root: *mut c_void,
@@ -7914,7 +7909,7 @@ struct SubresourceTiling {
     first_tile: u32,
 }
 
-unsafe extern "system" fn dev_get_resource_tiling(
+unsafe extern "win64" fn dev_get_resource_tiling(
     this: *mut c_void,
     res: *mut c_void,
     num_tiles: *mut u32,
@@ -7968,7 +7963,7 @@ unsafe extern "system" fn dev_get_resource_tiling(
     }
 }
 
-unsafe extern "system" fn dev_get_adapter_luid(
+unsafe extern "win64" fn dev_get_adapter_luid(
     _this: *mut c_void,
     out: *mut [u32; 2],
 ) -> *mut [u32; 2] {
@@ -8046,7 +8041,7 @@ fn plib_of<'a>(this: *mut c_void) -> &'a Mutex<strata_gpu::indirect_upload::Pipe
 
 /// `StorePipeline`: records the PSO's kind and descriptor identity under
 /// `name`. An existing name is `E_INVALIDARG`, as in D3D12.
-unsafe extern "system" fn plib_store_pipeline(
+unsafe extern "win64" fn plib_store_pipeline(
     this: *mut c_void,
     name: *const u16,
     pso: *mut c_void,
@@ -8092,7 +8087,7 @@ unsafe fn plib_fail(out: *mut *mut c_void, hr: i32) -> i32 {
     hr
 }
 
-unsafe extern "system" fn plib_load_graphics(
+unsafe extern "win64" fn plib_load_graphics(
     this: *mut c_void,
     name: *const u16,
     desc: *const GraphicsPipelineStateDesc,
@@ -8114,7 +8109,7 @@ unsafe extern "system" fn plib_load_graphics(
     unsafe { dev_create_graphics_pso(dev, desc, riid, out) }
 }
 
-unsafe extern "system" fn plib_load_compute(
+unsafe extern "win64" fn plib_load_compute(
     this: *mut c_void,
     name: *const u16,
     desc: *const ComputePipelineStateDesc,
@@ -8142,7 +8137,7 @@ unsafe extern "system" fn plib_load_compute(
 
 /// `ID3D12PipelineLibrary1::LoadPipeline`: a `D3D12_PIPELINE_STATE_STREAM_DESC`
 /// parsed like `CreatePipelineState`, then checked like the typed loads.
-unsafe extern "system" fn plib_load_stream(
+unsafe extern "win64" fn plib_load_stream(
     this: *mut c_void,
     name: *const u16,
     desc: *const [u64; 2],
@@ -8173,7 +8168,7 @@ unsafe extern "system" fn plib_load_stream(
     unsafe { dev_create_pipeline_state(dev, desc, riid, out) }
 }
 
-unsafe extern "system" fn plib_get_serialized_size(this: *mut c_void) -> usize {
+unsafe extern "win64" fn plib_get_serialized_size(this: *mut c_void) -> usize {
     plib_of(this)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -8181,7 +8176,7 @@ unsafe extern "system" fn plib_get_serialized_size(this: *mut c_void) -> usize {
         .len()
 }
 
-unsafe extern "system" fn plib_serialize(
+unsafe extern "win64" fn plib_serialize(
     this: *mut c_void,
     data: *mut c_void,
     size_in_bytes: usize,
@@ -8213,7 +8208,7 @@ static PIPELINE_LIBRARY_VTABLE: [VTableSlot; 14] = {
     vt
 };
 
-unsafe extern "system" fn dev_create_pipeline_library(
+unsafe extern "win64" fn dev_create_pipeline_library(
     this: *mut c_void,
     blob: *const c_void,
     blob_len: usize,
@@ -8250,7 +8245,7 @@ unsafe extern "system" fn dev_create_pipeline_library(
     S_OK
 }
 
-unsafe extern "system" fn dev_open_existing_heap_from_address(
+unsafe extern "win64" fn dev_open_existing_heap_from_address(
     this: *mut c_void,
     address: *const c_void,
     _riid: *const c_void,
@@ -8288,11 +8283,11 @@ unsafe extern "system" fn dev_open_existing_heap_from_address(
     unsafe { hand_out(Com::boxed(&HEAP_VTABLE, this, inner), out) }
 }
 
-unsafe extern "system" fn dev_unsupported(_this: *mut c_void) -> i32 {
+unsafe extern "win64" fn dev_unsupported(_this: *mut c_void) -> i32 {
     DXGI_ERROR_UNSUPPORTED
 }
 
-unsafe extern "system" fn dev_set_event_on_multiple_fence_completion(
+unsafe extern "win64" fn dev_set_event_on_multiple_fence_completion(
     this: *mut c_void,
     fences: *const *mut c_void,
     values: *const u64,
@@ -8381,7 +8376,7 @@ unsafe extern "system" fn dev_set_event_on_multiple_fence_completion(
     S_OK
 }
 
-unsafe extern "system" fn dev_create_pipeline_state(
+unsafe extern "win64" fn dev_create_pipeline_state(
     this: *mut c_void,
     desc: *const [u64; 2],
     _riid: *const c_void,
@@ -8882,7 +8877,7 @@ unsafe fn residency_change(
     S_OK
 }
 
-unsafe extern "system" fn dev_make_resident(
+unsafe extern "win64" fn dev_make_resident(
     this: *mut c_void,
     n: u32,
     objs: *const *mut c_void,
@@ -8890,11 +8885,11 @@ unsafe extern "system" fn dev_make_resident(
     unsafe { residency_change(this, n, objs, true) }
 }
 
-unsafe extern "system" fn dev_evict(this: *mut c_void, n: u32, objs: *const *mut c_void) -> i32 {
+unsafe extern "win64" fn dev_evict(this: *mut c_void, n: u32, objs: *const *mut c_void) -> i32 {
     unsafe { residency_change(this, n, objs, false) }
 }
 
-unsafe extern "system" fn dev_enqueue_make_resident(
+unsafe extern "win64" fn dev_enqueue_make_resident(
     _this: *mut c_void,
     _flags: u32,
     _n: u32,
@@ -8909,7 +8904,7 @@ unsafe extern "system" fn dev_enqueue_make_resident(
     S_OK
 }
 
-unsafe extern "system" fn dev_enumerate_meta_commands(
+unsafe extern "win64" fn dev_enumerate_meta_commands(
     _this: *mut c_void,
     n: *mut u32,
     _descs: *mut c_void,
@@ -8932,7 +8927,7 @@ pub struct StateObjectInner {
     pub shader_ids: Mutex<std::collections::HashMap<String, Box<[u8; 32]>>>,
 }
 
-unsafe extern "system" fn so_get_shader_identifier(
+unsafe extern "win64" fn so_get_shader_identifier(
     this: *mut c_void,
     export_name: *const u16,
 ) -> *mut c_void {
@@ -8965,19 +8960,19 @@ unsafe extern "system" fn so_get_shader_identifier(
     entry.as_mut_ptr() as *mut c_void
 }
 
-unsafe extern "system" fn so_get_shader_stack_size(
+unsafe extern "win64" fn so_get_shader_stack_size(
     _this: *mut c_void,
     _export_name: *const u16,
 ) -> u64 {
     256
 }
 
-unsafe extern "system" fn so_get_pipeline_stack_size(this: *mut c_void) -> u64 {
+unsafe extern "win64" fn so_get_pipeline_stack_size(this: *mut c_void) -> u64 {
     unsafe { inner::<StateObjectInner>(this) }
         .map_or(4096, |s| s.stack_size.load(Ordering::Relaxed))
 }
 
-unsafe extern "system" fn so_set_pipeline_stack_size(this: *mut c_void, size: u64) {
+unsafe extern "win64" fn so_set_pipeline_stack_size(this: *mut c_void, size: u64) {
     if let Some(s) = unsafe { inner::<StateObjectInner>(this) } {
         s.stack_size.store(size, Ordering::Relaxed);
     }
@@ -8996,7 +8991,7 @@ static STATE_OBJECT_VTABLE: [VTableSlot; 12] = {
 };
 
 /// `D3D12_STATE_OBJECT_DESC` -> `ID3D12StateObject`.
-unsafe extern "system" fn dev_create_state_object(
+unsafe extern "win64" fn dev_create_state_object(
     this: *mut c_void,
     desc: *const c_void,
     _riid: *const c_void,
@@ -9060,7 +9055,7 @@ static SHARED_HANDLES: Mutex<Option<std::collections::HashMap<usize, (usize, Opt
 static NEXT_SHARED_HANDLE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0x57A0_0001);
 
-unsafe extern "system" fn dev_create_shared_handle(
+unsafe extern "win64" fn dev_create_shared_handle(
     _this: *mut c_void,
     object: *mut c_void,
     _attributes: *const c_void,
@@ -9087,7 +9082,7 @@ unsafe extern "system" fn dev_create_shared_handle(
     // AddRef the shared object so it stays alive while referenced by the handle.
     unsafe {
         let vt = *(object as *const *const VTableSlot);
-        let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 =
+        let add_ref: unsafe extern "win64" fn(*mut c_void) -> u32 =
             std::mem::transmute((*vt.add(1)).0);
         add_ref(object);
     }
@@ -9099,7 +9094,7 @@ unsafe extern "system" fn dev_create_shared_handle(
     S_OK
 }
 
-unsafe extern "system" fn dev_open_shared_handle(
+unsafe extern "win64" fn dev_open_shared_handle(
     _this: *mut c_void,
     handle: *mut c_void,
     _riid: *const c_void,
@@ -9115,7 +9110,7 @@ unsafe extern "system" fn dev_open_shared_handle(
     let obj = obj_addr as *mut c_void;
     unsafe {
         let vt = *(obj as *const *const VTableSlot);
-        let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 =
+        let add_ref: unsafe extern "win64" fn(*mut c_void) -> u32 =
             std::mem::transmute((*vt.add(1)).0);
         add_ref(obj);
         *out_obj = obj;
@@ -9123,7 +9118,7 @@ unsafe extern "system" fn dev_open_shared_handle(
     S_OK
 }
 
-unsafe extern "system" fn dev_open_shared_handle_by_name(
+unsafe extern "win64" fn dev_open_shared_handle_by_name(
     _this: *mut c_void,
     name: *const u16,
     _access: u32,
@@ -9151,7 +9146,7 @@ unsafe extern "system" fn dev_open_shared_handle_by_name(
     }
 }
 
-unsafe extern "system" fn dev_get_raytracing_prebuild_info(
+unsafe extern "win64" fn dev_get_raytracing_prebuild_info(
     _this: *mut c_void,
     inputs: *const BuildRaytracingInputs,
     info: *mut RaytracingPrebuildInfo,
@@ -9195,7 +9190,7 @@ unsafe extern "system" fn dev_get_raytracing_prebuild_info(
     };
 }
 
-unsafe extern "system" fn dev_check_driver_matching_identifier(
+unsafe extern "win64" fn dev_check_driver_matching_identifier(
     _this: *mut c_void,
     _kind: u32,
     _id: *const c_void,
@@ -9603,7 +9598,7 @@ mod tests {
             let second = StandardFence::new_boxed_with_device(0, device).cast::<c_void>();
             let event = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
             assert!(!event.is_null());
-            let register: unsafe extern "system" fn(
+            let register: unsafe extern "win64" fn(
                 *mut c_void,
                 *const *mut c_void,
                 *const u64,
@@ -9790,15 +9785,15 @@ mod tests {
     fn a_headless_device_makes_every_object_and_records_lists() {
         let dev = StandardDevice::new_headless() as *mut c_void;
         unsafe {
-            let get_nodes: unsafe extern "system" fn(*mut c_void) -> u32 =
+            let get_nodes: unsafe extern "win64" fn(*mut c_void) -> u32 =
                 f(dev, DEVICE_SLOT_GET_NODE_COUNT);
             assert_eq!(get_nodes(dev), 1);
-            let inc: unsafe extern "system" fn(*mut c_void, u32) -> u32 =
+            let inc: unsafe extern "win64" fn(*mut c_void, u32) -> u32 =
                 f(dev, DEVICE_SLOT_GET_DESCRIPTOR_HANDLE_INC);
             assert_eq!((inc(dev, 0), inc(dev, 1)), (32, 16));
 
             // Fence: events, signal, private data.
-            let create_fence: unsafe extern "system" fn(
+            let create_fence: unsafe extern "win64" fn(
                 *mut c_void,
                 u64,
                 u32,
@@ -9807,17 +9802,17 @@ mod tests {
             ) -> i32 = f(dev, DEVICE_SLOT_CREATE_FENCE);
             let mut fence = std::ptr::null_mut();
             assert_eq!(create_fence(dev, 10, 0, std::ptr::null(), &mut fence), S_OK);
-            let completed: unsafe extern "system" fn(*mut c_void) -> u64 =
+            let completed: unsafe extern "win64" fn(*mut c_void) -> u64 =
                 f(fence, FENCE_SLOT_GET_COMPLETED_VALUE);
             assert_eq!(completed(fence), 10);
             let guid = [0x11u8; 16];
-            let set_pd: unsafe extern "system" fn(
+            let set_pd: unsafe extern "win64" fn(
                 *mut c_void,
                 *const [u8; 16],
                 u32,
                 *const c_void,
             ) -> i32 = f(fence, SLOT_SET_PRIVATE_DATA);
-            let get_pd: unsafe extern "system" fn(
+            let get_pd: unsafe extern "win64" fn(
                 *mut c_void,
                 *const [u8; 16],
                 *mut u32,
@@ -9832,7 +9827,7 @@ mod tests {
             assert_eq!(buf, [1, 2, 3, 4]);
 
             // Queue signal.
-            let create_q: unsafe extern "system" fn(
+            let create_q: unsafe extern "win64" fn(
                 *mut c_void,
                 *const D3D12CommandQueueDesc,
                 *const c_void,
@@ -9848,13 +9843,13 @@ mod tests {
                 ),
                 S_OK
             );
-            let signal: unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> i32 =
+            let signal: unsafe extern "win64" fn(*mut c_void, *mut c_void, u64) -> i32 =
                 f(q, QUEUE_SLOT_SIGNAL);
             assert_eq!(signal(q, fence, 42), S_OK);
             assert_eq!(completed(fence), 42);
 
             // A 2D texture: SRV written into a descriptor heap as a T#.
-            let create_heap: unsafe extern "system" fn(
+            let create_heap: unsafe extern "win64" fn(
                 *mut c_void,
                 *const DescriptorHeapDesc,
                 *const c_void,
@@ -9868,13 +9863,12 @@ mod tests {
                 node_mask: 0,
             };
             assert_eq!(create_heap(dev, &hd, std::ptr::null(), &mut heap), S_OK);
-            let cpu_start: unsafe extern "system" fn(*mut c_void, *mut u64) -> *mut u64 =
-                f(heap, 9);
+            let cpu_start: unsafe extern "win64" fn(*mut c_void, *mut u64) -> *mut u64 = f(heap, 9);
             let mut cpu = 0u64;
             cpu_start(heap, &mut cpu);
             assert_ne!(cpu, 0);
 
-            let create_res: unsafe extern "system" fn(
+            let create_res: unsafe extern "win64" fn(
                 *mut c_void,
                 *const HeapProperties,
                 u32,
@@ -9908,7 +9902,7 @@ mod tests {
                 ),
                 S_OK
             );
-            let create_srv: unsafe extern "system" fn(
+            let create_srv: unsafe extern "win64" fn(
                 *mut c_void,
                 *mut c_void,
                 *const ShaderResourceViewDesc,
@@ -9918,12 +9912,11 @@ mod tests {
             let t = std::ptr::read_unaligned(cpu as *const [u32; 8]);
             let d = strata_shader::descriptor::ImageDescriptor::decode(t);
             assert_eq!((d.width, d.height, d.format), (64, 64, 56));
-            let va: unsafe extern "system" fn(*mut c_void) -> u64 =
-                f(tex, RESOURCE_SLOT_GET_GPU_VA);
+            let va: unsafe extern "win64" fn(*mut c_void) -> u64 = f(tex, RESOURCE_SLOT_GET_GPU_VA);
             assert_eq!(d.base_address, va(tex));
 
             // A list records state, clears and draws; ExecuteCommandLists counts it.
-            let create_cl: unsafe extern "system" fn(
+            let create_cl: unsafe extern "win64" fn(
                 *mut c_void,
                 u32,
                 u32,
@@ -9951,10 +9944,10 @@ mod tests {
                 max_depth: 1.0,
                 ..Default::default()
             };
-            let set_vp: unsafe extern "system" fn(*mut c_void, u32, *const Viewport) =
+            let set_vp: unsafe extern "win64" fn(*mut c_void, u32, *const Viewport) =
                 f(list, CMDLIST_SLOT_RS_SET_VIEWPORTS);
             set_vp(list, 1, &vp);
-            let clear_rtv: unsafe extern "system" fn(
+            let clear_rtv: unsafe extern "win64" fn(
                 *mut c_void,
                 u64,
                 *const f32,
@@ -9968,10 +9961,10 @@ mod tests {
                 0,
                 std::ptr::null(),
             );
-            let draw: unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32) =
+            let draw: unsafe extern "win64" fn(*mut c_void, u32, u32, u32, u32) =
                 f(list, CMDLIST_SLOT_DRAW_INSTANCED);
             draw(list, 3, 1, 0, 0);
-            let close: unsafe extern "system" fn(*mut c_void) -> i32 = f(list, CMDLIST_SLOT_CLOSE);
+            let close: unsafe extern "win64" fn(*mut c_void) -> i32 = f(list, CMDLIST_SLOT_CLOSE);
             assert_eq!(close(list), S_OK);
             let cmds = (*(list as *const StandardCommandList))
                 .inner
@@ -9989,7 +9982,7 @@ mod tests {
                     ..
                 }
             )));
-            let exec: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void) =
+            let exec: unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void) =
                 f(q, QUEUE_SLOT_EXECUTE_COMMAND_LISTS);
             exec(q, 1, &list);
             assert_eq!(
@@ -10001,7 +9994,7 @@ mod tests {
             );
 
             // Feature support answers the feature-level query.
-            let check: unsafe extern "system" fn(*mut c_void, u32, *mut u8, u32) -> i32 =
+            let check: unsafe extern "win64" fn(*mut c_void, u32, *mut u8, u32) -> i32 =
                 f(dev, DEVICE_SLOT_CHECK_FEATURE_SUPPORT);
             let levels = [0xb000u32, 0xc000, 0xc100];
             let mut fl = [0u8; 24];
@@ -10013,7 +10006,7 @@ mod tests {
             for o in [list, tex, heap, q, fence] {
                 release(o);
             }
-            let rel: unsafe extern "system" fn(*mut c_void) -> u32 = f(dev, SLOT_RELEASE);
+            let rel: unsafe extern "win64" fn(*mut c_void) -> u32 = f(dev, SLOT_RELEASE);
             assert_eq!(rel(dev), 0);
         }
     }
@@ -10053,7 +10046,7 @@ mod tests {
             ];
             let desc: [u64; 5] = [2, params.as_ptr() as u64, 0, 0, 0];
             let blob = serialize_root_signature(desc.as_ptr() as *const u8, 1);
-            let create_rs: unsafe extern "system" fn(
+            let create_rs: unsafe extern "win64" fn(
                 *mut c_void,
                 u32,
                 *const u8,
@@ -10068,13 +10061,13 @@ mod tests {
             );
 
             let list = StandardCommandList::new_boxed(0, dev) as *mut c_void;
-            let set_rs: unsafe extern "system" fn(*mut c_void, *mut c_void) =
+            let set_rs: unsafe extern "win64" fn(*mut c_void, *mut c_void) =
                 f(list, CMDLIST_SLOT_SET_GRAPHICS_ROOT_SIGNATURE);
-            let set_c: unsafe extern "system" fn(*mut c_void, u32, u32, *const u32, u32) =
+            let set_c: unsafe extern "win64" fn(*mut c_void, u32, u32, *const u32, u32) =
                 f(list, CMDLIST_SLOT_SET_GRAPHICS_ROOT_32BIT_CONSTANTS);
-            let set_t: unsafe extern "system" fn(*mut c_void, u32, u64) =
+            let set_t: unsafe extern "win64" fn(*mut c_void, u32, u64) =
                 f(list, CMDLIST_SLOT_SET_GRAPHICS_ROOT_DESCRIPTOR_TABLE);
-            let draw: unsafe extern "system" fn(*mut c_void, u32, u32, u32, u32) =
+            let draw: unsafe extern "win64" fn(*mut c_void, u32, u32, u32, u32) =
                 f(list, CMDLIST_SLOT_DRAW_INSTANCED);
             set_rs(list, rs);
             set_c(list, 0, 2, [7u32, 8].as_ptr(), 0);
@@ -10325,10 +10318,10 @@ mod tests {
                 cur.copy_from_nonoverlapping(words.as_ptr(), words.len());
                 *slot(0x18) = cur.add(words.len());
             };
-            let dispatch: unsafe extern "system" fn(*mut c_void, u32, u32, u32) =
+            let dispatch: unsafe extern "win64" fn(*mut c_void, u32, u32, u32) =
                 f(list, CMDLIST_SLOT_DISPATCH);
-            let close: unsafe extern "system" fn(*mut c_void) -> i32 = f(list, CMDLIST_SLOT_CLOSE);
-            let reset: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32 =
+            let close: unsafe extern "win64" fn(*mut c_void) -> i32 = f(list, CMDLIST_SLOT_CLOSE);
+            let reset: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void) -> i32 =
                 f(list, CMDLIST_SLOT_RESET);
 
             title_write(&[pkt3(PKT3_DRAW_INDEX_AUTO, 2), 3, 2]);
@@ -10434,7 +10427,7 @@ mod tests {
                 );
             }
 
-            let reset: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32 =
+            let reset: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void) -> i32 =
                 f(list, CMDLIST_SLOT_RESET);
             assert_eq!(
                 reset(list, std::ptr::null_mut(), std::ptr::null_mut()),
@@ -10462,7 +10455,7 @@ mod tests {
             );
 
             // ComBase.meta must remain uncorrupted and usable.
-            let set_name: unsafe extern "system" fn(*mut c_void, *const u16) -> i32 = f(list, 6);
+            let set_name: unsafe extern "win64" fn(*mut c_void, *const u16) -> i32 = f(list, 6);
             let wide: Vec<u16> = "compute_list\0".encode_utf16().collect();
             assert_eq!(set_name(list, wide.as_ptr()), S_OK);
 
@@ -10480,9 +10473,9 @@ mod tests {
             assert_eq!(QUEUE_SLOT_SUSPEND_X * 8, 0xb8);
             assert_eq!(QUEUE_SLOT_RESUME_X * 8, 0xc0);
             let vt = *(raw as *const *const *const c_void);
-            let suspend: unsafe extern "system" fn(*mut c_void, u32) -> i32 =
+            let suspend: unsafe extern "win64" fn(*mut c_void, u32) -> i32 =
                 std::mem::transmute(*vt.add(QUEUE_SLOT_SUSPEND_X));
-            let resume: unsafe extern "system" fn(*mut c_void) -> i32 =
+            let resume: unsafe extern "win64" fn(*mut c_void) -> i32 =
                 std::mem::transmute(*vt.add(QUEUE_SLOT_RESUME_X));
             assert!(!(*q).inner.suspended.load(Ordering::Acquire));
             assert_eq!(suspend(raw, 0), S_OK);
@@ -10571,7 +10564,7 @@ mod abi_contract_tests {
     }
 
     unsafe fn committed(dev: *mut c_void, desc: &ResourceDesc) -> *mut c_void {
-        let create: unsafe extern "system" fn(
+        let create: unsafe extern "win64" fn(
             *mut c_void,
             *const HeapProperties,
             u32,
@@ -10624,7 +10617,7 @@ mod abi_contract_tests {
     }
 
     unsafe fn list(dev: *mut c_void) -> *mut c_void {
-        let create: unsafe extern "system" fn(
+        let create: unsafe extern "win64" fn(
             *mut c_void,
             u32,
             u32,
@@ -10856,7 +10849,7 @@ mod abi_contract_tests {
                 (CMDLIST_SLOT_ATOMIC_COPY_BUFFER_UINT, 4),
                 (CMDLIST_SLOT_ATOMIC_COPY_BUFFER_UINT64, 8),
             ] {
-                let copy: unsafe extern "system" fn(
+                let copy: unsafe extern "win64" fn(
                     *mut c_void,
                     *mut c_void,
                     u64,
@@ -10885,7 +10878,7 @@ mod abi_contract_tests {
             let tex = committed(dev, &texture(512, 256, 28, 1)); // 4 x 2 tiles of 128x128
             let buf = committed(dev, &buffer(8 * 65_536));
             let l = list(dev);
-            let copy_tiles: unsafe extern "system" fn(
+            let copy_tiles: unsafe extern "win64" fn(
                 *mut c_void,
                 *mut c_void,
                 *const c_void,
@@ -10961,7 +10954,7 @@ mod abi_contract_tests {
             let ms = committed(dev, &texture(64, 32, 28, 4));
             let ss = committed(dev, &texture(64, 32, 28, 1));
             let l2 = list(dev);
-            let resolve: unsafe extern "system" fn(
+            let resolve: unsafe extern "win64" fn(
                 *mut c_void,
                 *mut c_void,
                 u32,
@@ -10971,7 +10964,7 @@ mod abi_contract_tests {
             ) = f(l2, CMDLIST_SLOT_RESOLVE_SUBRESOURCE);
             resolve(l2, ss, 0, ms, 0, 28);
             resolve(l2, ms, 0, ms, 0, 28); // MSAA destination: rejected
-            let set_vp: unsafe extern "system" fn(*mut c_void, u32, *const Viewport) =
+            let set_vp: unsafe extern "win64" fn(*mut c_void, u32, *const Viewport) =
                 f(l2, CMDLIST_SLOT_RS_SET_VIEWPORTS);
             let vps = [Viewport::default(); 17];
             set_vp(l2, 17, vps.as_ptr());
@@ -10998,7 +10991,7 @@ mod abi_contract_tests {
     fn feature_support_rejects_short_structures_and_reports_implemented_caps() {
         let dev = StandardDevice::new_headless() as *mut c_void;
         unsafe {
-            let check: unsafe extern "system" fn(*mut c_void, u32, *mut u8, u32) -> i32 =
+            let check: unsafe extern "win64" fn(*mut c_void, u32, *mut u8, u32) -> i32 =
                 f(dev, DEVICE_SLOT_CHECK_FEATURE_SUPPORT);
             let mut opts = [0xffu8; 64];
             assert_eq!(check(dev, 0, opts.as_mut_ptr(), 56), E_INVALIDARG);
@@ -11090,7 +11083,7 @@ mod abi_contract_tests {
             }
 
             // CreateCommandSignature rejects null argument_descs when count > 0.
-            let create_sig: unsafe extern "system" fn(
+            let create_sig: unsafe extern "win64" fn(
                 *mut c_void,
                 *const CommandSignatureDesc,
                 *mut c_void,
@@ -11343,7 +11336,7 @@ mod command_signature_tests {
             static OWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         }
         OWN.set(true);
-        unsafe extern "system" fn hook_alloc(size: usize, attrs: u64) -> *mut c_void {
+        unsafe extern "win64" fn hook_alloc(size: usize, attrs: u64) -> *mut c_void {
             // The hooks are the process's: what other tests take meanwhile
             // is not counted (and never given back).
             if !OWN.get() {
@@ -11359,7 +11352,7 @@ mod command_signature_tests {
             }
             (POOL_BASE.load(Ordering::SeqCst) + off) as *mut c_void
         }
-        unsafe extern "system" fn hook_free(ptr: *mut c_void, attrs: u64) {
+        unsafe extern "win64" fn hook_free(ptr: *mut c_void, attrs: u64) {
             if !OWN.get() {
                 return;
             }
@@ -11376,7 +11369,7 @@ mod command_signature_tests {
 
         let set_hooks = crate::thunks::resolve_hle("xmem.dll", "XMemSetAllocationHooks")
             .expect("XMemSetAllocationHooks");
-        type SetHooks = unsafe extern "system" fn(usize, usize);
+        type SetHooks = unsafe extern "win64" fn(usize, usize);
         let set_hooks: SetHooks = unsafe { std::mem::transmute(set_hooks) };
         struct ResetHooks(SetHooks);
         impl Drop for ResetHooks {

@@ -38,6 +38,25 @@ const RADIANCE_CELLS: usize = RADIANCE_CELL_W * RADIANCE_CELL_H;
 pub const SH_PROBE_W: usize = 160;
 pub const SH_PROBE_H: usize = 90;
 
+/// 6-coefficient SH / hemispherical-harmonic directional projection (`5ucyMBXUEK4`:
+/// band 0 + band 1 + 2 zonal/diagonal band-2 terms, fitting in two packed `float3` slots).
+pub fn sh6_basis(d: [f32; 3]) -> [f32; 6] {
+    [
+        0.282_094_8,
+        0.488_602_5 * d[1],
+        0.488_602_5 * d[2],
+        0.488_602_5 * d[0],
+        0.315_391_57 * (3.0 * d[2] * d[2] - 1.0),
+        0.546_274_24 * (d[0] * d[0] - d[1] * d[1]),
+    ]
+}
+
+/// Evaluates a 6-coefficient SH probe along unit direction `d`.
+pub fn sh6_eval(coeffs: &[f32; 6], d: [f32; 3]) -> f32 {
+    let b = sh6_basis(d);
+    (0..6).map(|i| coeffs[i] * b[i]).sum::<f32>().max(0.0)
+}
+
 /// Default volumetric air-probe brightness multiple relative to room estimate.
 pub const DEFAULT_AIR_PROBE_MULTIPLE: f32 = 4.0;
 
@@ -115,6 +134,9 @@ pub enum LightMethod {
     /// Cascades of a grid of the world for what is far, out of the picture or
     /// behind walls; the picture's for what is near.
     HolographicCascades,
+    /// Cascaded spatial-hash surface cache GI (`surface_cache.slang`, Unity `m15_Quyb4hw`):
+    /// solves irradiance directly on surfaces to eliminate indoor light leaking.
+    SurfaceCache,
     /// No light from surface to surface: the mean light around, and how open
     /// each pixel is to it (`cortao.slang`). The cheapest.
     Standard,
@@ -124,11 +146,12 @@ pub enum LightMethod {
 }
 
 impl LightMethod {
-    pub const ALL: [(&'static str, Self); 6] = [
+    pub const ALL: [(&'static str, Self); 7] = [
         ("visibilitybitmask", Self::VisibilityBitmask),
         ("radiancecascades", Self::RadianceCascades),
         ("beamtracing", Self::BeamTracing),
         ("holographiccascades", Self::HolographicCascades),
+        ("surfacecache", Self::SurfaceCache),
         ("standard", Self::Standard),
         ("reference", Self::Reference),
     ];
@@ -1581,7 +1604,9 @@ impl AmbientFallbackState {
             )?;
         }
         match self.config.method {
-            LightMethod::RadianceCascades | LightMethod::HolographicCascades => {
+            LightMethod::RadianceCascades
+            | LightMethod::HolographicCascades
+            | LightMethod::SurfaceCache => {
                 for c in (0..CASCADES).rev() {
                     let side = 4 << c;
                     run(

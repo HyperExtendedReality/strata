@@ -77,15 +77,15 @@ pub fn counts() -> (u64, u64, usize) {
 
 #[repr(C)]
 struct Vtbl {
-    query_interface: unsafe extern "system" fn(*mut Malloc, *const Guid, *mut *mut c_void) -> i32,
-    add_ref: unsafe extern "system" fn(*mut Malloc) -> u32,
-    release: unsafe extern "system" fn(*mut Malloc) -> u32,
-    alloc: unsafe extern "system" fn(*mut Malloc, usize) -> *mut c_void,
-    realloc: unsafe extern "system" fn(*mut Malloc, *mut c_void, usize) -> *mut c_void,
-    free: unsafe extern "system" fn(*mut Malloc, *mut c_void),
-    get_size: unsafe extern "system" fn(*mut Malloc, *mut c_void) -> usize,
-    did_alloc: unsafe extern "system" fn(*mut Malloc, *mut c_void) -> i32,
-    heap_minimize: unsafe extern "system" fn(*mut Malloc),
+    query_interface: unsafe extern "win64" fn(*mut Malloc, *const Guid, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "win64" fn(*mut Malloc) -> u32,
+    release: unsafe extern "win64" fn(*mut Malloc) -> u32,
+    alloc: unsafe extern "win64" fn(*mut Malloc, usize) -> *mut c_void,
+    realloc: unsafe extern "win64" fn(*mut Malloc, *mut c_void, usize) -> *mut c_void,
+    free: unsafe extern "win64" fn(*mut Malloc, *mut c_void),
+    get_size: unsafe extern "win64" fn(*mut Malloc, *mut c_void) -> usize,
+    did_alloc: unsafe extern "win64" fn(*mut Malloc, *mut c_void) -> i32,
+    heap_minimize: unsafe extern "win64" fn(*mut Malloc),
 }
 
 static VTBL: Vtbl = Vtbl {
@@ -145,7 +145,7 @@ impl Malloc {
     }
 }
 
-unsafe extern "system" fn query_interface(
+unsafe extern "win64" fn query_interface(
     this: *mut Malloc,
     iid: *const Guid,
     out: *mut *mut c_void,
@@ -164,11 +164,11 @@ unsafe extern "system" fn query_interface(
     E_NOINTERFACE
 }
 
-unsafe extern "system" fn add_ref(this: *mut Malloc) -> u32 {
+unsafe extern "win64" fn add_ref(this: *mut Malloc) -> u32 {
     unsafe { (*this).refs.fetch_add(1, Relaxed) + 1 }
 }
 
-unsafe extern "system" fn release(this: *mut Malloc) -> u32 {
+unsafe extern "win64" fn release(this: *mut Malloc) -> u32 {
     let left = unsafe { (*this).refs.fetch_sub(1, Relaxed) - 1 };
     if left == 0 {
         unsafe {
@@ -184,7 +184,7 @@ unsafe extern "system" fn release(this: *mut Malloc) -> u32 {
     left
 }
 
-unsafe extern "system" fn alloc(this: *mut Malloc, bytes: usize) -> *mut c_void {
+unsafe extern "win64" fn alloc(this: *mut Malloc, bytes: usize) -> *mut c_void {
     #[cfg(windows)]
     unsafe {
         let m = &*this;
@@ -202,7 +202,7 @@ unsafe extern "system" fn alloc(this: *mut Malloc, bytes: usize) -> *mut c_void 
     }
 }
 
-unsafe extern "system" fn realloc(this: *mut Malloc, p: *mut c_void, bytes: usize) -> *mut c_void {
+unsafe extern "win64" fn realloc(this: *mut Malloc, p: *mut c_void, bytes: usize) -> *mut c_void {
     if p.is_null() {
         return unsafe { alloc(this, bytes) };
     }
@@ -231,7 +231,7 @@ unsafe extern "system" fn realloc(this: *mut Malloc, p: *mut c_void, bytes: usiz
     }
 }
 
-unsafe extern "system" fn free(this: *mut Malloc, p: *mut c_void) {
+unsafe extern "win64" fn free(this: *mut Malloc, p: *mut c_void) {
     if p.is_null() {
         return;
     }
@@ -251,7 +251,7 @@ unsafe extern "system" fn free(this: *mut Malloc, p: *mut c_void) {
     let _ = (this, p);
 }
 
-unsafe extern "system" fn get_size(this: *mut Malloc, p: *mut c_void) -> usize {
+unsafe extern "win64" fn get_size(this: *mut Malloc, p: *mut c_void) -> usize {
     if p.is_null() {
         return usize::MAX;
     }
@@ -266,11 +266,11 @@ unsafe extern "system" fn get_size(this: *mut Malloc, p: *mut c_void) -> usize {
     }
 }
 
-unsafe extern "system" fn did_alloc(_this: *mut Malloc, _p: *mut c_void) -> i32 {
+unsafe extern "win64" fn did_alloc(_this: *mut Malloc, _p: *mut c_void) -> i32 {
     -1
 }
 
-unsafe extern "system" fn heap_minimize(this: *mut Malloc) {
+unsafe extern "win64" fn heap_minimize(this: *mut Malloc) {
     #[cfg(windows)]
     unsafe {
         HeapCompact((*this).heap_handle(), 0);

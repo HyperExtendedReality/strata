@@ -141,9 +141,98 @@ fn parse(asked: Option<&str>) -> Quality {
     }
 }
 
+/// Granular visual/performance effect toggles (`STRATA_VIGNETTE`,
+/// `STRATA_HEAT_HAZE`, `STRATA_DEPTH_OF_FIELD`, `STRATA_FOG_SMOOTHING`,
+/// `STRATA_WATER_FILTER`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FogSmoothing {
+    Off,
+    Filter,
+    Full,
+}
+
+impl FogSmoothing {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("off" | "0" | "false") => Self::Off,
+            Some("full" | "2") => Self::Full,
+            _ => Self::Filter,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectToggles {
+    pub vignette: bool,
+    pub heat_haze: bool,
+    pub depth_of_field: bool,
+    pub fog_smoothing: FogSmoothing,
+    pub water_filter: bool,
+}
+
+impl Default for EffectToggles {
+    fn default() -> Self {
+        Self {
+            vignette: true,
+            heat_haze: true,
+            depth_of_field: true,
+            fog_smoothing: FogSmoothing::Filter,
+            water_filter: true,
+        }
+    }
+}
+
+impl EffectToggles {
+    fn parse_bool(raw: Option<&str>, default: bool) -> bool {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("0" | "false" | "off" | "no") => false,
+            Some("1" | "true" | "on" | "yes") => true,
+            _ => default,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        Self {
+            vignette: Self::parse_bool(crate::envx::var("STRATA_VIGNETTE").ok().as_deref(), true),
+            heat_haze: Self::parse_bool(crate::envx::var("STRATA_HEAT_HAZE").ok().as_deref(), true),
+            depth_of_field: Self::parse_bool(
+                crate::envx::var("STRATA_DEPTH_OF_FIELD").ok().as_deref(),
+                true,
+            ),
+            fog_smoothing: FogSmoothing::parse(
+                crate::envx::var("STRATA_FOG_SMOOTHING").ok().as_deref(),
+            ),
+            water_filter: Self::parse_bool(
+                crate::envx::var("STRATA_WATER_FILTER").ok().as_deref(),
+                true,
+            ),
+        }
+    }
+
+    pub fn cached() -> Self {
+        static TOGGLES: std::sync::OnceLock<EffectToggles> = std::sync::OnceLock::new();
+        *TOGGLES.get_or_init(Self::from_env)
+    }
+
+    pub fn has_overrides(&self) -> bool {
+        *self != Self::default()
+    }
+}
+
 /// Applies the asked quality to the title image mapped at `base`.
 pub fn apply(base: usize, size: usize) {
     let quality = parse(crate::envx::var("STRATA_QUALITY").ok().as_deref());
+    let effects = EffectToggles::cached();
+    if effects.has_overrides() {
+        super::title_fixes::say(&format!(
+            "effects: vignette={} heat_haze={} dof={} fog={:?} water_filter={}",
+            effects.vignette,
+            effects.heat_haze,
+            effects.depth_of_field,
+            effects.fog_smoothing,
+            effects.water_filter
+        ));
+    }
     let groups: &[&[Site]] = match quality {
         Quality::Full => &[],
         Quality::Performance => &[DETAIL, SCENERY, STREAMING],
@@ -211,5 +300,23 @@ mod tests {
         assert_eq!(parse(Some("full")), Quality::Full);
         assert_eq!(parse(Some("low")), Quality::Low);
         assert_eq!(parse(Some("?")), Quality::Performance);
+    }
+
+    #[test]
+    fn effect_toggles_defaults_and_parsing() {
+        let def = EffectToggles::default();
+        assert!(def.vignette);
+        assert!(def.heat_haze);
+        assert!(def.depth_of_field);
+        assert_eq!(def.fog_smoothing, FogSmoothing::Filter);
+        assert!(def.water_filter);
+        assert!(!def.has_overrides());
+
+        assert_eq!(FogSmoothing::parse(Some("off")), FogSmoothing::Off);
+        assert_eq!(FogSmoothing::parse(Some("FULL")), FogSmoothing::Full);
+        assert_eq!(FogSmoothing::parse(None), FogSmoothing::Filter);
+        assert!(!EffectToggles::parse_bool(Some("0"), true));
+        assert!(!EffectToggles::parse_bool(Some("off"), true));
+        assert!(EffectToggles::parse_bool(Some("1"), false));
     }
 }
