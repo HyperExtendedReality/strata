@@ -13,8 +13,11 @@
 //! at each change of scene). Where the layer itself does the title's swap it
 //! says so at once ([`note_same`]).
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed,
+    Ordering::Release,
+};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// One descriptor's words.
@@ -37,6 +40,7 @@ const RING_TURN: u32 = 16;
 static HEAPS: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
 /// T#s written over others of the same texture, as they were written.
 static SAME: Mutex<Vec<Change>> = Mutex::new(Vec::new());
+static HAS_SAME: AtomicBool = AtomicBool::new(false);
 static REPLACED: AtomicU64 = AtomicU64::new(0);
 static ADDED: AtomicU64 = AtomicU64::new(0);
 static PASSED: AtomicU64 = AtomicU64::new(0);
@@ -71,10 +75,19 @@ pub fn note_same(was: [u32; 8], is: [u32; 8]) {
         same.drain(..1 << 13);
     }
     same.push(Change { was, is });
+    HAS_SAME.store(true, Release);
+}
+
+#[inline]
+pub(super) fn has_same() -> bool {
+    HAS_SAME.load(Acquire)
 }
 
 /// What [`note_same`] was told since the last call.
 pub(super) fn told() -> Vec<News> {
+    if !HAS_SAME.swap(false, AcqRel) {
+        return Vec::new();
+    }
     let same = std::mem::take(&mut *SAME.lock().unwrap_or_else(|e| e.into_inner()));
     same.into_iter()
         .filter(|c| worth_entering(&c.is))
@@ -168,8 +181,9 @@ pub(super) enum HeapLooker {
 pub(super) struct LookAside {
     /// Dropped with the table: the thread ends.
     ask: std::sync::mpsc::SyncSender<()>,
-    found: std::sync::Arc<Mutex<Vec<News>>>,
-    at: Option<Instant>,
+    found: Arc<Mutex<Vec<News>>>,
+    has_found: Arc<AtomicBool>,
+    at: Option<crate::tick::Tick>,
 }
 
 impl HeapLooker {
@@ -178,6 +192,17 @@ impl HeapLooker {
     pub(super) fn new(read: Option<super::SharedReadFn>) -> Self {
         read.and_then(LookAside::start)
             .map_or_else(|| Self::Here(Box::new(HeapWatch::new())), Self::Aside)
+    }
+
+    /// Whether there may be news to take right now without doing a full look.
+    #[inline]
+    pub(super) fn has_pending(&self) -> bool {
+        match self {
+            Self::Here(w) => w.at.is_none_or(|at| at.elapsed() >= EVERY),
+            Self::Aside(a) => {
+                a.has_found.load(Acquire) || a.at.is_none_or(|at| at.elapsed() >= EVERY)
+            }
+        }
     }
 
     /// What changed since the last call, as far as it is known.
@@ -192,8 +217,10 @@ impl HeapLooker {
 impl LookAside {
     fn start(read: super::SharedReadFn) -> Option<Self> {
         let (ask, asked) = std::sync::mpsc::sync_channel::<()>(1);
-        let found = std::sync::Arc::new(Mutex::new(Vec::new()));
-        let sink = std::sync::Arc::clone(&found);
+        let found = Arc::new(Mutex::new(Vec::new()));
+        let has_found = Arc::new(AtomicBool::new(false));
+        let sink = Arc::clone(&found);
+        let flag = Arc::clone(&has_found);
         std::thread::Builder::new()
             .name("strata-heap-look".into())
             .spawn(move || {
@@ -202,6 +229,7 @@ impl LookAside {
                     let news = watch.due(&*read);
                     if !news.is_empty() {
                         sink.lock().unwrap_or_else(|e| e.into_inner()).extend(news);
+                        flag.store(true, Release);
                     }
                 }
             })
@@ -209,6 +237,7 @@ impl LookAside {
         Some(Self {
             ask,
             found,
+            has_found,
             at: None,
         })
     }
@@ -216,9 +245,12 @@ impl LookAside {
     fn due(&mut self) -> Vec<News> {
         // A little over what the thread itself keeps to.
         if self.at.is_none_or(|at| at.elapsed() >= EVERY) {
-            self.at = Some(Instant::now());
+            self.at = Some(crate::tick::Tick::now());
             // Full: it is still at the look before.
             let _ = self.ask.try_send(());
+        }
+        if !self.has_found.swap(false, AcqRel) {
+            return Vec::new();
         }
         std::mem::take(&mut *self.found.lock().unwrap_or_else(|e| e.into_inner()))
     }
@@ -422,6 +454,20 @@ mod tests {
         // is learnt again.
         assert!(w.look(&heaps, &|_, _| None, None).is_empty());
         assert!(w.look(&[(base, 64)], &read, None).is_empty());
+    }
+
+    #[test]
+    fn has_same_flag_avoids_locking_when_empty() {
+        let _ = told(); // drain any prior test state
+        assert!(!has_same());
+        assert!(told().is_empty());
+        let w1 = [0u32, 109 << 20, 0, 8 << 28, 0, 0, 0, 0];
+        let w2 = [0x1000u32, 109 << 20, 0, 8 << 28, 0, 0, 0, 0];
+        note_same(w1, w2);
+        assert!(has_same());
+        let news = told();
+        assert!(!has_same());
+        assert!(!news.is_empty());
     }
 
     #[test]

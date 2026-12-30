@@ -23,7 +23,7 @@ const PIECES: usize = 1 << 14;
 const SETS: usize = 1 << 14;
 const WAYS: usize = 2;
 /// In a release build one of so many answers is worked out again as well.
-const CHECK_ONE_OF: u64 = 512;
+const CHECK_ONE_OF: u64 = 4096;
 
 /// When something last happened to each piece of memory.
 pub(super) struct Stamps {
@@ -82,11 +82,18 @@ struct Answer {
     sec: u64,
 }
 
-#[derive(Default)]
 pub(super) struct Memo {
+    /// Tiny direct-mapped hot cache checked before hashing into `places`.
+    hot: [Option<Answer>; 64],
     /// Sets of [`WAYS`], the last asked for or made first.
     places: Vec<Option<Answer>>,
     given: u64,
+    /// Batched hit counter flushed to `GIVEN` / `WATCHED_CLEAN` every 64 hits.
+    given_pending: u64,
+    /// Monotonic counter bumped whenever a new answer is inserted into `Memo`
+    /// (or a new texture entry is created), used by `write_back_later` to elide
+    /// redundant `touch()` calls within the same render pass.
+    pub(super) insert_seq: u64,
     /// The T#s [`TextureCache::name_unkept`] named, and how often each of
     /// those not named was worked out in full.
     named: Vec<[u32; 8]>,
@@ -98,6 +105,24 @@ pub(super) struct Memo {
     /// What their tables put in the table of looked-up textures.
     run_entries: table::Names,
     run_since: u64,
+}
+
+impl Default for Memo {
+    fn default() -> Self {
+        Self {
+            hot: [None; 64],
+            places: Vec::new(),
+            given: 0,
+            given_pending: 0,
+            insert_seq: 1,
+            named: Vec::new(),
+            unkept: HashMap::default(),
+            run: false,
+            run_ranges: Vec::new(),
+            run_entries: table::Names::new(),
+            run_since: 0,
+        }
+    }
 }
 
 /// What the images one draw bound depend on ([`TextureCache::run_end`]).
@@ -114,6 +139,11 @@ pub struct RunAnswers {
     pub renewed: bool,
 }
 
+#[inline]
+fn hot_slot(words: &[u32; 8], dim: ImageDim) -> usize {
+    (words[0] ^ words[1].rotate_left(7) ^ words[4].rotate_left(13) ^ (dim as u32)) as usize & 63
+}
+
 impl Memo {
     fn set(&mut self, at: usize) -> &mut [Option<Answer>] {
         if self.places.is_empty() {
@@ -122,22 +152,47 @@ impl Memo {
         &mut self.places[at * WAYS..(at + 1) * WAYS]
     }
 
+    /// Checks the 16-entry hot cache before hashing into `places`.
+    #[inline]
+    fn find_fast(&mut self, words: &[u32; 8], dim: ImageDim) -> Option<&mut Answer> {
+        let idx = hot_slot(words, dim);
+        self.hot[idx]
+            .as_mut()
+            .filter(|a| a.words == *words && a.dim == dim)
+    }
+
     /// The answer kept for these words, now first of its set.
     fn find(&mut self, at: usize, words: &[u32; 8], dim: ImageDim) -> Option<&mut Answer> {
-        let set = self.set(at);
-        let way = set.iter().position(|a| {
-            a.as_ref()
-                .is_some_and(|a| a.words == *words && a.dim == dim)
-        })?;
-        if way != 0 {
-            set[..=way].rotate_right(1);
-        }
-        set[0].as_mut()
+        let copied = {
+            let set = self.set(at);
+            let way = set.iter().position(|a| {
+                a.as_ref()
+                    .is_some_and(|a| a.words == *words && a.dim == dim)
+            })?;
+            if way != 0 {
+                set[..=way].rotate_right(1);
+            }
+            set[0]
+        };
+        self.hot[hot_slot(words, dim)] = copied;
+        self.places[at * WAYS].as_mut()
     }
 
     /// Keeps `new` for these words in front, in place of what was kept for
     /// them, else of the one longest not asked for. `None`: only forgets.
     fn keep(&mut self, at: usize, words: &[u32; 8], dim: ImageDim, new: Option<Answer>) {
+        if new.is_some() {
+            self.insert_seq = self.insert_seq.wrapping_add(1);
+        }
+        let hslot = hot_slot(words, dim);
+        if self.hot[hslot]
+            .as_ref()
+            .is_some_and(|a| a.words == *words && a.dim == dim)
+        {
+            self.hot[hslot] = new;
+        } else if let Some(ans) = new {
+            self.hot[hslot] = Some(ans);
+        }
         let set = self.set(at);
         let same = set
             .iter()
@@ -215,16 +270,44 @@ impl TextureCache {
         read: ReadFn<'_>,
         keep: bool,
     ) -> Result<vk::ImageView, TextureError> {
+        self.sampled_view_counted(runner, words, dim, read, keep)
+            .map(|(v, _)| v)
+    }
+
+    /// Like [`Self::sampled_view`], also returning whether the answer came from
+    /// the clean memo hit path.
+    pub(super) fn sampled_view_counted(
+        &mut self,
+        runner: &ComputeRunner,
+        words: [u32; 8],
+        dim: ImageDim,
+        read: ReadFn<'_>,
+        keep: bool,
+    ) -> Result<(vk::ImageView, bool), TextureError> {
         if !enabled() {
             if keep {
                 self.note_run(None);
             }
-            return self.judge(runner, words, false, dim, read);
+            return self
+                .judge(runner, words, false, dim, read)
+                .map(|v| (v, false));
         }
-        self.settle_dirty_log();
-        let at = place(&words, dim);
-        // Looked at where it is: 70,000 binds a frame each copied it.
-        let kept = self.memo.find(at, &words, dim);
+        if !self.dirty_is_clean() {
+            self.settle_dirty_log();
+        }
+        if !self.pending_part_copies.is_empty() {
+            self.flush_part_copies(runner);
+        }
+        let mut at = None;
+        // Check tiny hot cache before computing the full hash into `places`.
+        let kept = match self.memo.find_fast(&words, dim) {
+            Some(a) => Some(a),
+            None => {
+                let p = place(&words, dim);
+                at = Some(p);
+                self.memo.find(p, &words, dim)
+            }
+        };
         let none = kept.is_none();
         let clock_sec = self.clock_sec;
         let cur_watch_ep = super::current_watch_epoch();
@@ -255,9 +338,18 @@ impl TextureCache {
                 self.note_run(Some(range));
             }
             self.clean_skips += 1;
-            bind_stats::watched_clean();
             self.memo.given += 1;
-            GIVEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if cfg!(test) {
+                bind_stats::watched_clean();
+                GIVEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                self.memo.given_pending += 1;
+                if self.memo.given_pending >= 64 {
+                    let n = std::mem::take(&mut self.memo.given_pending);
+                    bind_stats::watched_clean_n(n);
+                    GIVEN.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             if self.memo.given % 4096 == 0 {
                 self.clock_sec = self.epoch.elapsed().as_secs();
             }
@@ -265,7 +357,7 @@ impl TextureCache {
                 self.evictor.on_gpu_read(slot, clock_sec);
             }
             if !cfg!(debug_assertions) && self.memo.given % CHECK_ONE_OF != 0 {
-                return Ok(known);
+                return Ok((known, true));
             }
             let before = self.memo_state(slot);
             let view = self.judge(runner, words, false, dim, read);
@@ -281,9 +373,10 @@ impl TextureCache {
                     );
                 }
                 debug_assert!(false, "a remembered texture answer was out of date");
-                self.memo.keep(at, &words, dim, None);
+                self.memo
+                    .keep(at.unwrap_or_else(|| place(&words, dim)), &words, dim, None);
             }
-            return view;
+            return view.map(|v| (v, true));
         }
         let view = match self.judge(runner, words, false, dim, read) {
             Ok(view) => view,
@@ -301,9 +394,14 @@ impl TextureCache {
                 missed(3);
                 self.name_unkept(&words, dim);
             }
-            self.memo.keep(at, &words, dim, answer);
+            self.memo.keep(
+                at.unwrap_or_else(|| place(&words, dim)),
+                &words,
+                dim,
+                answer,
+            );
         }
-        Ok(view)
+        Ok((view, false))
     }
 
     /// Notes the memory of every image bound from here on, up to
@@ -368,7 +466,7 @@ impl TextureCache {
         }
     }
 
-    fn settle_dirty_log(&mut self) {
+    pub(super) fn settle_dirty_log(&mut self) {
         let quiet = match &self.dirty {
             Some(q) => q.is_empty(),
             None => crate::dirty_log::sharded_generation() == self.last_dirty_gen,

@@ -28,10 +28,10 @@ use std::time::{Duration, Instant};
 use ash::vk;
 
 /// Calls handed to the thread at once.
-const CHUNK: usize = 256;
-/// Short spin window before yielding/napping (~5-8 us on 3-4 GHz x86_64).
+const CHUNK: usize = 128;
+/// Short spin window before yielding/napping (~10-14 us on 3-4 GHz x86_64).
 #[cfg(target_arch = "x86_64")]
-const SHORT_SPIN_TICKS: u64 = 20_000;
+const SHORT_SPIN_TICKS: u64 = 40_000;
 /// Medium yield window after the last chunk before sleeping.
 const YIELD_WINDOW: Duration = Duration::from_micros(250);
 /// With nothing to do the thread looks again after `NAP`, and only waits to be
@@ -982,6 +982,10 @@ calls! {
              parts: *const vk::ImageSubresourceRange);
         SetCheckpoint b"vkCmdSetCheckpointNV"
             (cmd: vk::CommandBuffer, mark: *const std::ffi::c_void);
+        PushDescriptorSet b"vkCmdPushDescriptorSetKHR"
+            (cmd: vk::CommandBuffer, bind_point: vk::PipelineBindPoint,
+             layout: vk::PipelineLayout, set: u32, write_count: u32,
+             writes: *const vk::WriteDescriptorSet<'_>);
         ResetCommandBuffer b"vkResetCommandBuffer"
             (cmd: vk::CommandBuffer, flags: vk::CommandBufferResetFlags) -> vk::Result;
         FreeCommandBuffers b"vkFreeCommandBuffers"
@@ -1124,6 +1128,22 @@ unsafe extern "system" fn submit2(
     fence: vk::Fence,
 ) -> vk::Result {
     settle();
+    let infos: &[vk::SubmitInfo2<'_>] = match n {
+        0 => &[],
+        // SAFETY: the caller's.
+        n => unsafe { std::slice::from_raw_parts(all, n as usize) },
+    };
+    let mut cmds = infos.iter().flat_map(|i| {
+        let slice: &[vk::CommandBufferSubmitInfo<'_>] = match i.command_buffer_info_count {
+            0 => &[],
+            // SAFETY: the caller's.
+            m => unsafe { std::slice::from_raw_parts(i.p_command_buffer_infos, m as usize) },
+        };
+        slice.iter().map(|c| c.command_buffer)
+    });
+    if any_failed(&mut cmds) {
+        return vk::Result::ERROR_OUT_OF_HOST_MEMORY;
+    }
     // SAFETY: the caller's.
     unsafe {
         let f: vk::PFN_vkQueueSubmit2 = SUBMIT2.get();

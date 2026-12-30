@@ -24,6 +24,17 @@ pub(crate) fn spirv_words(bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
+pub(crate) fn cached_spirv(
+    slot: &'static std::sync::OnceLock<(u64, Vec<u32>)>,
+    bytes: &[u8],
+) -> (u64, &'static [u32]) {
+    let (hash, words) = slot.get_or_init(|| {
+        let w = spirv_words(bytes);
+        (crate::runner::spirv_hash(&w), w)
+    });
+    (*hash, words.as_slice())
+}
+
 fn push_u64(buf: &mut Vec<u8>, v: u64) {
     buf.extend_from_slice(&v.to_le_bytes());
 }
@@ -419,8 +430,9 @@ fn cas_9tap_with<B: PassBackend>(
         sharpness,
         shadow_lift,
     );
-    let words = spirv_words(strata_runtime_shaders::CAS_9TAP_SPV);
-    backend.dispatch(&words, &push, [width.div_ceil(8), height.div_ceil(8), 1])?;
+    static CAS_WORDS: std::sync::OnceLock<(u64, Vec<u32>)> = std::sync::OnceLock::new();
+    let (_, words) = cached_spirv(&CAS_WORDS, strata_runtime_shaders::CAS_9TAP_SPV);
+    backend.dispatch(words, &push, [width.div_ceil(8), height.div_ceil(8), 1])?;
     let mut out = vec![0u8; byte_len];
     dst_buf.read(&mut out)?;
     Ok(out)
@@ -1066,8 +1078,14 @@ impl ComputeRunner {
             max_luminance,
             scrub_nans,
         );
-        let words = spirv_words(strata_runtime_shaders::AMBIENT_CLAMP_SPV);
-        self.dispatch_spirv(&words, &pc, [width.div_ceil(8), height.div_ceil(8), 1])
+        static CACHED: std::sync::OnceLock<(u64, Vec<u32>)> = std::sync::OnceLock::new();
+        let (hash, words) = cached_spirv(&CACHED, strata_runtime_shaders::AMBIENT_CLAMP_SPV);
+        self.dispatch_internal_spirv_hashed(
+            hash,
+            words,
+            &pc,
+            [width.div_ceil(8), height.div_ceil(8), 1],
+        )
     }
 
     /// Dispatch `ambient_fallback.slang` (No-API BDA-only non-RT ambient GI & air fallback).

@@ -231,9 +231,17 @@ impl ComputeRunner {
                 .buffer(buffer)
                 .binds(&binds)];
             let info = [vk::BindSparseInfo::default().buffer_binds(&buffers)];
-            let fence = self
-                .device
-                .create_fence(&vk::FenceCreateInfo::default(), None)?;
+            let cached = self
+                .idle_fences
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop();
+            let fence = match cached {
+                Some(f) => f,
+                None => self
+                    .device
+                    .create_fence(&vk::FenceCreateInfo::default(), None)?,
+            };
             // On the copy queue when it can: a bind on the graphics queue
             // waits behind every pass submitted before it.
             let bound = match self.transfer.as_ref().filter(|t| t.binds_sparse) {
@@ -242,12 +250,20 @@ impl ComputeRunner {
                     self.device.queue_bind_sparse(*queue, &info, fence)
                 }
                 None => {
-                    let _queue = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let _queue = self.lock_queue();
                     self.device.queue_bind_sparse(self.queue, &info, fence)
                 }
             };
-            let done = bound.and_then(|()| self.device.wait_for_fences(&[fence], true, u64::MAX));
-            self.device.destroy_fence(fence, None);
+            if bound == Err(vk::Result::ERROR_DEVICE_LOST) {
+                self.log_device_fault();
+            }
+            let done = bound.and_then(|()| self.wait_fence_sliced(fence));
+            let mut idle = self.idle_fences.lock().unwrap_or_else(|e| e.into_inner());
+            if done.is_ok() && idle.len() < 8 && self.device.reset_fences(&[fence]).is_ok() {
+                idle.push(fence);
+            } else {
+                self.device.destroy_fence(fence, None);
+            }
             done.map_err(Into::into)
         }
     }

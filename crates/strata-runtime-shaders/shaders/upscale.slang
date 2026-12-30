@@ -123,22 +123,34 @@ void easu_main(uint3 id) {
     dst[id.y * pc.dst_w + id.x] = pack(c);
 }
 
-void rcas_main(uint3 id) {
+#ifdef UPSCALE_RCAS
+groupshared uint sh_rcas[100];
+
+void rcas_main(uint3 id, uint3 gid, uint3 gtid, uint gi) {
     // Operates at the output size: src is `dst_w` x `dst_h` here.
-    if (pc.dst_w == 0u || pc.dst_h == 0u || pc.src == 0ul || pc.dst == 0ul ||
-        id.x >= pc.dst_w || id.y >= pc.dst_h) {
+    if (pc.dst_w == 0u || pc.dst_h == 0u || pc.src == 0ul || pc.dst == 0ul) {
         return;
     }
-    int x = int(id.x);
-    int y = int(id.y);
     uint *s = (uint *)pc.src;
     int w = int(pc.dst_w);
     int h = int(pc.dst_h);
-    float4 e = unpack(s[uint(y * w + x)]);
-    float4 n = unpack(s[uint(max(y - 1, 0) * w + x)]);
-    float4 so = unpack(s[uint(min(y + 1, h - 1) * w + x)]);
-    float4 we = unpack(s[uint(y * w + max(x - 1, 0))]);
-    float4 ea = unpack(s[uint(y * w + min(x + 1, w - 1))]);
+    int2 tile0 = int2(gid.xy * 8u) - int2(1, 1);
+    for (uint t = gi; t < 100u; t += 64u) {
+        int tx = clamp(tile0.x + int(t % 10u), 0, w - 1);
+        int ty = clamp(tile0.y + int(t / 10u), 0, h - 1);
+        sh_rcas[t] = s[uint(ty) * pc.dst_w + uint(tx)];
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (id.x >= pc.dst_w || id.y >= pc.dst_h) {
+        return;
+    }
+    uint row = gtid.y * 10u;
+    uint col = gtid.x;
+    float4 e = unpack(sh_rcas[row + 10u + col + 1u]);
+    float4 n = unpack(sh_rcas[row + col + 1u]);
+    float4 so = unpack(sh_rcas[row + 20u + col + 1u]);
+    float4 we = unpack(sh_rcas[row + 10u + col]);
+    float4 ea = unpack(sh_rcas[row + 10u + col + 2u]);
 
     float3 mn = min(min(min(n.rgb, so.rgb), min(we.rgb, ea.rgb)), e.rgb);
     float3 mx = max(max(max(n.rgb, so.rgb), max(we.rgb, ea.rgb)), e.rgb);
@@ -155,3 +167,4 @@ void rcas_main(uint3 id) {
     uint *dst = (uint *)pc.dst;
     dst[id.y * pc.dst_w + id.x] = pack(float4(clamp(c, mn, mx), e.a));
 }
+#endif

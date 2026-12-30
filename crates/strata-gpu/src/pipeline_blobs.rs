@@ -26,6 +26,189 @@ use ash::vk;
 static DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
 const TAG: u32 = 0x4c42_5453; // "STBL"
 const HEADER: usize = 4 + 8 + 8;
+const INDEX_ENTRY_BYTES: usize = 24;
+
+type PackIndex = strata_shader::fast_hash::HashMap<u64, (u64, u32)>;
+
+static PACK_INDEX: RwLock<Option<PackIndex>> = RwLock::new(None);
+static PACK_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
+static WRITER_TX: RwLock<Option<std::sync::mpsc::SyncSender<WriteJob>>> = RwLock::new(None);
+static WRITER_FLUSH: std::sync::Mutex<
+    Option<std::sync::mpsc::Sender<std::sync::mpsc::Sender<()>>>,
+> = std::sync::Mutex::new(None);
+
+enum WriteJob {
+    Pack {
+        dir: PathBuf,
+        key: u64,
+        encoded: Vec<u8>,
+    },
+    Loose {
+        path: PathBuf,
+        encoded: Vec<u8>,
+    },
+}
+
+/// Whether newly compiled pipeline blobs append into the 2-file packfile
+/// (`blobs.data` + `blobs.index`) instead of loose per-pipeline files
+/// (`STRATA_PIPELINE_PACK`, default on; `0` uses loose files).
+pub fn pack_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::envx::var("STRATA_PIPELINE_PACK").is_ok_and(|v| v.trim() == "0"))
+}
+
+fn fnv32(bytes: &[u8]) -> u32 {
+    let h = fnv(bytes);
+    ((h >> 32) ^ h) as u32
+}
+
+fn encode_index_entry(key: u64, offset: u64, len: u32, check: u32) -> [u8; INDEX_ENTRY_BYTES] {
+    let mut out = [0u8; INDEX_ENTRY_BYTES];
+    out[0..8].copy_from_slice(&key.to_le_bytes());
+    out[8..16].copy_from_slice(&offset.to_le_bytes());
+    out[16..20].copy_from_slice(&len.to_le_bytes());
+    out[20..24].copy_from_slice(&check.to_le_bytes());
+    out
+}
+
+fn decode_index_entry(bytes: &[u8]) -> Option<(u64, u64, u32, u32)> {
+    if bytes.len() != INDEX_ENTRY_BYTES {
+        return None;
+    }
+    let key = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+    let offset = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    let len = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+    let check = u32::from_le_bytes(bytes[20..24].try_into().ok()?);
+    Some((key, offset, len, check))
+}
+
+fn load_pack_index(dir: &Path) -> PackIndex {
+    let mut index = PackIndex::default();
+    let idx_path = dir.join("blobs.index");
+    let data_len = dir.join("blobs.data").metadata().map_or(0, |m| m.len());
+    let Ok(bytes) = std::fs::read(idx_path) else {
+        return index;
+    };
+    for chunk in bytes.chunks_exact(INDEX_ENTRY_BYTES) {
+        if let Some((key, offset, len, check)) = decode_index_entry(chunk)
+            && offset
+                .checked_add(u64::from(len))
+                .is_some_and(|end| end <= data_len)
+            && check == fnv32(&chunk[..20])
+        {
+            index.insert(key, (offset, len));
+        }
+    }
+    index
+}
+
+fn read_pack_entry(dir: &Path, offset: u64, len: u32) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(dir.join("blobs.data")).ok()?;
+    f.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = vec![0u8; len as usize];
+    f.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn append_pack_entry(dir: &Path, key: u64, encoded: &[u8]) -> std::io::Result<(u64, u32)> {
+    use std::io::{Seek, SeekFrom};
+    std::fs::create_dir_all(dir)?;
+    let mut data_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("blobs.data"))?;
+    let offset = data_file.seek(SeekFrom::End(0))?;
+    data_file.write_all(encoded)?;
+    data_file.flush()?;
+    let len = u32::try_from(encoded.len())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "blob too large"))?;
+    let mut entry = encode_index_entry(key, offset, len, 0);
+    let check = fnv32(&entry[..20]);
+    entry[20..24].copy_from_slice(&check.to_le_bytes());
+    let mut idx_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("blobs.index"))?;
+    idx_file.write_all(&entry)?;
+    idx_file.flush()?;
+    Ok((offset, len))
+}
+
+fn ensure_writer() {
+    if WRITER_TX
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+    {
+        return;
+    }
+    let mut tx_slot = WRITER_TX.write().unwrap_or_else(|e| e.into_inner());
+    if tx_slot.is_some() {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<WriteJob>(512);
+    let (flush_tx, flush_rx) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<()>>();
+    let spawned = std::thread::Builder::new()
+        .name("strata-blob-writer".into())
+        .spawn(move || {
+            let drain_job = |job: WriteJob| match job {
+                WriteJob::Pack { dir, key, encoded } => {
+                    if let Ok((offset, len)) = append_pack_entry(&dir, key, &encoded) {
+                        PACK_INDEX
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get_or_insert_with(PackIndex::default)
+                            .insert(key, (offset, len));
+                        WRITTEN.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                WriteJob::Loose { path, encoded } => {
+                    if write_entry(&path, &encoded).is_ok() {
+                        WRITTEN.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            };
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                    Ok(job) => drain_job(job),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        while let Ok(done) = flush_rx.try_recv() {
+                            while let Ok(job) = rx.try_recv() {
+                                drain_job(job);
+                            }
+                            let _ = done.send(());
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        while let Ok(done) = flush_rx.try_recv() {
+                            let _ = done.send(());
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+    if spawned.is_ok() {
+        *tx_slot = Some(tx);
+        *WRITER_FLUSH.lock().unwrap_or_else(|e| e.into_inner()) = Some(flush_tx);
+    }
+}
+
+/// Waits for all queued async pipeline blob writes to reach disk.
+pub fn flush() {
+    let flush_tx = WRITER_FLUSH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(flush_tx) = flush_tx else {
+        return;
+    };
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    if flush_tx.send(done_tx).is_ok() {
+        let _ = done_rx.recv_timeout(std::time::Duration::from_secs(5));
+    }
+}
 
 /// Blobs read back and used, and blobs written.
 pub static HITS: AtomicU64 = AtomicU64::new(0);
@@ -45,7 +228,16 @@ pub fn wanted(driver_cache_loaded: bool, env: Option<&str>) -> bool {
 pub fn enable(directory: &Path, driver_cache_loaded: bool) -> bool {
     let env = crate::envx::var("STRATA_PIPELINE_BLOBS").ok();
     let on = wanted(driver_cache_loaded, env.as_deref());
-    *DIR.write().unwrap_or_else(|e| e.into_inner()) = on.then(|| directory.join("blobs"));
+    let blobs_dir = directory.join("blobs");
+    if on {
+        let idx = load_pack_index(&blobs_dir);
+        *PACK_INDEX.write().unwrap_or_else(|e| e.into_inner()) = Some(idx);
+        *PACK_DIR.write().unwrap_or_else(|e| e.into_inner()) = Some(blobs_dir.clone());
+        ensure_writer();
+    } else {
+        *PACK_DIR.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    *DIR.write().unwrap_or_else(|e| e.into_inner()) = on.then_some(blobs_dir);
     on
 }
 
@@ -99,6 +291,8 @@ pub fn decode(entry: &[u8]) -> Option<&[u8]> {
 /// One pipeline's own cache while it is made.
 pub struct BlobCache {
     pub cache: vk::PipelineCache,
+    dir: PathBuf,
+    key: u64,
     path: PathBuf,
     hit: bool,
 }
@@ -106,8 +300,16 @@ pub struct BlobCache {
 /// The cache to make pipeline `key` through, or `None` while blobs are
 /// off (then the shared driver cache is used).
 pub fn open(device: &ash::Device, key: u64) -> Option<BlobCache> {
-    let path = path_in(DIR.read().unwrap_or_else(|e| e.into_inner()).as_ref()?, key);
-    let entry = std::fs::read(&path).ok();
+    let dir = DIR.read().unwrap_or_else(|e| e.into_inner()).clone()?;
+    let path = path_in(&dir, key);
+    let pack_hit = {
+        let idx = PACK_INDEX.read().unwrap_or_else(|e| e.into_inner());
+        idx.as_ref().and_then(|m| m.get(&key).copied())
+    };
+    let entry = pack_hit
+        .and_then(|(off, len)| read_pack_entry(&dir, off, len))
+        .filter(|e| decode(e).is_some())
+        .or_else(|| std::fs::read(&path).ok());
     let blob = entry.as_deref().and_then(decode);
     let make = |data: &[u8]| {
         let ci = vk::PipelineCacheCreateInfo::default().initial_data(data);
@@ -118,12 +320,18 @@ pub fn open(device: &ash::Device, key: u64) -> Option<BlobCache> {
         Some(c) => (c, true),
         None => (make(&[])?, false),
     };
-    Some(BlobCache { cache, path, hit })
+    Some(BlobCache {
+        cache,
+        dir,
+        key,
+        path,
+        hit,
+    })
 }
 
 impl BlobCache {
-    /// Writes the blob when the pipeline was made and none was on disk,
-    /// then frees the cache.
+    /// Queues the blob write asynchronously when the pipeline was made and none
+    /// was on disk, then frees the cache immediately on the compile thread.
     pub fn finish(self, device: &ash::Device, made: bool) {
         if self.hit {
             HITS.fetch_add(1, Ordering::Relaxed);
@@ -131,9 +339,56 @@ impl BlobCache {
             // SAFETY: the cache is ours and no longer used by a creation.
             if let Ok(data) = unsafe { device.get_pipeline_cache_data(self.cache) }
                 && !data.is_empty()
-                && write_entry(&self.path, &encode(&data)).is_ok()
             {
-                WRITTEN.fetch_add(1, Ordering::Relaxed);
+                let encoded = encode(&data);
+                let job = if pack_enabled() {
+                    WriteJob::Pack {
+                        dir: self.dir.clone(),
+                        key: self.key,
+                        encoded,
+                    }
+                } else {
+                    WriteJob::Loose {
+                        path: self.path.clone(),
+                        encoded,
+                    }
+                };
+                ensure_writer();
+                let sent = WRITER_TX
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|tx| match tx.try_send(job) {
+                        Ok(()) => true,
+                        Err(std::sync::mpsc::TrySendError::Full(j))
+                        | Err(std::sync::mpsc::TrySendError::Disconnected(j)) => {
+                            match j {
+                                WriteJob::Pack { dir, key, encoded } => {
+                                    if let Ok((offset, len)) =
+                                        append_pack_entry(&dir, key, &encoded)
+                                    {
+                                        PACK_INDEX
+                                            .write()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .get_or_insert_with(PackIndex::default)
+                                            .insert(key, (offset, len));
+                                        WRITTEN.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                                WriteJob::Loose { path, encoded } => {
+                                    if write_entry(&path, &encoded).is_ok() {
+                                        WRITTEN.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            true
+                        }
+                    });
+                if !sent {
+                    if write_entry(&self.path, &encode(&data)).is_ok() {
+                        WRITTEN.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
         }
         // SAFETY: as above.
@@ -197,6 +452,39 @@ mod tests {
         let path = path_in(&dir, 0x1234);
         write_entry(&path, &encode(b"xyz")).unwrap();
         assert_eq!(decode(&std::fs::read(&path).unwrap()), Some(&b"xyz"[..]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn packfile_round_trips_rejects_corruption_and_falls_back_to_loose() {
+        let dir = std::env::temp_dir().join(format!("strata-pack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key1 = 0xfeed_face_0001u64;
+        let key2 = 0xfeed_face_0002u64;
+        let (off1, len1) = append_pack_entry(&dir, key1, &encode(b"alpha-blob")).unwrap();
+        let (_off2, _len2) = append_pack_entry(&dir, key2, &encode(b"beta-blob")).unwrap();
+        let loaded = load_pack_index(&dir);
+        assert_eq!(loaded.get(&key1), Some(&(off1, len1)));
+        assert!(loaded.contains_key(&key2));
+        let raw1 = read_pack_entry(&dir, off1, len1).unwrap();
+        assert_eq!(decode(&raw1), Some(&b"alpha-blob"[..]));
+
+        // Corrupt the index file checksum on the first entry: reload rejects it.
+        let idx_path = dir.join("blobs.index");
+        let mut idx_bytes = std::fs::read(&idx_path).unwrap();
+        idx_bytes[23] ^= 0xff;
+        std::fs::write(&idx_path, &idx_bytes).unwrap();
+        let reloaded = load_pack_index(&dir);
+        assert!(!reloaded.contains_key(&key1));
+        assert!(reloaded.contains_key(&key2));
+
+        // Loose file fallback still decodes when not present in pack index.
+        let loose = path_in(&dir, key1);
+        write_entry(&loose, &encode(b"loose-fallback")).unwrap();
+        assert_eq!(
+            decode(&std::fs::read(&loose).unwrap()),
+            Some(&b"loose-fallback"[..])
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -758,6 +758,27 @@ pub fn upscale_format(format: vk::Format) -> bool {
     hud_format(format)
 }
 
+fn pipeline_for_static_spv(runner: &ComputeRunner, spv: &[u8]) -> Result<vk::Pipeline, GpuError> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<(usize, usize), (u64, Vec<u32>)>>> = OnceLock::new();
+    let key = (spv.as_ptr() as usize, spv.len());
+    let (hash, words_ptr, words_len) = {
+        let mut map = CACHE
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(key).or_insert_with(|| {
+            let w = crate::passes::spirv_words(spv);
+            (crate::runner::spirv_hash(&w), w)
+        });
+        (entry.0, entry.1.as_ptr(), entry.1.len())
+    };
+    // SAFETY: entries inserted into the static `CACHE` map are never removed or mutated.
+    let words = unsafe { std::slice::from_raw_parts(words_ptr, words_len) };
+    runner.pipeline_for_now_hashed(hash, words)
+}
+
 /// Scales `src` onto `dst` on the GPU with Strata's edge-adaptive
 /// upscaler (`upscale.slang`: `easu`, then `rcas` when `sharpness > 0`).
 /// Both images are 8-bit RGBA/BGRA in layout `GENERAL`; `dst` may be any
@@ -773,26 +794,84 @@ pub fn upscale_image(
             "upscale: 8-bit RGBA / BGRA images only",
         ));
     }
-    let easu = runner.pipeline_for_now(
-        &crate::passes::spirv_words(strata_runtime_shaders::UPSCALE_EASU_SPV),
-        None,
-    )?;
-    let rcas = runner.pipeline_for_now(
-        &crate::passes::spirv_words(strata_runtime_shaders::UPSCALE_RCAS_SPV),
-        None,
-    )?;
+    static EASU_SPV: std::sync::OnceLock<(u64, Vec<u32>)> = std::sync::OnceLock::new();
+    static RCAS_SPV: std::sync::OnceLock<(u64, Vec<u32>)> = std::sync::OnceLock::new();
+    let (ehash, ewords) =
+        crate::passes::cached_spirv(&EASU_SPV, strata_runtime_shaders::UPSCALE_EASU_SPV);
+    let (rhash, rwords) =
+        crate::passes::cached_spirv(&RCAS_SPV, strata_runtime_shaders::UPSCALE_RCAS_SPV);
+    let easu = runner.pipeline_for_now_hashed(ehash, ewords)?;
+    let rcas = runner.pipeline_for_now_hashed(rhash, rwords)?;
     let (sw, sh, dw, dh) = (src.width, src.height, dst.width, dst.height);
-    let a = runner.alloc_vram_bda_buffer(u64::from(sw) * u64::from(sh) * 4, &[])?;
-    let b = runner.alloc_vram_bda_buffer(u64::from(dw) * u64::from(dh) * 4, &[])?;
-    let c = if sharpness > 0.0 {
-        Some(runner.alloc_vram_bda_buffer(u64::from(dw) * u64::from(dh) * 4, &[])?)
+    let need_a = u64::from(sw) * u64::from(sh) * 4;
+    let need_b = u64::from(dw) * u64::from(dh) * 4;
+    let need_c = (sharpness > 0.0).then_some(need_b);
+    let mut slots = std::mem::take(
+        &mut *runner
+            .upscale_scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
+    let ensure_slot = |slot: &mut Option<crate::runner::KeptBuffer>, need: u64| {
+        if slot.as_ref().is_none_or(|k| k.0.size < need) {
+            if let Some(old) = slot.take() {
+                runner.free_bda_buffer(old.0);
+            }
+            *slot = Some(crate::runner::KeptBuffer(
+                runner.alloc_vram_bda_buffer(need.max(16), &[])?,
+            ));
+        }
+        let k = slot.as_ref().unwrap();
+        Ok::<_, GpuError>((k.0.bda, k.0.buffer))
+    };
+    let restore_slots = |slots: [Option<crate::runner::KeptBuffer>; 3]| {
+        let mut pool = runner
+            .upscale_scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (i, item) in slots.into_iter().enumerate() {
+            let Some(kept) = item else { continue };
+            match pool[i].take() {
+                Some(other) if other.0.size > kept.0.size => {
+                    runner.free_bda_buffer(kept.0);
+                    pool[i] = Some(other);
+                }
+                Some(other) => {
+                    runner.free_bda_buffer(other.0);
+                    pool[i] = Some(kept);
+                }
+                None => pool[i] = Some(kept),
+            }
+        }
+    };
+    let (a_bda, a_buf) = match ensure_slot(&mut slots[0], need_a) {
+        Ok(pair) => pair,
+        Err(e) => {
+            restore_slots(slots);
+            return Err(e);
+        }
+    };
+    let (b_bda, b_buf) = match ensure_slot(&mut slots[1], need_b) {
+        Ok(pair) => pair,
+        Err(e) => {
+            restore_slots(slots);
+            return Err(e);
+        }
+    };
+    let c_info = if let Some(need) = need_c {
+        match ensure_slot(&mut slots[2], need) {
+            Ok(pair) => Some(pair),
+            Err(e) => {
+                restore_slots(slots);
+                return Err(e);
+            }
+        }
     } else {
         None
     };
-    let pc_easu = crate::passes::upscale_push(a.bda, b.bda, [sw, sh], [dw, dh], sharpness);
-    let pc_rcas = c
-        .as_ref()
-        .map(|c| crate::passes::upscale_push(b.bda, c.bda, [dw, dh], [dw, dh], sharpness));
+    let pc_easu = crate::passes::upscale_push(a_bda, b_bda, [sw, sh], [dw, dh], sharpness);
+    let pc_rcas = c_info
+        .map(|(c_bda, _)| crate::passes::upscale_push(b_bda, c_bda, [dw, dh], [dw, dh], sharpness));
     let region = |w: u32, h: u32| {
         [vk::BufferImageCopy::default()
             .image_subresource(
@@ -807,8 +886,8 @@ pub fn upscale_image(
             })]
     };
     let layout = runner.pipe_layout;
-    let (abuf, bbuf) = (a.buffer, b.buffer);
-    let out_buf = c.as_ref().map_or(bbuf, |c| c.buffer);
+    let (abuf, _bbuf) = (a_buf, b_buf);
+    let out_buf = c_info.map_or(b_buf, |(_, c_buf)| c_buf);
     let result = runner.one_shot(|dev, cmd| unsafe {
         let mem = |src_stage, src_access, dst_stage, dst_access| {
             [vk::MemoryBarrier2::default()
@@ -885,11 +964,7 @@ pub fn upscale_image(
             vk::ImageLayout::GENERAL,
         );
     });
-    runner.free_bda_buffer(a);
-    runner.free_bda_buffer(b);
-    if let Some(c) = c {
-        runner.free_bda_buffer(c);
-    }
+    restore_slots(slots);
     result
 }
 
@@ -945,7 +1020,7 @@ fn region_pass_async(
     use ash::vk::Handle as _;
     let [x, y, w, h] = rect;
     let needed = u64::from(w) * u64::from(h) * bpp;
-    let pipeline = runner.pipeline_for_now(&crate::passes::spirv_words(spv), None)?;
+    let pipeline = pipeline_for_static_spv(runner, spv)?;
     let layout = runner.pipe_layout;
     let dev_raw = runner.device.handle().as_raw();
 
@@ -1125,7 +1200,7 @@ fn region_pass_async(
             vk::ImageLayout::GENERAL,
         );
         runner.device.end_command_buffer(cmd)?;
-        let _q = runner.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _q = runner.lock_queue();
         let cmds = [cmd];
         let submits = [vk::SubmitInfo::default().command_buffers(&cmds)];
         runner.device.queue_submit(runner.queue, &submits, fence)?;
@@ -1167,7 +1242,7 @@ fn region_pass_with_host(
     };
     let host_bda = host_buf.as_ref().map_or(0, |b| b.bda);
     let [x, y, w, h] = rect;
-    let pipeline = runner.pipeline_for_now(&crate::passes::spirv_words(spv), None)?;
+    let pipeline = pipeline_for_static_spv(runner, spv)?;
     let buf = runner.alloc_vram_bda_buffer(u64::from(w) * u64::from(h) * bpp, &[])?;
     let pc = push(buf.bda, host_bda);
     let layout = runner.pipe_layout;
@@ -1433,10 +1508,10 @@ impl SdrFallback {
         for word in [hdr.width, hdr.height, source_format, u32::from(encode_srgb)] {
             push.extend(word.to_le_bytes());
         }
-        let pipeline = runner.pipeline_for_now(
-            &crate::passes::spirv_words(strata_runtime_shaders::HDR_TO_SDR_SPV),
-            None,
-        )?;
+        static HDR_SPV: std::sync::OnceLock<(u64, Vec<u32>)> = std::sync::OnceLock::new();
+        let (hhash, hwords) =
+            crate::passes::cached_spirv(&HDR_SPV, strata_runtime_shaders::HDR_TO_SDR_SPV);
+        let pipeline = runner.pipeline_for_now_hashed(hhash, hwords)?;
         let src_region = vk::BufferImageCopy::default()
             .image_subresource(
                 vk::ImageSubresourceLayers::default()
@@ -1545,13 +1620,9 @@ impl PresentSlot {
 
     fn wait(&mut self, runner: &ComputeRunner) -> Result<(), GpuError> {
         if self.pending {
-            let _queue = runner.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _queue = runner.lock_queue();
             unsafe { runner.wait_submitted_fence(runner.queue, self.fence)? };
-            unsafe {
-                runner
-                    .device
-                    .wait_for_fences(&[self.acquire_fence], true, u64::MAX)?
-            };
+            unsafe { runner.wait_fence_sliced(self.acquire_fence)? };
             self.pending = false;
         }
         Ok(())
@@ -2384,7 +2455,7 @@ impl Display {
                     crate::stall::WaitKind::QueueLock,
                     (&runner.queue_lock as *const _) as u64,
                 );
-                let _queue = runner.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _queue = runner.lock_queue();
                 dev.queue_submit(
                     runner.queue,
                     &[vk::SubmitInfo::default()
@@ -2404,7 +2475,7 @@ impl Display {
                     crate::stall::WaitKind::PresentWait,
                     vk::Handle::as_raw(self.swapchain),
                 );
-                let _queue = runner.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _queue = runner.lock_queue();
                 self.swapchain_loader.queue_present(
                     runner.queue,
                     &vk::PresentInfoKHR::default()
@@ -3203,5 +3274,58 @@ mod compose_tests {
         for i in [scene, hud, out] {
             runner.destroy_image(i);
         }
+    }
+
+    #[test]
+    fn upscale_image_reuses_scratch_and_matches_bounds() {
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        let src = runner
+            .create_image_2d(
+                vk::Format::R8G8B8A8_UNORM,
+                16,
+                16,
+                false,
+                Default::default(),
+            )
+            .unwrap();
+        let dst = runner
+            .create_image_2d(
+                vk::Format::R8G8B8A8_UNORM,
+                32,
+                32,
+                false,
+                Default::default(),
+            )
+            .unwrap();
+        let px: Vec<u8> = (0..(16 * 16))
+            .flat_map(|i| [(i & 255) as u8, ((i * 7) & 255) as u8, 96, 255])
+            .collect();
+        runner.upload_image(&src, &px).unwrap();
+        upscale_image(&runner, &src, &dst, 0.5).unwrap();
+        let first_ptrs: [vk::Buffer; 3] = {
+            let s = runner.upscale_scratch.lock().unwrap();
+            [
+                s[0].as_ref().unwrap().0.buffer,
+                s[1].as_ref().unwrap().0.buffer,
+                s[2].as_ref().unwrap().0.buffer,
+            ]
+        };
+        upscale_image(&runner, &src, &dst, 0.5).unwrap();
+        let second_ptrs: [vk::Buffer; 3] = {
+            let s = runner.upscale_scratch.lock().unwrap();
+            [
+                s[0].as_ref().unwrap().0.buffer,
+                s[1].as_ref().unwrap().0.buffer,
+                s[2].as_ref().unwrap().0.buffer,
+            ]
+        };
+        assert_eq!(first_ptrs, second_ptrs);
+        let out = runner.read_image(&dst, 32 * 32 * 4).unwrap();
+        assert_eq!(out.len(), 32 * 32 * 4);
+        assert!(out.chunks_exact(4).all(|c| c[3] == 255));
+        runner.destroy_image(src);
+        runner.destroy_image(dst);
     }
 }

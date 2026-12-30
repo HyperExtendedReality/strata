@@ -383,11 +383,61 @@ fn gdeflate_pure_rust(src: &[u8], out_len: usize) -> Result<Vec<u8>, i32> {
     Err(E_NOTIMPL)
 }
 
-fn gdeflate(src: &[u8], out_len: usize) -> Result<Vec<u8>, i32> {
+/// Maximum capacity retained per thread-local DirectStorage worker scratch buffer.
+const MAX_SCRATCH_RETAIN_BYTES: usize = 8 * 1024 * 1024;
+
+thread_local! {
+    static SCRATCH_SLOTS: std::cell::RefCell<[Vec<u8>; 2]> =
+        const { std::cell::RefCell::new([Vec::new(), Vec::new()]) };
+}
+
+fn take_scratch(slot: usize, len: usize) -> Vec<u8> {
+    let mut buf = SCRATCH_SLOTS.with_borrow_mut(|slots| std::mem::take(&mut slots[slot]));
+    buf.resize(len, 0);
+    buf
+}
+
+fn return_scratch(slot: usize, mut buf: Vec<u8>) {
+    if buf.capacity() <= MAX_SCRATCH_RETAIN_BYTES {
+        buf.clear();
+        SCRATCH_SLOTS.with_borrow_mut(|slots| {
+            slots[slot] = buf;
+        });
+    }
+}
+
+struct ScratchGuard {
+    slot: usize,
+    buf: Option<Vec<u8>>,
+}
+
+impl ScratchGuard {
+    fn take(slot: usize, len: usize) -> Self {
+        Self {
+            slot,
+            buf: Some(take_scratch(slot, len)),
+        }
+    }
+
+    fn as_mut(&mut self) -> &mut Vec<u8> {
+        self.buf.as_mut().expect("scratch buffer live")
+    }
+}
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            return_scratch(self.slot, buf);
+        }
+    }
+}
+
+fn gdeflate_into(src: &[u8], out_len: usize, dst: &mut Vec<u8>) -> Result<(), i32> {
     let Some(codec) = gdeflate_codec() else {
-        return gdeflate_pure_rust(src, out_len);
+        *dst = gdeflate_pure_rust(src, out_len)?;
+        return Ok(());
     };
-    let mut dst = vec![0u8; out_len];
+    dst.resize(out_len, 0);
     let mut written = 0usize;
     // SAFETY: slot 4 of IDStorageCompressionCodec is DecompressBuffer.
     let hr = unsafe {
@@ -409,7 +459,7 @@ fn gdeflate(src: &[u8], out_len: usize) -> Result<Vec<u8>, i32> {
     if written != out_len {
         return Err(E_FAIL);
     }
-    Ok(dst)
+    Ok(())
 }
 
 /// Inflates a zlib stream to exactly `out_len` bytes.
@@ -431,6 +481,30 @@ fn inflate_zlib_into(src: &[u8], out: &mut Vec<u8>, out_len: usize) -> Result<()
     }
 }
 
+/// Decompresses `src` in `format` into `dst` (sized to `out_len`).
+pub fn decompress_into(
+    format: u8,
+    src: &[u8],
+    out_len: usize,
+    tables: &BcPackTables,
+    dst: &mut Vec<u8>,
+) -> Result<(), i32> {
+    match format {
+        COMPRESSION_NONE => {
+            dst.clear();
+            dst.extend_from_slice(src);
+            Ok(())
+        }
+        COMPRESSION_GDEFLATE => gdeflate_into(src, out_len, dst),
+        COMPRESSION_ZLIB => inflate_zlib_into(src, dst, out_len),
+        f @ COMPRESSION_BCPACK..=0x87 => {
+            dst.resize(out_len, 0);
+            bcpack_decode(f - COMPRESSION_BCPACK + 1, src, dst, tables).map_err(|_| E_FAIL)
+        }
+        _ => Err(E_NOTIMPL),
+    }
+}
+
 /// Decompresses `src` in `format` to exactly `out_len` bytes (uncompressed
 /// data passes through unchanged). Output larger than `out_len` is
 /// `E_INVALIDARG`; a stream that ends short of it is `E_FAIL`.
@@ -440,17 +514,9 @@ pub fn decompress(
     out_len: usize,
     tables: &BcPackTables,
 ) -> Result<Vec<u8>, i32> {
-    match format {
-        COMPRESSION_NONE => Ok(src.to_vec()),
-        COMPRESSION_GDEFLATE => gdeflate(src, out_len),
-        COMPRESSION_ZLIB => inflate_zlib(src, out_len),
-        f @ COMPRESSION_BCPACK..=0x87 => {
-            let mut dst = vec![0u8; out_len];
-            bcpack_decode(f - COMPRESSION_BCPACK + 1, src, &mut dst, tables).map_err(|_| E_FAIL)?;
-            Ok(dst)
-        }
-        _ => Err(E_NOTIMPL),
-    }
+    let mut dst = Vec::new();
+    decompress_into(format, src, out_len, tables, &mut dst)?;
+    Ok(dst)
 }
 
 // ============================================================================
@@ -484,12 +550,17 @@ impl FileInner {
     }
 }
 
-fn read_with_retries(file: &File, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
-    let mut buf = vec![0u8; size as usize];
+fn read_with_retries_into(
+    file: &File,
+    offset: u64,
+    size: u32,
+    buf: &mut Vec<u8>,
+) -> Result<(), i32> {
+    buf.resize(size as usize, 0);
     let max_retries = DirectStorageTuning::cached().retries;
     for attempt in 0..=max_retries {
-        match dstorage_store::read_all_at(file, &mut buf, offset) {
-            Ok(()) => return Ok(buf),
+        match dstorage_store::read_all_at(file, buf, offset) {
+            Ok(()) => return Ok(()),
             Err(err)
                 if matches!(
                     err.kind(),
@@ -506,7 +577,7 @@ fn read_with_retries(file: &File, offset: u64, size: u32) -> Result<Vec<u8>, i32
     Err(E_FAIL)
 }
 
-fn file_read(f: &FileInner, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
+fn file_read_into(f: &FileInner, offset: u64, size: u32, buf: &mut Vec<u8>) -> Result<(), i32> {
     let gate = shared_file_read_gate();
     let _permit = gate.acquire();
     let began = Instant::now();
@@ -522,7 +593,7 @@ fn file_read(f: &FileInner, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
         None => File::open(&f.path).ok(),
     };
     let result = if let Some(handle) = handle {
-        let result = read_with_retries(&handle, offset, size);
+        let result = read_with_retries_into(&handle, offset, size, buf);
         let mut guard = f.readers.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pool) = guard.as_mut()
             && pool.len() < MAX_CACHED_READERS
@@ -537,7 +608,7 @@ fn file_read(f: &FileInner, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
         let Some(file) = guard.as_ref() else {
             return Err(E_HANDLE);
         };
-        read_with_retries(file, offset, size)
+        read_with_retries_into(file, offset, size, buf)
     };
     let elapsed_us = began.elapsed().as_micros().min(u64::MAX as u128) as u64;
     let free_ram = LAST_FREE_RAM.load(Ordering::Relaxed);
@@ -1786,64 +1857,66 @@ fn execute_request(req: RequestData, tables: &BcPackTables) -> i32 {
         late::served(late::From::Store, hit.len(), began);
         return hr;
     }
-    let raw = match source {
-        Source::File(f, off, size) => match file_read(&f, off, size) {
-            Ok(b) => b,
+    let mut raw_guard = ScratchGuard::take(0, 0);
+    let raw_slice: &[u8] = match source {
+        Source::File(f, off, size) => match file_read_into(&f, off, size, raw_guard.as_mut()) {
+            Ok(()) => raw_guard.as_mut().as_slice(),
             Err(e) => return e,
         },
-        Source::Memory(p, n) => {
-            unsafe { std::slice::from_raw_parts(p as *const u8, n as usize) }.to_vec()
-        }
+        Source::Memory(p, n) => unsafe { std::slice::from_raw_parts(p as *const u8, n as usize) },
     };
     let out_bound = if format == COMPRESSION_NONE && uncompressed == 0 {
-        raw.len()
+        raw_slice.len()
     } else {
         uncompressed as usize
     };
-    let decoded = if format == COMPRESSION_NONE {
-        Ok(raw)
+    let mut out_guard = ScratchGuard::take(1, 0);
+    let (decoded, out_slice): (Result<(), i32>, &[u8]) = if format == COMPRESSION_NONE {
+        (Ok(()), raw_slice)
     } else if (COMPRESSION_ZLIB_BCPACK..=0x97).contains(&format) {
         let bc = format - COMPRESSION_ZLIB_BCPACK + COMPRESSION_BCPACK;
         thread_local! {
             static MID: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        MID.with_borrow_mut(|mid| {
-            inflate_zlib_into(&raw, mid, intermediate as usize)?;
-            decompress(bc, mid, out_bound, tables)
-        })
+        let res = MID.with_borrow_mut(|mid| {
+            inflate_zlib_into(raw_slice, mid, intermediate as usize)?;
+            decompress_into(bc, mid, out_bound, tables, out_guard.as_mut())
+        });
+        (res, out_guard.as_mut().as_slice())
     } else {
-        decompress(format, &raw, out_bound, tables)
+        let res = decompress_into(format, raw_slice, out_bound, tables, out_guard.as_mut());
+        (res, out_guard.as_mut().as_slice())
     };
-    let out = match decoded {
-        Ok(o) => o,
-        Err(e) => {
-            if failure_details_enabled() {
-                eprintln!(
-                    "[strata-dstorage] decompress failed: fmt={format} uncompressed={uncompressed} hr=0x{:08x}",
-                    e as u32
-                );
-            }
-            return e;
+    if let Err(e) = decoded {
+        if failure_details_enabled() {
+            eprintln!(
+                "[strata-dstorage] decompress failed: fmt={format} uncompressed={uncompressed} hr=0x{:08x}",
+                e as u32
+            );
         }
-    };
+        return e;
+    }
     if cancellation.is_cancelled() {
         return E_ABORT;
     }
-    let res = land_tracked(destination, &out, &cancellation);
-    late::served(late::From::Decoded, out.len(), began);
+    let res = land_tracked(destination, out_slice, &cancellation);
+    late::served(late::From::Decoded, out_slice.len(), began);
     if res != S_OK && failure_details_enabled() {
         eprintln!(
             "[strata-dstorage] land_request failed: bytes={} hr=0x{:08x}",
-            out.len(),
+            out_slice.len(),
             res as u32
         );
     }
     if res == S_OK {
         if let Some((ref fid, store_key)) = disk_lookup {
-            dstorage_store::enqueue_store(fid, store_key, out.clone());
-        }
-        if let Some(key) = cache_key {
-            shared_block_cache().insert(key, out);
+            let owned = out_slice.to_vec();
+            dstorage_store::enqueue_store(fid, store_key, owned.clone());
+            if let Some(key) = cache_key {
+                shared_block_cache().insert(key, owned);
+            }
+        } else if let Some(key) = cache_key {
+            shared_block_cache().insert(key, out_slice.to_vec());
         }
     }
     res
@@ -3479,7 +3552,34 @@ mod tests {
             decompress(COMPRESSION_ZLIB, &z, text.len() + 1, &tables),
             Err(E_FAIL)
         );
+    }
 
+    #[test]
+    fn scratch_buffers_reuse_under_cap_and_drop_above_cap() {
+        let (ptr1, cap1) = {
+            let g = ScratchGuard::take(0, 64 * 1024);
+            let b = g.buf.as_ref().unwrap();
+            (b.as_ptr(), b.capacity())
+        };
+        let (ptr2, cap2) = {
+            let g = ScratchGuard::take(0, 32 * 1024);
+            let b = g.buf.as_ref().unwrap();
+            (b.as_ptr(), b.capacity())
+        };
+        assert_eq!(ptr1, ptr2);
+        assert_eq!(cap1, cap2);
+
+        {
+            let mut g = ScratchGuard::take(0, 0);
+            g.as_mut().reserve(MAX_SCRATCH_RETAIN_BYTES + 1024);
+            assert!(g.as_mut().capacity() > MAX_SCRATCH_RETAIN_BYTES);
+        }
+        let g = ScratchGuard::take(0, 16);
+        assert!(g.buf.as_ref().unwrap().capacity() <= MAX_SCRATCH_RETAIN_BYTES);
+    }
+
+    #[test]
+    fn gdeflate_rejects_bad_container() {
         // Without the codec, a well-formed container is reported unsupported
         // rather than guessed at, even if its tile looks stored.
         let mut gd = vec![0x04, 0xFB, 1, 0];

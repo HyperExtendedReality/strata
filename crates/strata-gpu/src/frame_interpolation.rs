@@ -43,8 +43,15 @@ pub fn interpolate_frame(
     push[32..36].copy_from_slice(&width.to_le_bytes());
     push[36..40].copy_from_slice(&height.to_le_bytes());
     push[40..44].copy_from_slice(&phase.to_le_bytes());
-    let spirv = crate::passes::spirv_words(strata_runtime_shaders::FRAME_INTERPOLATE_SPV);
-    runner.dispatch_spirv(&spirv, &push, [width.div_ceil(8), height.div_ceil(8), 1])
+    static CACHED: std::sync::OnceLock<(u64, Vec<u32>)> = std::sync::OnceLock::new();
+    let (hash, words) =
+        crate::passes::cached_spirv(&CACHED, strata_runtime_shaders::FRAME_INTERPOLATE_SPV);
+    runner.dispatch_internal_spirv_hashed(
+        hash,
+        words,
+        &push,
+        [width.div_ceil(8), height.div_ceil(8), 1],
+    )
 }
 
 /// Live Frame Generation controller managing HUD-less plane capture, Bink

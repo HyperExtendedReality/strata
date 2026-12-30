@@ -114,6 +114,82 @@ pub fn apply_title_priority_cap(priority: i32, max_cap: Option<i32>) -> i32 {
     }
 }
 
+/// Parses `STRATA_PRIORITY_BOOST` (default on: block title requests to disable
+/// dynamic Windows wake priority boost).
+pub fn parse_block_priority_boost_disable(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false"
+        )
+    })
+}
+
+/// Whether title calls to `SetProcessPriorityBoost(_, TRUE)` and
+/// `SetThreadPriorityBoost(_, TRUE)` are blocked (`STRATA_PRIORITY_BOOST`).
+pub fn block_priority_boost_disable_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_block_priority_boost_disable(
+            crate::envx::var("STRATA_PRIORITY_BOOST").ok().as_deref(),
+        )
+    })
+}
+
+/// Win32 `SetProcessPriorityBoost` hook: blocks disabling dynamic wake priority
+/// boost unless `STRATA_PRIORITY_BOOST=0`.
+#[cfg(windows)]
+pub unsafe extern "win64" fn hook_set_process_priority_boost(
+    process: *mut std::ffi::c_void,
+    disable_boost: i32,
+) -> i32 {
+    if block_priority_boost_disable_enabled() && disable_boost != 0 {
+        return 1;
+    }
+    unsafe extern "system" {
+        fn SetProcessPriorityBoost(process: *mut std::ffi::c_void, disable_boost: i32) -> i32;
+    }
+    unsafe { SetProcessPriorityBoost(process, disable_boost) }
+}
+
+/// Win32 `SetThreadPriorityBoost` hook: blocks disabling dynamic wake priority
+/// boost unless `STRATA_PRIORITY_BOOST=0`.
+#[cfg(windows)]
+pub unsafe extern "win64" fn hook_set_thread_priority_boost(
+    thread: *mut std::ffi::c_void,
+    disable_boost: i32,
+) -> i32 {
+    if block_priority_boost_disable_enabled() && disable_boost != 0 {
+        return 1;
+    }
+    unsafe extern "system" {
+        fn SetThreadPriorityBoost(thread: *mut std::ffi::c_void, disable_boost: i32) -> i32;
+    }
+    unsafe { SetThreadPriorityBoost(thread, disable_boost) }
+}
+
+/// Raises the host process priority class to `ABOVE_NORMAL_PRIORITY_CLASS` once
+/// at title launch (`STRATA_PROCESS_PRIORITY`, default on; `0` disables).
+pub fn boost_process_priority_on_launch() {
+    static DONE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    DONE.get_or_init(|| {
+        if crate::envx::var("STRATA_PROCESS_PRIORITY").is_ok_and(|v| v.trim() == "0") {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+            unsafe extern "system" {
+                fn GetCurrentProcess() -> *mut std::ffi::c_void;
+                fn SetPriorityClass(process: *mut std::ffi::c_void, priority_class: u32) -> i32;
+            }
+            unsafe {
+                let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+            }
+        }
+    });
+}
+
 /// Win32 `SetThreadPriority` hook applying [`map_title_priority`] and
 /// optional `STRATA_TITLE_PRIORITY_MAX` capping.
 #[cfg(windows)]
@@ -349,5 +425,23 @@ mod tests {
             TitlePriorityMode::from_env_str(None),
             TitlePriorityMode::LiftIdle
         );
+    }
+
+    #[test]
+    fn priority_max_zero_and_boost_disable_policy() {
+        assert_eq!(parse_title_priority_max(Some("0")), Some(0));
+        assert_eq!(
+            apply_title_priority_cap(THREAD_PRIORITY_HIGHEST, Some(0)),
+            THREAD_PRIORITY_NORMAL
+        );
+        assert_eq!(
+            apply_title_priority_cap(THREAD_PRIORITY_TIME_CRITICAL, Some(0)),
+            THREAD_PRIORITY_TIME_CRITICAL
+        );
+        assert!(parse_block_priority_boost_disable(None));
+        assert!(parse_block_priority_boost_disable(Some("1")));
+        assert!(!parse_block_priority_boost_disable(Some("0")));
+        assert!(!parse_block_priority_boost_disable(Some("off")));
+        assert!(!parse_block_priority_boost_disable(Some("false")));
     }
 }

@@ -604,7 +604,7 @@ pub(crate) fn on_demand_commit_fault(fault_va: u64) -> bool {
         // the GPU when a GPU path asks for it (`crate::pin_demand`).
         let ok = crate::xmem_reserve::commit_chunk(chunk_base, chunk_len);
         if ok {
-            crate::pin_demand::note_cpu_only(chunk_len);
+            crate::pin_demand::note_cpu_only_from_fault(chunk_len);
         }
         return ok;
     }
@@ -877,6 +877,7 @@ unsafe fn xmem_virtual_alloc_inner(
                         ));
                         return std::ptr::null_mut();
                     };
+                    crate::pin_demand::install();
                     crate::xmem_reserve::mark_demand_commit(base);
                     return base as *mut c_void;
                 }
@@ -1747,6 +1748,7 @@ pub(crate) unsafe extern "win64" fn xmem_virtual_free(
     } = outcome
     {
         forget_views_in(address as u64, len);
+        strata_gpu::card_only::released(address as u64, len);
         strata_gpu::watch::event("xm free released", address as u64, len);
         // Free the Tier 1 imports before their pages go away. Wait for any
         // in-flight async GPU work first so host-imported pages are not

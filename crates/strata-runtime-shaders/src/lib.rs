@@ -44,6 +44,7 @@ pub const CHUNK_DIRTY_HASH_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/chunk_dirty_hash.spv"));
 pub const SCATTER_UPLOAD_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/scatter_upload.spv"));
+pub const SCATTER_COPY_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/scatter_copy.spv"));
 pub const RECT_EXPAND_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rect_expand.spv"));
 pub const AMBIENT_CLAMP_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ambient_clamp.spv"));
 /// The passes of `light_field.slang`, in the order of its FIELD_PASS.

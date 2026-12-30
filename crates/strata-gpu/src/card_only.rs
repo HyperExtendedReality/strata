@@ -16,17 +16,22 @@
 //! `STRATA_CARD_ONLY=0` sends everything back with its batch.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
 
 use crate::card_home::BLOCK;
 
 /// Allocation type, attributes and protection of the pool's reservation.
 pub const POOL: (u32, u64, u32) = (0x2040_2000, 0x23, 0x2404);
+/// Windows `PAGE_WRITECOMBINE` protection bit.
+const PAGE_WRITECOMBINE: u32 = 0x400;
+/// Default minimum write-combined reservation size (KiB) kept card-only.
+const DEFAULT_WC_MIN_KB: u64 = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Kind {
     Pool,
+    WriteCombine,
     Buffer,
 }
 
@@ -46,8 +51,35 @@ static RANGES: Mutex<Ranges> = Mutex::new(Ranges {
 static CHANGES: AtomicU64 = AtomicU64::new(0);
 
 pub fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !crate::envx::var("STRATA_CARD_ONLY").is_ok_and(|v| v.trim() == "0"))
+}
+
+fn wc_cutoff_from(
+    switch: Option<&str>,
+    min_bytes: Option<&str>,
+    min_kb: Option<&str>,
+) -> Option<u64> {
+    if switch.is_some_and(|v| v.trim() == "0") {
+        return None;
+    }
+    let parse = |v: Option<&str>| v.and_then(|s| s.trim().parse::<u64>().ok());
+    Some(parse(min_bytes).unwrap_or_else(|| parse(min_kb).unwrap_or(DEFAULT_WC_MIN_KB) * 1024))
+}
+
+/// Minimum write-combined reservation size whose shader writes stay on the
+/// card unless the CPU reads them (`STRATA_WC_NO_BACK=0` disables; default 1 MiB).
+pub fn wc_cutoff() -> Option<u64> {
+    static CUTOFF: OnceLock<Option<u64>> = OnceLock::new();
+    *CUTOFF.get_or_init(|| {
+        wc_cutoff_from(
+            crate::envx::var("STRATA_WC_NO_BACK").ok().as_deref(),
+            crate::envx::var("STRATA_WC_NO_BACK_MIN_BYTES")
+                .ok()
+                .as_deref(),
+            crate::envx::var("STRATA_WC_NO_BACK_MIN_KB").ok().as_deref(),
+        )
+    })
 }
 
 fn ranges() -> std::sync::MutexGuard<'static, Ranges> {
@@ -85,6 +117,11 @@ impl Ranges {
 /// an address it gave (a part of a reservation of its own).
 pub fn reserved(base: u64, len: u64, arguments: (u32, u64, u32), placed: bool) {
     let pool = arguments == POOL;
+    // Only pure `PAGE_WRITECOMBINE` reservations (not `0x2404` or GPU-coherent
+    // flags) are automatically marked card-only when >= `wc_cutoff()`.
+    let wc = !pool
+        && (arguments.2 & !0xff) == PAGE_WRITECOMBINE
+        && wc_cutoff().is_some_and(|min| len >= min);
     if !enabled() || len == 0 || (placed && !pool) {
         return;
     }
@@ -110,8 +147,22 @@ pub fn reserved(base: u64, len: u64, arguments: (u32, u64, u32), placed: bool) {
     any |= r.cut(base, base + len);
     if pool {
         r.now.insert(base, (base + len, Kind::Pool));
+    } else if wc {
+        r.now.insert(base, (base + len, Kind::WriteCombine));
+        any = true;
     }
     if any {
+        CHANGES.fetch_add(1, Relaxed);
+    }
+}
+
+/// The reservation covering `[base, base + len)` is released.
+pub fn released(base: u64, len: u64) {
+    if !enabled() || len == 0 {
+        return;
+    }
+    let mut r = ranges();
+    if r.cut(base, base.saturating_add(len)) {
         CHANGES.fetch_add(1, Relaxed);
     }
 }
@@ -248,6 +299,35 @@ mod tests {
         assert!(!block(&[AT]) && block(&[AT + 100 * BLOCK]));
         reserved(AT + 100 * BLOCK, BLOCK, plain, false);
         assert!(!block(&[AT + 100 * BLOCK]));
+        gone();
+    }
+
+    #[test]
+    fn large_write_combine_reservations_stay_on_card_until_released() {
+        let _turn = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        gone();
+        assert_eq!(wc_cutoff_from(None, None, None), Some(1024 * 1024));
+        assert_eq!(wc_cutoff_from(Some("0"), None, None), None);
+        assert_eq!(wc_cutoff_from(None, None, Some("512")), Some(512 * 1024));
+        assert_eq!(
+            wc_cutoff_from(None, Some("65536"), Some("512")),
+            Some(65536)
+        );
+        let wc_args = (0x2000_0000, 0x200, 0x404); // PAGE_WRITECOMBINE | PAGE_READWRITE
+        // Below 1 MiB stays normal (copy-back kept for small readbacks).
+        let small = AT + 0x100_0000;
+        reserved(small, 8 * BLOCK, wc_args, false);
+        assert!(!block(&[small]));
+        // >= 1 MiB is marked WriteCombine card-only.
+        let big = AT + 0x200_0000;
+        reserved(big, 32 * BLOCK, wc_args, false);
+        assert!(block(&[big]) && block(&[big + 16 * BLOCK]));
+        assert!(!block(&[big + 32 * BLOCK]));
+        // Released subrange trims cleanly.
+        released(big + 16 * BLOCK, 16 * BLOCK);
+        assert!(block(&[big]) && !block(&[big + 16 * BLOCK]));
+        released(big, 16 * BLOCK);
+        assert!(!block(&[big]));
         gone();
     }
 }

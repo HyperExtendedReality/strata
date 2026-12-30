@@ -235,6 +235,11 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_DSTORAGE_FAILURE_DETAILS`: Log detailed DirectStorage failure info.
 - `STRATA_DIRECTSTORAGE_PAYLOAD_1234`: DirectStorage test payload selector.
 - `STRATA_DS_TRIPWIRE`: Enable DirectStorage tripwire diagnostics.
+- `STRATA_FILE_BUFFERED`: Strip `FILE_FLAG_NO_BUFFERING` and `FILE_FLAG_RANDOM_ACCESS` on read-only synchronous title file opens to use OS page caching (default on; `0`/`off`/`false` disables).
+- `STRATA_PRIORITY_BOOST`: Block title requests to disable Windows dynamic wake priority boost via `SetProcessPriorityBoost` / `SetThreadPriorityBoost` (default on; `0`/`off`/`false` disables).
+- `STRATA_PROCESS_PRIORITY`: Raise host process priority class to `ABOVE_NORMAL_PRIORITY_CLASS` at title launch (default on; `0` disables).
+- `STRATA_RECT_SKIP`: Discard NaN-marked `RECTLIST` primitives in the geometry shader with zero emitted vertices (default on; `0` disables).
+- `STRATA_PIPELINE_PACK`: Store compiled pipeline blobs in an append-only 2-file packfile (`blobs.data` + `blobs.index`) written asynchronously off the compile thread (default on; `0` uses loose files).
 
 ## Changes to the Title's Own Code
 
@@ -846,3 +851,20 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_PAIR_GROUPS`: `0` runs every 32-thread wave32 group in its own 64-lane wave (half empty), not two to a wave.
 - `STRATA_SHADER_INFO`: `1` enables `VK_AMD_shader_info`, for the driver's registers and listing of a shader (`strata-gpu` example `driver_shader`, test `compute_capture`).
 - `STRATA_CS_TIMES`: In the `compute_capture` test, time the dispatch this many times on the card and print the best and median.
+- `STRATA_IMAGE_SPARES_MB`: Capacity in MiB for the same-description idle `VkImage` recycling pool (`128` default; `0` disables).
+- `STRATA_TWIN_SAME`: Elide per-command-list depth-twin copies when the depth plane has not been modified in that command list (default on; `0` disables).
+- `STRATA_SAFE_RT_ALIAS`: Alias render targets only when their guest physical intervals overlap (default on when VRAM `<= 12 GiB`; `0`/`1` overrides).
+- `STRATA_REVERSE_REBAR`: Hysteresis spill/restore controller for small discrete VRAM (`>= 88%` spills to `80%`, `< 75%` restores; default on on discrete GPUs `<= 8 GiB`; `0`/`1` overrides).
+- `STRATA_ZERO_PAGE_TRIM`: Advisory trimming of all-zero 64 KiB committed heap blocks, skipping repeatedly rebound blocks (default on when available RAM `< 6 GiB`; `0`/`1` overrides).
+- `STRATA_GI_PRESET`: Software GI quality/cost preset (`high` default, `balanced`, `low`, `ultra-low`). `balanced` enables 4-step cascade marching and 6-tap crease AO; `low` additionally defaults to `STRATA_LIGHT=standard` (unless `STRATA_LIGHT` is explicitly set); `ultra-low` further skips the surface store and halves crease AO strength.
+- `STRATA_GI_CADENCE`: Temporal software GI re-trace cadence (`1..=4`, default `1`). Reuses the previous frame's gathered probes between refreshes when camera position/orientation and pre-exposure remain stable.
+- `STRATA_WC_NO_BACK`: Keep shader writes in large write-combined reservations on the card instead of comparing/copying back unless the CPU reads them (default on; `0` disables).
+- `STRATA_WC_NO_BACK_MIN_KB`: Minimum write-combined reservation size in KiB for `STRATA_WC_NO_BACK` (default `1024`).
+- `STRATA_WC_NO_BACK_MIN_BYTES`: Exact byte override for `STRATA_WC_NO_BACK`'s minimum reservation size (takes precedence over `STRATA_WC_NO_BACK_MIN_KB`).
+- `STRATA_COMPUTE_SCATTER`: Coalesce bursts of `>= 16` 4-byte-aligned disjoint small buffer copies into a single BDA compute scatter dispatch (default on; `0` disables).
+- `STRATA_MAX_IN_FLIGHT_BATCHES`: Maximum asynchronous command-buffer batches kept in flight (default `24`, clamped `4..=64`).
+- `STRATA_TIMELINE_BATCH`: Use a Vulkan 1.2 timeline semaphore for O(1) async batch reaping and waiting when supported (default on; `0` falls back to binary fences).
+- `STRATA_ASYNC_REAPER`: Offload non-pooled Vulkan buffer and sampler destruction from `unbury` to the retire worker thread (default on; `0` destroys synchronously).
+- `STRATA_GPU_ONLY_BUFFERS`: Register D3D12 `DEFAULT`, `CUSTOM+NOT_AVAILABLE`, and large `CUSTOM+WRITE_COMBINE` buffer resources with `card_only` at creation/release so GPU-only buffers skip per-batch copy-backs unless read by the CPU (default on; `0` disables).
+- `STRATA_COALESCE_LISTS`: Keep a persistent deferred Vulkan batch open across consecutive single-list executions when write-back deferral is active (default on; `0` settles each list eagerly).
+- `STRATA_DISPATCHES_BESIDE_MAX`: Maximum consecutive independent title compute dispatches recorded without an intervening barrier (default `128`, clamped `16..=512`).

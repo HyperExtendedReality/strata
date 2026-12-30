@@ -194,4 +194,21 @@ mod tests {
         assert_eq!(ring.alloc(64), Some(2048));
         assert_eq!(ring.alloc(2048), None);
     }
+
+    #[test]
+    fn runner_initializes_push_desc_and_desc_ring_when_supported() {
+        let Ok(runner) = crate::runner::ComputeRunner::new() else {
+            return;
+        };
+        assert_eq!(runner.push_desc.is_some(), runner.push_descriptor_active());
+        assert_eq!(
+            runner.desc_ring.is_some(),
+            runner.descriptor_buffer_active()
+        );
+        if let Some(ring) = &runner.desc_ring {
+            let mut r = ring.lock().unwrap();
+            r.begin_frame(0);
+            assert!(r.alloc(64).is_some());
+        }
+    }
 }

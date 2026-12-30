@@ -728,6 +728,26 @@ struct LateWriteBack {
     len: u64,
     tight_len: u64,
     epoch: u64,
+    /// `(memo.insert_seq, lookup_check_seq)` when `self.touch(base, len)` last
+    /// ran for this owed write-back. When unchanged, a repeat `write_back_later`
+    /// in the same render pass can elide redundant `touch()` and stencil-copy
+    /// invalidation.
+    touched_memo_seq: u64,
+    touched_lookup_seq: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct OffsetTableKey {
+    width: u32,
+    height: u32,
+    sw_mode: u8,
+    bpe: usize,
+    block: u32,
+    shape: ImageShape,
+    resource_mips: u32,
+    first_level: u32,
+    levels: u32,
+    tight_rows: bool,
 }
 
 impl LateWriteBack {
@@ -1787,6 +1807,22 @@ pub static PRESENT_REFRESHES: std::sync::atomic::AtomicU64 = std::sync::atomic::
 static PAID_SEEN: std::sync::Mutex<Vec<(u32, u32, u32, u32, bool)>> =
     std::sync::Mutex::new(Vec::new());
 
+struct PendingPartCopy {
+    key: TextureKey,
+    src: vk::Buffer,
+    region: vk::BufferImageCopy,
+}
+
+static HAS_PENDING_PART_COPIES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Lock-free hint for callers to skip locking `TextureCache` when no batched
+/// `CopyTextureRegion` part copies are waiting.
+#[inline]
+pub fn has_pending_part_copies() -> bool {
+    HAS_PENDING_PART_COPIES.load(std::sync::atomic::Ordering::Acquire)
+}
+
 pub struct TextureCache {
     /// By the T#'s first five dwords (address, format, size, tiling, selects,
     /// levels, depth) and, for depth targets, the depth format.
@@ -1798,6 +1834,10 @@ pub struct TextureCache {
     /// the first such shader is drawn with (`lookup_on` from then on).
     lookup: Option<Box<LookupTable>>,
     lookup_on: bool,
+    /// Monotonic counter bumped whenever `LookupTable::enter` or non-fast-path
+    /// `catch_up` runs, paired with `memo.insert_seq` to elide redundant
+    /// `touch()` calls in `write_back_later`.
+    lookup_check_seq: u64,
     /// Memory something happened to since the table was brought up to date
     /// ([`TextureCache::touch`]).
     touched: Vec<(u64, u64)>,
@@ -1855,7 +1895,7 @@ pub struct TextureCache {
     /// with the write-back's epoch ([`Self::pay_write_backs`]).
     readback_cache: HashMap<TextureKey, (u64, Vec<u8>)>,
     /// Console-layout offset tables by layout ([`Self::land_xfer`]).
-    offset_tables: HashMap<String, std::sync::Arc<OffsetTable>>,
+    offset_tables: HashMap<OffsetTableKey, std::sync::Arc<OffsetTable>>,
     late_wb_len: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     late_wb_min_shared: std::sync::Arc<std::sync::atomic::AtomicU64>,
     late_wb_max_shared: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -1869,6 +1909,7 @@ pub struct TextureCache {
     large_textures: Vec<(TextureKey, u64, u64)>,
     copied_keys_scratch: Vec<TextureKey>,
     copied_done_scratch: Vec<TextureKey>,
+    pending_part_copies: Vec<PendingPartCopy>,
     /// See [`TextureCache::superseded_write_back_count`].
     superseded_write_backs: u64,
     /// Title-memory access for those write-backs; `None`: none is put off.
@@ -1992,6 +2033,7 @@ impl Default for TextureCache {
             next_slot: 1,
             lookup: None,
             lookup_on: false,
+            lookup_check_seq: 1,
             touched: Vec::new(),
             memo: Default::default(),
             stamps: Default::default(),
@@ -2027,6 +2069,7 @@ impl Default for TextureCache {
             large_textures: Vec::new(),
             copied_keys_scratch: Vec::new(),
             copied_done_scratch: Vec::new(),
+            pending_part_copies: Vec::new(),
             superseded_write_backs: 0,
             late_write_io: None,
             dirty: None,
@@ -3229,6 +3272,35 @@ impl TextureCache {
         words: [u32; 8],
         read: ReadFn<'_>,
     ) -> Result<&GpuImage, TextureError> {
+        // Fast path: active render target already in `late_wb_keys` with clean
+        // dirty log and no conflicting *other* owed write-back. Skips
+        // `Self::model`, `format_supports`, `Tick::now`, and `apply_dirty_log`.
+        let k = key(&words, None);
+        if self.dirty_is_clean()
+            && self.late_wb_keys.contains(&k)
+            && let Some(e) = self.textures.get(&k)
+            && !e.dirty
+            && e.pending.is_none()
+        {
+            let base = e.base_address;
+            let foot = e.footprint as u64;
+            let tight = e.tight_len;
+            let synced_gen = e.wb_synced_gen;
+            let has_conflict = self.late_write_backs.len() > 1
+                && base < self.late_wb_max
+                && base.saturating_add(foot) > self.late_wb_min
+                && self.late_wb_over(base, foot.max(tight)).any(|w| {
+                    w.key != k && w.epoch > synced_gen && w.conflicts(&k, base, foot, tight)
+                });
+            if !has_conflict {
+                self.clean_skips += 1;
+                if self.clean_skips & 0xff == 0 {
+                    self.clock_sec = self.epoch.elapsed().as_secs();
+                    self.evictor.on_gpu_read(e.slot, self.clock_sec);
+                }
+                return Ok(&self.textures[&k].image);
+            }
+        }
         let storage = self.title_paths
             && Self::model(&words, None).is_ok_and(|m| {
                 runner.format_supports(m.format, vk::FormatFeatureFlags::STORAGE_IMAGE)
@@ -3286,10 +3358,12 @@ impl TextureCache {
         }
         // Apply logged writes once up front so clean cached entries can return
         // without re-decoding T# descriptors or recomputing surface layouts.
-        let t_dirty = crate::tick::Tick::now();
-        self.apply_dirty_log();
-        bind_stats::add_phase(0, t_dirty.elapsed().as_micros() as u64);
-        if storage || !allow_async {
+        if !self.dirty_is_clean() {
+            let t_dirty = crate::tick::Tick::now();
+            self.apply_dirty_log();
+            bind_stats::add_phase(0, t_dirty.elapsed().as_micros() as u64);
+        }
+        if (storage || !allow_async) && !self.stored_through.is_empty() {
             self.stored_through.remove(&k);
         }
         if let Some(e) = self.textures.get(&k)
@@ -3303,6 +3377,7 @@ impl TextureCache {
             let slot = e.slot;
             let watch_tok = e.watch;
             let synced_gen = e.wb_synced_gen;
+            let clean_ep = e.clean_epoch;
             let is_self_wb = self.late_wb_keys.contains(&k);
             let mut has_conflict = false;
             if !self.late_write_backs.is_empty()
@@ -3317,7 +3392,9 @@ impl TextureCache {
                 if is_self_wb || (depth.is_some() && self.late_write_io.is_some()) {
                     self.clean_skips += 1;
                     self.evictor.on_gpu_read(slot, self.clock_sec);
-                    if let Some(e) = self.textures.get_mut(&k) {
+                    if clean_ep != self.bind_epoch
+                        && let Some(e) = self.textures.get_mut(&k)
+                    {
                         e.clean_epoch = self.bind_epoch;
                     }
                     return Ok(&self.textures[&k].image);
@@ -5084,6 +5161,17 @@ impl TextureCache {
             })
     }
 
+    /// Drains the dirty log and flushes any pending part copies once before a
+    /// draw or dispatch binds its images.
+    pub fn prepare_bind(&mut self, runner: &ComputeRunner) {
+        if !self.dirty_is_clean() {
+            self.settle_dirty_log();
+        }
+        if !self.pending_part_copies.is_empty() {
+            self.flush_part_copies(runner);
+        }
+    }
+
     /// The view of class `dim` for a T# (an instruction's class may differ
     /// from the T#'s own kind: a 2D read of an array reads layer 0).
     pub fn texture_dim(
@@ -5099,6 +5187,18 @@ impl TextureCache {
         } else {
             self.sampled_view(runner, words, dim, read, true)
         }
+    }
+
+    /// Like [`Self::texture_dim`] for sampled images, also returning whether
+    /// the view came from the clean memo hit path.
+    pub fn texture_dim_counted(
+        &mut self,
+        runner: &ComputeRunner,
+        words: [u32; 8],
+        dim: ImageDim,
+        read: ReadFn<'_>,
+    ) -> Result<(vk::ImageView, bool), TextureError> {
+        self.sampled_view_counted(runner, words, dim, read, true)
     }
 
     /// [`Self::texture_dim`], worked out from what the cache holds.
@@ -5155,6 +5255,9 @@ impl TextureCache {
         };
         if !dirty_clean {
             self.apply_dirty_log();
+        }
+        if !self.pending_part_copies.is_empty() {
+            self.flush_part_copies(runner);
         }
         // A depth target sampled as R32_SFLOAT / R16_UNORM reads the live
         // depth image's (depth-aspect) view, before any cached colour image
@@ -5478,6 +5581,18 @@ impl TextureCache {
         let Some(list) = self.by_base.get(&plane.base_address) else {
             return Ok(());
         };
+        let has_candidate = list.iter().any(|&(ck, _)| {
+            ck != k
+                && self.textures.get(&ck).is_some_and(|e| {
+                    e.written_gen > known
+                        && e.pending.is_none()
+                        && !e.dirty
+                        && !is_depth_stencil(e.image.format)
+                })
+        });
+        if !has_candidate {
+            return Ok(());
+        }
         let bpe = Self::model(words, Some(format))?.bpe;
         let copies = |f: vk::Format| match bpe {
             2 => matches!(f, vk::Format::R16_UNORM | vk::Format::R16_UINT),
@@ -5891,28 +6006,38 @@ impl TextureCache {
         {
             k = wk;
         }
-        if !self.textures.contains_key(&k) {
+        let Some(e) = self.textures.get_mut(&k) else {
             return Ok(());
-        }
+        };
         self.wb_gen = self.wb_gen.wrapping_add(1);
-        if let Some(e) = self.textures.get_mut(&k) {
-            e.written_gen = self.wb_gen;
+        e.written_gen = self.wb_gen;
+        // Written again: a read-back made before is stale.
+        if !self.readback_cache.is_empty() {
+            self.readback_cache.remove(&k);
+        }
+        if self.late_wb_keys.contains(&k)
+            && let Some(at) = self.owed_by(&k)
+        {
+            self.wb_gen = self.wb_gen.wrapping_add(1);
+            let existing = &mut self.late_write_backs[at];
+            existing.epoch = self.wb_gen;
+            let already_touched = existing.touched_memo_seq == self.memo.insert_seq
+                && existing.touched_lookup_seq == self.lookup_check_seq;
+            if already_touched {
+                return Ok(());
+            }
+            let (base, len) = (existing.base, existing.len);
+            existing.touched_memo_seq = self.memo.insert_seq;
+            existing.touched_lookup_seq = self.lookup_check_seq;
+            if depth.is_some() || ((words[1] >> 20) & 0x1ff) == 5 {
+                self.stale_stencil_copies(base);
+            }
+            self.touch(base, len);
+            return Ok(());
         }
         let desc = ImageDescriptor::decode(words);
         if depth.is_some() || desc.format == 5 {
             self.stale_stencil_copies(desc.base_address);
-        }
-        // Written again: a read-back made before is stale.
-        self.readback_cache.remove(&k);
-        if self.late_wb_keys.contains(&k)
-            && let Some(at) = self.owed_by(&k)
-        {
-            let existing = &mut self.late_write_backs[at];
-            self.wb_gen = self.wb_gen.wrapping_add(1);
-            existing.epoch = self.wb_gen;
-            let (base, len) = (existing.base, existing.len);
-            self.touch(base, len);
-            return Ok(());
         }
         let model = Self::model(&words, depth)?;
         let len = self.span(&model)? as u64;
@@ -5938,6 +6063,8 @@ impl TextureCache {
             len,
             tight_len,
             epoch: self.wb_gen,
+            touched_memo_seq: self.memo.insert_seq,
+            touched_lookup_seq: self.lookup_check_seq,
         });
         if dropped_none {
             self.note_owed_pushed();
@@ -6325,27 +6452,35 @@ impl TextureCache {
             why("depth bpe", format!("{:?} bpe {}", om.format, om.bpe));
             return None;
         }
-        let detail = format!(
-            "{:?} bpe {} sw {} {}x{} levels {} {:?}",
-            om.format, om.bpe, om.desc.sw_mode, om.desc.width, om.desc.height, om.levels, om.shape
-        );
+        let detail = || {
+            format!(
+                "{:?} bpe {} sw {} {}x{} levels {} {:?}",
+                om.format,
+                om.bpe,
+                om.desc.sw_mode,
+                om.desc.width,
+                om.desc.height,
+                om.levels,
+                om.shape
+            )
+        };
         let Some(oe) = self.textures.get(&w.key) else {
-            why("no image", detail);
+            why("no image", detail());
             return None;
         };
         if oe.pending.is_some() || oe.image.format != om.format {
             why(
                 "pending or format",
-                format!("{detail} image {:?}", oe.image.format),
+                format!("{} image {:?}", detail(), oe.image.format),
             );
             return None;
         }
         let Ok(foot) = self.span(&om) else {
-            why("span", detail);
+            why("span", detail());
             return None;
         };
         let Some((xfer, tight)) = self.land_xfer(runner, &om) else {
-            why("no GPU layout", detail);
+            why("no GPU layout", detail());
             return None;
         };
         Some(LandPlan {
@@ -6369,19 +6504,18 @@ impl TextureCache {
             return Some((LandXfer::Jobs(jobs), tight));
         }
         let d = model.desc;
-        let key = format!(
-            "{}x{} sw{} bpe{} blk{} {:?} rm{} fl{} l{} tight{}",
-            d.width,
-            d.height,
-            d.sw_mode,
-            model.bpe,
-            model.block,
-            model.shape,
-            model.resource_mips,
-            model.first_level,
-            model.levels,
-            model.tight_rows
-        );
+        let key = OffsetTableKey {
+            width: d.width,
+            height: d.height,
+            sw_mode: d.sw_mode,
+            bpe: model.bpe,
+            block: model.block,
+            shape: model.shape,
+            resource_mips: model.resource_mips,
+            first_level: model.first_level,
+            levels: model.levels,
+            tight_rows: model.tight_rows,
+        };
         if let Some(t) = self.offset_tables.get(&key) {
             let tight = t.count as usize * t.dwords as usize * 4;
             return Some((LandXfer::Table(t.clone()), tight));
@@ -7088,7 +7222,12 @@ impl TextureCache {
         {
             return Ok(());
         }
-        self.apply_dirty_log();
+        if !self.dirty_is_clean() {
+            self.apply_dirty_log();
+        }
+        if self.late_wb_over(base, len).next().is_none() {
+            return Ok(());
+        }
         if Self::gpu_land_enabled() && self.title_uma.is_some() {
             let owed: Vec<LateWriteBack> = self
                 .late_write_backs
@@ -7107,6 +7246,38 @@ impl TextureCache {
         self.flush_write_backs_over(runner, base, len, None)
     }
 
+    #[inline]
+    fn dirty_is_clean(&self) -> bool {
+        match &self.dirty {
+            Some(q) => q.is_empty(),
+            None => crate::dirty_log::sharded_generation() == self.last_dirty_gen,
+        }
+    }
+
+    /// Emits all queued [`PendingPartCopy`] records, grouping consecutive
+    /// regions targeting the same `(TextureKey, vk::Buffer)` under one barrier
+    /// and image layout transition pair.
+    pub fn flush_part_copies(&mut self, runner: &ComputeRunner) {
+        if self.pending_part_copies.is_empty() {
+            return;
+        }
+        let queued = std::mem::take(&mut self.pending_part_copies);
+        HAS_PENDING_PART_COPIES.store(false, std::sync::atomic::Ordering::Release);
+        let mut i = 0;
+        let mut regions = Vec::with_capacity(queued.len().min(64));
+        while i < queued.len() {
+            let (key, src) = (queued[i].key, queued[i].src);
+            regions.clear();
+            while i < queued.len() && queued[i].key == key && queued[i].src == src {
+                regions.push(queued[i].region);
+                i += 1;
+            }
+            if let Some(e) = self.textures.get(&key) {
+                let _ = runner.deferrable(|| runner.copy_buffer_to_parts(&e.image, src, &regions));
+            }
+        }
+    }
+
     /// A copy into a tiled texture was recorded (`c`; `base`: the texture's
     /// console address, `span`: what was written there, start and length). The
     /// images that show the same texture take the same texels from `src`, the
@@ -7123,7 +7294,9 @@ impl TextureCache {
         src: Option<(vk::Buffer, u64)>,
         wrote: impl FnOnce(),
     ) {
-        self.apply_dirty_log();
+        if !self.dirty_is_clean() {
+            self.apply_dirty_log();
+        }
         let mut done = std::mem::take(&mut self.copied_done_scratch);
         done.clear();
         if let (Some((buffer, offset)), Some(t)) = (src, c.dst.tiling)
@@ -7212,12 +7385,31 @@ impl TextureCache {
                         offset: 0,
                     };
                     let row = (c.src.row_pitch / u64::from(c.dst.bpe)) as u32 * t.block;
-                    let put = runner.deferrable(|| {
-                        runner.copy_buffer_to_part(&e.image, buffer, &part, offset, row)
+                    let region = vk::BufferImageCopy::default()
+                        .buffer_offset(offset)
+                        .buffer_row_length(row)
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(crate::images::data_aspect(e.image.format))
+                                .mip_level(part.level)
+                                .layer_count(1),
+                        )
+                        .image_offset(vk::Offset3D {
+                            x: part.at[0] as i32,
+                            y: part.at[1] as i32,
+                            z: 0,
+                        })
+                        .image_extent(vk::Extent3D {
+                            width: part.size[0],
+                            height: part.size[1],
+                            depth: 1,
+                        });
+                    self.pending_part_copies.push(PendingPartCopy {
+                        key: k,
+                        src: buffer,
+                        region,
                     });
-                    if put.is_err() {
-                        continue;
-                    }
+                    HAS_PENDING_PART_COPIES.store(true, std::sync::atomic::Ordering::Release);
                 }
                 let known = crate::texture_parts::forget(
                     &layout,
@@ -7254,7 +7446,12 @@ impl TextureCache {
         }
         done.clear();
         self.copied_done_scratch = done;
-        self.apply_dirty_log();
+        if self.pending_part_copies.len() >= 64 {
+            self.flush_part_copies(runner);
+        }
+        if !self.dirty_is_clean() {
+            self.apply_dirty_log();
+        }
     }
 
     #[cfg(test)]
@@ -7697,6 +7894,7 @@ impl TextureCache {
     }
 
     pub fn destroy(&mut self, runner: &ComputeRunner) {
+        self.flush_part_copies(runner);
         self.stamps.note(0, u64::MAX);
         self.destroy_lookup(runner);
         self.late_write_backs.clear();
@@ -7804,6 +8002,8 @@ mod tests {
             len: 20,
             tight_len: 20,
             epoch: 0,
+            touched_memo_seq: 0,
+            touched_lookup_seq: 0,
         };
         assert!(write.overlaps(99, 2));
         assert!(write.overlaps(119, 2));
@@ -8359,6 +8559,8 @@ mod tests {
             len: 0x384000,
             tight_len: 0x384000,
             epoch: 1,
+            touched_memo_seq: 0,
+            touched_lookup_seq: 0,
         });
         cache.sync_late_wb_len();
         assert_eq!(cache.late_write_back_count(), 1);
@@ -8385,6 +8587,8 @@ mod tests {
             len: 0x384000,
             tight_len: 0x384000,
             epoch: 1,
+            touched_memo_seq: 0,
+            touched_lookup_seq: 0,
         });
         cache.sync_late_wb_len();
         let version = cache.owed_version;
@@ -8406,6 +8610,8 @@ mod tests {
             len: 0x4000,
             tight_len: 0x4000,
             epoch: 2,
+            touched_memo_seq: 0,
+            touched_lookup_seq: 0,
         });
         cache.sync_late_wb_len();
         assert_eq!(cache.touched, [(other.base_address, 0x4000)]);
@@ -8444,6 +8650,8 @@ mod tests {
                 len,
                 tight_len: len + rand(3) * 0x700,
                 epoch: u64::from(i),
+                touched_memo_seq: 0,
+                touched_lookup_seq: 0,
             });
             cache.touched.clear();
             cache.note_owed_pushed();
@@ -8520,6 +8728,8 @@ mod tests {
                         len: 0x4000,
                         tight_len: 0x4000,
                         epoch: i,
+                        touched_memo_seq: 0,
+                        touched_lookup_seq: 0,
                     }
                 })
                 .collect();
@@ -8573,6 +8783,8 @@ mod tests {
                 len,
                 tight_len: len + rand(3) * 0x700,
                 epoch: u64::from(i),
+                touched_memo_seq: 0,
+                touched_lookup_seq: 0,
             });
         }
         cache.sync_late_wb_len();
@@ -10836,6 +11048,10 @@ pub mod bind_stats {
 
     pub(crate) fn watched_clean() {
         WATCHED_CLEAN.fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn watched_clean_n(n: u64) {
+        WATCHED_CLEAN.fetch_add(n, Relaxed);
     }
 
     /// Clean re-binds so far (for a caller timing hits apart from misses).

@@ -83,6 +83,7 @@ pub mod residency;
 pub mod reuse_fence;
 pub mod rt_ext;
 pub mod runner;
+pub mod scatter;
 pub mod send_slab;
 pub mod shader_coverage;
 pub mod shader_info;

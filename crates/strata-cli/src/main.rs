@@ -1727,6 +1727,17 @@ fn cmd_selftest() {
             caps.native_wave64
         );
     }
+    if let Ok(runner) = ComputeRunner::new() {
+        println!(
+            "Modern Vulkan: PushDesc={} DescBuf={} ShaderObj={} RayQuery={} MeshShader={} TimelineBatch={}",
+            runner.push_descriptor_active(),
+            runner.descriptor_buffer_active(),
+            runner.shader_object_active(),
+            runner.ray_query,
+            runner.mesh_shader_active(),
+            runner.timeline_batch_active()
+        );
+    }
 }
 
 fn cmd_gpu_test() {
@@ -3201,6 +3212,28 @@ fn cmd_run(path: &str) {
                 console_explicit = true;
                 config.console = strata_hle::profile::ConsoleProfile::from_name(&value)
                     .unwrap_or_else(|| invalid("--console requires series-x or series-s"))
+            }
+            "--gi-preset" => {
+                let preset = strata_gpu::ambient_rt::GiQualityPreset::from_name(&value)
+                    .unwrap_or_else(|| {
+                        invalid("--gi-preset requires ultra-low, low, balanced, or high")
+                    });
+                // SAFETY: CLI argument parsing runs single-threaded before title threads start.
+                unsafe {
+                    std::env::set_var("STRATA_GI_PRESET", preset.name());
+                }
+            }
+            "--gi-cadence" => {
+                let n = value
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&v| (1..=4).contains(&v))
+                    .unwrap_or_else(|| invalid("--gi-cadence requires 1..=4"));
+                // SAFETY: CLI argument parsing runs single-threaded before title threads start.
+                unsafe {
+                    std::env::set_var("STRATA_GI_CADENCE", n.to_string());
+                }
             }
             "--output" => {
                 config.output_override = Some(

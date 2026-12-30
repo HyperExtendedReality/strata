@@ -73,7 +73,25 @@ pub fn ahead_counts() -> (u64, u64) {
 /// the card, compares them ([`crate::card_back`]): at 512 a frame of run G296
 /// ended some 28 batches for being full, beside the title's own submissions.
 /// `STRATA_MAX_BATCH_OPS=512` for that size.
-const DEFAULT_MAX_BATCH_OPS: usize = 1024;
+const DEFAULT_MAX_BATCH_OPS: usize = 2048;
+
+/// Maximum async batches kept in flight (`STRATA_MAX_IN_FLIGHT_BATCHES`,
+/// default `24`, clamped to `4..=64`).
+fn max_in_flight_batches_from(val: Option<&str>) -> usize {
+    val.and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(24, |n| n.clamp(4, 64))
+}
+
+fn max_in_flight_batches() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        max_in_flight_batches_from(
+            crate::envx::var("STRATA_MAX_IN_FLIGHT_BATCHES")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
 
 /// Batches sent because they were full.
 static FULL_BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -200,8 +218,16 @@ fn skip_compute_barriers() -> bool {
 }
 
 /// Most title dispatches in a row without a wait, as many as a run of
-/// indirect ones.
-const MOST_BESIDE: u32 = 64;
+/// indirect ones (`STRATA_DISPATCHES_BESIDE_MAX`, default `128`, clamped `16..=512`).
+fn max_dispatches_beside() -> u32 {
+    static MAX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        crate::envx::var("STRATA_DISPATCHES_BESIDE_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(128, |n| n.clamp(16, 512))
+    })
+}
 
 /// Whether the title's dispatches wait only where the title does
 /// (`STRATA_DISPATCHES_BESIDE=0`: before each, as Strata's own work).
@@ -219,7 +245,7 @@ fn title_dispatches_beside() -> bool {
 /// waits before every one (`forced`) unless it is one of the title's
 /// following the title's own (`title`: how many in a row before it).
 fn waits(prev_was_compute: bool, asked: bool, forced: bool, title: Option<u32>) -> bool {
-    let follows = title.is_some_and(|run| run > 0 && run < MOST_BESIDE);
+    let follows = title.is_some_and(|run| run > 0 && run < max_dispatches_beside());
     !prev_was_compute || asked || (forced && !follows)
 }
 
@@ -301,6 +327,8 @@ pub struct PredicateBinding {
 pub(crate) struct AsyncBatch {
     pub(crate) fence: vk::Fence,
     pub(crate) submission_id: u64,
+    /// Timeline semaphore value signaled when this batch finishes (`0` when disabled).
+    pub(crate) timeline_value: u64,
     pub(crate) pending: Pending,
 }
 
@@ -1100,18 +1128,42 @@ impl ComputeRunner {
         let mut barriers = [vk::ImageMemoryBarrier2::default(); 9];
         for i in 0..count {
             let (image, aspect) = rp.attachments[i];
+            let (mut src_stage, mut src_access, mut dst_access) = (
+                vk::PipelineStageFlags2::NONE,
+                vk::AccessFlags2::NONE,
+                vk::AccessFlags2::SHADER_READ
+                    | vk::AccessFlags2::TRANSFER_READ
+                    | vk::AccessFlags2::TRANSFER_WRITE,
+            );
+            if aspect.contains(vk::ImageAspectFlags::COLOR) {
+                src_stage |= vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT;
+                src_access |= vk::AccessFlags2::COLOR_ATTACHMENT_WRITE;
+                dst_access |= vk::AccessFlags2::SHADER_WRITE
+                    | vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                    | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE;
+            }
+            if aspect.intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL) {
+                src_stage |= vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS;
+                src_access |= vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE;
+                dst_access |= vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE;
+            }
+            if src_stage == vk::PipelineStageFlags2::NONE {
+                src_stage = vk::PipelineStageFlags2::ALL_GRAPHICS;
+                src_access = vk::AccessFlags2::MEMORY_WRITE;
+                dst_access = vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE;
+            }
             barriers[i] = vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(
-                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
-                        | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
-                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                .src_stage_mask(src_stage)
+                .src_access_mask(src_access)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::ALL_GRAPHICS
+                        | vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::COPY
+                        | vk::PipelineStageFlags2::CLEAR,
                 )
-                .src_access_mask(
-                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
-                        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                )
-                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+                .dst_access_mask(dst_access)
                 .old_layout(vk::ImageLayout::GENERAL)
                 .new_layout(vk::ImageLayout::GENERAL)
                 .image(image)
@@ -1979,12 +2031,30 @@ impl ComputeRunner {
         self.finished_below()
     }
 
+    /// Minimum gap between unsuccessful non-blocking fence reap polls in
+    /// [`Self::submissions_done_before`].
+    const REAP_POLL_INTERVAL_NS: u64 = 100_000;
+
+    fn reap_clock_ns() -> u64 {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_nanos() as u64
+    }
+
     /// Whether every async batch submitted before `mark`
     /// ([`Self::submission_mark`]) has finished on the GPU, without waiting.
     /// Batches submitted and waited for at once are finished when their
     /// call returns.
     pub fn submissions_done_before(&self, mark: u64) -> bool {
-        self.reap_completed_async_batches();
+        if self.finished_below() >= mark {
+            return true;
+        }
+        if !self.has_in_flight() {
+            return self.finished_below() >= mark;
+        }
+        self.reap_completed_async_batches_throttled();
         // Not by the list of batches: one another thread waits for has left
         // it and still runs.
         self.finished_below() >= mark
@@ -1995,7 +2065,55 @@ impl ComputeRunner {
     /// arena back waits for that arena's work only, where `flush_batch`
     /// emptied the whole queue (run G57: 14.5% of the replay thread waiting
     /// in `mesh_scratch` <- `flush_batch` <- `wait_in_flight`).
+    /// Waits for `b` to finish on the GPU (via timeline semaphore when
+    /// `b.fence` is null, else binary fence) and recycles/destroys `b.fence`
+    /// when non-null.
+    unsafe fn wait_and_recycle_batch_sync(&self, b: &AsyncBatch) -> Result<(), vk::Result> {
+        if b.fence == vk::Fence::null() {
+            if let Some((sem, _)) = &self.batch_timeline
+                && b.timeline_value != 0
+            {
+                return unsafe { self.wait_timeline_sliced(*sem, b.timeline_value) };
+            }
+            return Ok(());
+        }
+        let wait = unsafe { self.wait_fence_sliced(b.fence) };
+        if wait.is_ok() && unsafe { self.device.reset_fences(&[b.fence]) }.is_ok() {
+            self.idle_fences
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(b.fence);
+        } else {
+            unsafe { self.device.destroy_fence(b.fence, None) };
+        }
+        wait
+    }
+
     pub fn wait_submissions_before(&self, mark: u64) -> Result<(), GpuError> {
+        // Fast path: when timeline batching is active, wait once for the highest
+        // timeline value below `mark` instead of looping over N binary fences.
+        if let Some((sem, _)) = &self.batch_timeline {
+            let max_val = {
+                let q = self.async_batches.lock().unwrap_or_else(|e| e.into_inner());
+                let mut hi = 0u64;
+                for b in q.iter() {
+                    if b.submission_id >= mark {
+                        break;
+                    }
+                    if b.timeline_value != 0 {
+                        hi = hi.max(b.timeline_value);
+                    }
+                }
+                hi
+            };
+            if max_val != 0 {
+                let wait = unsafe { self.wait_timeline_sliced(*sem, max_val) };
+                if let Err(e) = wait {
+                    return Err(e.into());
+                }
+                self.reap_completed_async_batches();
+            }
+        }
         loop {
             let oldest = {
                 let mut q = self.async_batches.lock().unwrap_or_else(|e| e.into_inner());
@@ -2008,20 +2126,12 @@ impl ComputeRunner {
                 self.others_done_below(mark);
                 return Ok(());
             };
-            let wait = unsafe { self.wait_fence_sliced(b.fence) };
+            let wait = unsafe { self.wait_and_recycle_batch_sync(&b) };
             self.finish_in_flight_submission(b.submission_id);
             // Not before: until here it runs.
             self.async_in_flight_count
                 .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             ASYNC_IN_FLIGHT_ALL.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            if wait.is_ok() && unsafe { self.device.reset_fences(&[b.fence]) }.is_ok() {
-                self.idle_fences
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(b.fence);
-            } else {
-                unsafe { self.device.destroy_fence(b.fence, None) };
-            }
             self.release_pending(b.pending);
             wait?;
         }
@@ -2047,8 +2157,40 @@ impl ComputeRunner {
             != 0
     }
 
+    /// Non-blocking reap throttled so repeated negative `submissions_done_before`
+    /// checks do not hammer `vkGetFenceStatus`.
+    pub(crate) fn reap_completed_async_batches_throttled(&self) {
+        if !self.has_in_flight() {
+            return;
+        }
+        let now = Self::reap_clock_ns().max(1);
+        let last = self.reap_poll_ns.load(std::sync::atomic::Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < Self::REAP_POLL_INTERVAL_NS {
+            return;
+        }
+        if self.reap_completed_async_batches_inner() {
+            self.reap_poll_ns
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.reap_poll_ns
+                .store(now, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Non-blocking reap of any completed async batches from the front of the queue.
     pub(crate) fn reap_completed_async_batches(&self) {
+        if !self.has_in_flight() {
+            return;
+        }
+        self.reap_completed_async_batches_inner();
+    }
+
+    fn reap_completed_async_batches_inner(&self) -> bool {
+        let mut reaped = false;
+        let timeline_done = self
+            .batch_timeline
+            .as_ref()
+            .and_then(|(sem, _)| unsafe { self.device.get_semaphore_counter_value(*sem) }.ok());
         loop {
             // Looked at and taken under one lock: between two, another thread
             // took the finished batch, and this one the next, its command
@@ -2056,25 +2198,34 @@ impl ComputeRunner {
             let batch = {
                 let mut q = self.async_batches.lock().unwrap_or_else(|e| e.into_inner());
                 let done = q.front().is_some_and(|b| {
-                    unsafe { self.device.get_fence_status(b.fence) }.unwrap_or(false)
+                    if let Some(done_val) = timeline_done
+                        && b.timeline_value != 0
+                    {
+                        b.timeline_value <= done_val
+                    } else {
+                        unsafe { self.device.get_fence_status(b.fence) }.unwrap_or(false)
+                    }
                 });
                 if !done {
-                    return;
+                    return reaped;
                 }
                 q.pop_front()
             };
             if let Some(b) = batch {
+                reaped = true;
                 self.async_in_flight_count
                     .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                 ASYNC_IN_FLIGHT_ALL.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                 self.finish_in_flight_submission(b.submission_id);
-                if unsafe { self.device.reset_fences(&[b.fence]) }.is_ok() {
-                    self.idle_fences
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(b.fence);
-                } else {
-                    unsafe { self.device.destroy_fence(b.fence, None) };
+                if b.fence != vk::Fence::null() {
+                    if unsafe { self.device.reset_fences(&[b.fence]) }.is_ok() {
+                        self.idle_fences
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(b.fence);
+                    } else {
+                        unsafe { self.device.destroy_fence(b.fence, None) };
+                    }
                 }
                 self.release_pending(b.pending);
             }
@@ -2127,7 +2278,7 @@ impl ComputeRunner {
     /// execution. Caps in-flight batches at 16 to bound memory and stay under
     /// Windows WDDM 2-second TDR limits.
     pub fn flush_batch_async(&self) -> Result<(), GpuError> {
-        const MAX_IN_FLIGHT_BATCHES: usize = 16;
+        let max_in_flight = max_in_flight_batches();
         const SUBMIT_TRIES: u32 = 8;
         let out_of_memory = |r: Result<(), vk::Result>| {
             matches!(
@@ -2153,7 +2304,7 @@ impl ComputeRunner {
         while self
             .async_in_flight_count
             .load(std::sync::atomic::Ordering::Acquire)
-            >= MAX_IN_FLIGHT_BATCHES
+            >= max_in_flight
         {
             let oldest = {
                 let mut q = self.async_batches.lock().unwrap_or_else(|e| e.into_inner());
@@ -2162,20 +2313,12 @@ impl ComputeRunner {
             let Some(b) = oldest else {
                 break;
             };
-            let wait = unsafe { self.wait_fence_sliced(b.fence) };
+            let wait = unsafe { self.wait_and_recycle_batch_sync(&b) };
             self.finish_in_flight_submission(b.submission_id);
             // Not before: until here it runs.
             self.async_in_flight_count
                 .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             ASYNC_IN_FLIGHT_ALL.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            if wait.is_ok() && unsafe { self.device.reset_fences(&[b.fence]) }.is_ok() {
-                self.idle_fences
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(b.fence);
-            } else {
-                unsafe { self.device.destroy_fence(b.fence, None) };
-            }
             self.release_pending(b.pending);
             if let Err(e) = wait {
                 self.release_pending(pending);
@@ -2186,7 +2329,13 @@ impl ComputeRunner {
             self.release_pending(pending);
             return Err(vk::Result::ERROR_DEVICE_LOST.into());
         }
-        let fence = {
+        // When timeline batching is active, pass `vk::Fence::null()` to
+        // `vkQueueSubmit2` so we never race `vkResetFences` against a
+        // timeline semaphore becoming visible before the binary fence signals
+        // (`VUID-vkResetFences-pFences-01123`).
+        let fence = if self.batch_timeline.is_some() {
+            vk::Fence::null()
+        } else {
             let cached = self
                 .idle_fences
                 .lock()
@@ -2202,13 +2351,68 @@ impl ComputeRunner {
         };
         let submission_id = self.begin_submission(pending.cmds.len());
         note_sent(submission_id);
-        let submit = [vk::SubmitInfo::default().command_buffers(&pending.cmds)];
-        let send = || {
-            let _queue = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
-            crate::pipeline_refused::work::sent(
-                pending.cmds.iter().map(|&c| vk::Handle::as_raw(c)),
+        let mut cmd_infos_stack = [vk::CommandBufferSubmitInfo::default(); 8];
+        let mut cmd_infos_heap = Vec::new();
+        let cmd_infos: &[vk::CommandBufferSubmitInfo<'_>] = if pending.cmds.len() <= 8 {
+            for (dst, &cb) in cmd_infos_stack.iter_mut().zip(&pending.cmds) {
+                *dst = vk::CommandBufferSubmitInfo::default().command_buffer(cb);
+            }
+            &cmd_infos_stack[..pending.cmds.len()]
+        } else {
+            cmd_infos_heap.extend(
+                pending
+                    .cmds
+                    .iter()
+                    .map(|&cb| vk::CommandBufferSubmitInfo::default().command_buffer(cb)),
             );
-            unsafe { self.device.queue_submit(self.queue, &submit, fence) }
+            &cmd_infos_heap
+        };
+        let cmd_count = pending.cmds.len();
+        let mut pending_opt = Some(pending);
+        let mut send = || -> Result<(), vk::Result> {
+            let _queue = self.lock_queue();
+            let pending_ref = pending_opt.as_ref().expect("pending present before ok");
+            // Allocate the timeline value strictly inside `lock_queue()` and
+            // advance the counter + push `AsyncBatch` ONLY on `Ok(())`, so
+            // concurrent threads can never signal timeline values out of order
+            // (`VUID-vkQueueSubmit2-value-03877`) or leak unsignaled values.
+            let timeline_val = self.batch_timeline.as_ref().map(|(sem, counter)| {
+                (*sem, counter.load(std::sync::atomic::Ordering::Acquire) + 1)
+            });
+            let signal_infos = timeline_val.map(|(sem, val)| {
+                [vk::SemaphoreSubmitInfo::default()
+                    .semaphore(sem)
+                    .value(val)
+                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)]
+            });
+            let mut submit_info = vk::SubmitInfo2::default().command_buffer_infos(cmd_infos);
+            if let Some(ref sigs) = signal_infos {
+                submit_info = submit_info.signal_semaphore_infos(sigs);
+            }
+            let submit = [submit_info];
+            crate::pipeline_refused::work::sent(
+                pending_ref.cmds.iter().map(|&c| vk::Handle::as_raw(c)),
+            );
+            let r = unsafe { self.device.queue_submit2(self.queue, &submit, fence) };
+            if r.is_ok() {
+                if let (Some((_, counter)), Some((_, val))) = (&self.batch_timeline, timeline_val) {
+                    counter.store(val, std::sync::atomic::Ordering::Release);
+                }
+                let p = pending_opt.take().expect("pending present");
+                self.async_batches
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(AsyncBatch {
+                        fence,
+                        submission_id,
+                        timeline_value: timeline_val.map_or(0, |(_, v)| v),
+                        pending: p,
+                    });
+                self.async_in_flight_count
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                ASYNC_IN_FLIGHT_ALL.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+            r
         };
         let mut submitted = send();
         // Refused for want of memory, the batch and the queue are as they
@@ -2223,8 +2427,7 @@ impl ComputeRunner {
             static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
                 eprintln!(
-                    "[strata-gpu] submission of {} command buffers refused for want of memory (try {tries}): {}; live allocations {}",
-                    pending.cmds.len(),
+                    "[strata-gpu] submission of {cmd_count} command buffers refused for want of memory (try {tries}): {}; live allocations {}",
                     crate::compilemem::heap_budget_note(),
                     crate::memcount::live().0,
                 );
@@ -2248,22 +2451,15 @@ impl ComputeRunner {
                 self.log_device_fault();
             }
             self.finish_in_flight_submission(submission_id);
-            unsafe { self.device.destroy_fence(fence, None) };
-            self.release_pending(pending);
+            if fence != vk::Fence::null() {
+                unsafe { self.device.destroy_fence(fence, None) };
+            }
+            if let Some(p) = pending_opt {
+                self.release_pending(p);
+            }
             return Err(e.into());
         }
         note_submission();
-        self.async_batches
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back(AsyncBatch {
-                fence,
-                submission_id,
-                pending,
-            });
-        self.async_in_flight_count
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        ASYNC_IN_FLIGHT_ALL.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Ok(())
     }
 
@@ -2280,20 +2476,12 @@ impl ComputeRunner {
             let Some(b) = next else {
                 break;
             };
-            let wait = unsafe { self.wait_fence_sliced(b.fence) };
+            let wait = unsafe { self.wait_and_recycle_batch_sync(&b) };
             self.finish_in_flight_submission(b.submission_id);
             // Not before: until here it runs.
             self.async_in_flight_count
                 .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             ASYNC_IN_FLIGHT_ALL.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            if wait.is_ok() && unsafe { self.device.reset_fences(&[b.fence]) }.is_ok() {
-                self.idle_fences
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(b.fence);
-            } else {
-                unsafe { self.device.destroy_fence(b.fence, None) };
-            }
             self.release_pending(b.pending);
             if let Err(e) = wait {
                 first_err.get_or_insert_with(|| e.into());
@@ -2689,14 +2877,14 @@ mod tests {
 
     #[test]
     fn a_title_dispatch_waits_only_where_it_must() {
-        use super::{MOST_BESIDE, waits};
+        use super::{max_dispatches_beside, waits};
         // After the title's own, no wait; one asked for still goes in.
         assert!(!waits(true, false, true, Some(1)));
         assert!(waits(true, true, true, Some(1)));
         // After a copy or a draw, after Strata's own dispatch, at the bound.
         assert!(waits(false, false, true, Some(1)));
         assert!(waits(true, false, true, Some(0)));
-        assert!(waits(true, false, true, Some(MOST_BESIDE)));
+        assert!(waits(true, false, true, Some(max_dispatches_beside())));
         // Strata's own dispatch waits as before.
         assert!(waits(true, false, true, None));
     }
@@ -2775,6 +2963,64 @@ mod tests {
         let got = unsafe { out.as_slice::<u32>(n as usize) };
         assert_eq!(got[0], 9);
         assert!(got[1..].iter().all(|&v| v == 7));
+        drop(_batch);
+        runner.free_bda_buffer(out);
+    }
+
+    #[test]
+    fn submissions_done_before_fast_paths_when_idle_or_finished() {
+        let Ok(runner) = ComputeRunner::new() else {
+            eprintln!("no Vulkan device: skipped");
+            return;
+        };
+        let mark = runner.submission_mark();
+        assert!(!runner.has_in_flight());
+        assert!(runner.submissions_done_before(mark));
+        runner
+            .reap_poll_ns
+            .store(12345, std::sync::atomic::Ordering::Relaxed);
+        runner.reap_completed_async_batches_throttled();
+        assert_eq!(
+            runner
+                .reap_poll_ns
+                .load(std::sync::atomic::Ordering::Relaxed),
+            12345,
+            "throttled reap must skip without touching reap_poll_ns when idle"
+        );
+    }
+
+    #[test]
+    fn max_in_flight_batches_clamps_bounds() {
+        assert_eq!(max_in_flight_batches_from(None), 24);
+        assert_eq!(max_in_flight_batches_from(Some("1")), 4);
+        assert_eq!(max_in_flight_batches_from(Some("128")), 64);
+        assert_eq!(max_in_flight_batches_from(Some("32")), 32);
+        assert_eq!(max_in_flight_batches_from(Some("invalid")), 24);
+    }
+
+    #[test]
+    fn timeline_batch_reaps_without_error() {
+        let Ok(runner) = ComputeRunner::new() else {
+            eprintln!("no Vulkan device: skipped");
+            return;
+        };
+        let words = fill_words();
+        let out = runner.alloc_bda_buffer(1024).unwrap();
+        let mut pc = Vec::with_capacity(32);
+        pc.extend_from_slice(&out.bda.to_le_bytes());
+        pc.extend_from_slice(&0u64.to_le_bytes());
+        for v in [256u32, 1, 42, 0] {
+            pc.extend_from_slice(&v.to_le_bytes());
+        }
+        let _batch = runner.open_batch_always();
+        runner
+            .deferrable(|| runner.dispatch_spirv(&words, &pc, [4, 1, 1]))
+            .unwrap();
+        let mark = runner.submission_mark() + 1;
+        runner.flush_batch_async().unwrap();
+        runner.wait_submissions_before(mark).unwrap();
+        assert!(!runner.has_in_flight());
+        assert_eq!(unsafe { out.as_slice::<u32>(4) }, &[42, 42, 42, 42]);
         drop(_batch);
         runner.free_bda_buffer(out);
     }

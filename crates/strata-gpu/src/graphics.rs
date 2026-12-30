@@ -387,13 +387,45 @@ impl GraphicsPsoState {
     }
 
     fn state_hash(&self) -> u64 {
+        self.state_hash_with(self.depth_format, false, self.no_requests)
+    }
+
+    /// Computes the exact same hash as `state_for_depth(self, depth_override)`
+    /// with `no_requests` applied, without cloning `GraphicsPsoState` or its
+    /// `blend_attachments` `Vec`.
+    fn state_hash_with(
+        &self,
+        depth_override: Option<vk::Format>,
+        apply_depth_override: bool,
+        no_requests: bool,
+    ) -> u64 {
+        let (depth_format, depth_test_enable, depth_write_enable, stencil_test_enable) =
+            if apply_depth_override {
+                if depth_override.is_none() {
+                    (None, false, false, false)
+                } else {
+                    (
+                        depth_override,
+                        self.depth_test_enable,
+                        self.depth_write_enable,
+                        self.stencil_test_enable,
+                    )
+                }
+            } else {
+                (
+                    self.depth_format,
+                    self.depth_test_enable,
+                    self.depth_write_enable,
+                    self.stencil_test_enable,
+                )
+            };
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         let mix = |h: &mut u64, v: u64| {
             *h ^= v;
             *h = h.wrapping_mul(0x100_0000_01b3);
         };
         mix(&mut h, self.topology.as_raw() as u64);
-        if self.no_requests {
+        if no_requests {
             mix(&mut h, u64::from(strata_shader::spirv::SPEC_ID_REQUESTS));
         }
         mix(&mut h, self.polygon_mode.as_raw() as u64);
@@ -404,13 +436,13 @@ impl GraphicsPsoState {
             mix(&mut h, u64::from(self.depth_bias_constant.to_bits()));
             mix(&mut h, u64::from(self.depth_bias_slope.to_bits()));
         }
-        mix(&mut h, u64::from(self.depth_test_enable));
-        if self.depth_test_enable {
-            mix(&mut h, u64::from(self.depth_write_enable));
+        mix(&mut h, u64::from(depth_test_enable));
+        if depth_test_enable {
+            mix(&mut h, u64::from(depth_write_enable));
             mix(&mut h, self.depth_compare_op.as_raw() as u64);
         }
-        mix(&mut h, u64::from(self.stencil_test_enable));
-        if self.stencil_test_enable {
+        mix(&mut h, u64::from(stencil_test_enable));
+        if stencil_test_enable {
             for st in [&self.stencil_front, &self.stencil_back] {
                 mix(&mut h, st.fail_op.as_raw() as u64);
                 mix(&mut h, st.pass_op.as_raw() as u64);
@@ -425,10 +457,7 @@ impl GraphicsPsoState {
         mix(&mut h, u64::from(self.depth_bounds_test_enable));
         mix(&mut h, u64::from(self.patch_control_points));
         mix(&mut h, u64::from(self.viewport_scissor_count(true)));
-        mix(
-            &mut h,
-            self.depth_format.map_or(0, |f| f.as_raw() as u64 + 1),
-        );
+        mix(&mut h, depth_format.map_or(0, |f| f.as_raw() as u64 + 1));
         // Collapse identical blend_attachments so redundant independent_blend
         // descriptors canonicalize to the same PSO hash.
         let all_identical = self.blend_attachments.len() > 1
@@ -1452,8 +1481,16 @@ impl ComputeRunner {
                 .collect::<Vec<_>>();
             &formats_heap
         };
-        let state = &*state_for_depth(state, depth_target.map(|d| d.format));
-        let Some(pipeline) = self.gfx_pipeline_or_build(stages, formats, state)? else {
+        let depth_fmt = depth_target.map(|d| d.format);
+        let pipeline = if let Some(p) =
+            self.pipeline_without_requests_with(stages, formats, state, depth_fmt)
+        {
+            p
+        } else if let Some(p) =
+            self.gfx_pipeline_or_build_with(stages, formats, state, depth_fmt, false)?
+        {
+            p
+        } else {
             // Still being built: this draw is left out (as DXVK's async
             // pipelines do) rather than holding the title's frame.
             if let Some(q) = query {
@@ -1468,9 +1505,6 @@ impl ComputeRunner {
             }
             return Ok(());
         };
-        let pipeline = self
-            .pipeline_without_requests(stages, formats, state)
-            .unwrap_or(pipeline);
         let n = DRAWS_RECORDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n.is_power_of_two() && n >= 1024 {
             eprintln!(
@@ -1639,15 +1673,15 @@ impl ComputeRunner {
                     .any(|att| image_owns_view(att, v))
             };
             let self_sample = images
-                .textures
+                .tex_slots
                 .iter()
-                .flatten()
-                .any(|(v, _, _)| matches_attachment(*v))
+                .filter_map(|&s| images.textures.get(s as usize).copied().flatten())
+                .any(|(v, _, _)| matches_attachment(v))
                 || images
-                    .storage
+                    .stor_slots
                     .iter()
-                    .flatten()
-                    .any(|(v, _)| matches_attachment(*v));
+                    .filter_map(|&s| images.storage.get(s as usize).copied().flatten())
+                    .any(|(v, _)| matches_attachment(v));
             let force_new_pass = self_sample;
             let _pool = self.cmd_pool_lock.lock().unwrap_or_else(|e| e.into_inner());
             let rec = unsafe {
@@ -2723,6 +2757,32 @@ mod state_identity_tests {
     }
 
     #[test]
+    fn state_hash_with_matches_state_for_depth_and_no_requests() {
+        let mut base = GraphicsPsoState::default();
+        base.depth_test_enable = true;
+        base.depth_write_enable = true;
+        base.stencil_test_enable = true;
+        base.depth_format = Some(vk::Format::D32_SFLOAT);
+        base.blend_attachments
+            .push(vk::PipelineColorBlendAttachmentState::default());
+        for depth in [
+            None,
+            Some(vk::Format::D32_SFLOAT),
+            Some(vk::Format::D32_SFLOAT_S8_UINT),
+        ] {
+            for no_req in [false, true] {
+                let mut expected = state_for_depth(&base, depth).into_owned();
+                expected.no_requests = no_req;
+                assert_eq!(
+                    base.state_hash_with(depth, true, no_req),
+                    expected.state_hash(),
+                    "mismatch for depth={depth:?} no_req={no_req}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn dynamic_state_cache_deduplicates_and_resets() {
         let mut cache = DynamicStateCache::default();
         let vp = vk::Viewport {
@@ -3159,20 +3219,30 @@ impl ComputeRunner {
     /// descriptors out, so that what is hidden is not shaded, once it is
     /// built: three draws of four of those that write depth. (With depth
     /// writes off the driver tests early whatever the shader writes.)
-    fn pipeline_without_requests(
+    fn pipeline_without_requests_with(
         &self,
         stages: GraphicsStages<'_>,
         formats: &[vk::Format],
         state: &GraphicsPsoState,
+        depth_override: Option<vk::Format>,
     ) -> Option<vk::Pipeline> {
         /// Draws of a pixel shader before it gets a second pipeline.
         const FIRST: u32 = 16;
-        if !(state.depth_test_enable && state.depth_write_enable) || !crate::batch::in_title_work()
+        if depth_override.is_none()
+            || !(state.depth_test_enable && state.depth_write_enable)
+            || !crate::batch::in_title_work()
         {
             return None;
         }
         let (GraphicsStages::Classic { ps, .. } | GraphicsStages::Mesh { ps, .. }) = stages;
         let hash = ps_hash(ps);
+        thread_local! {
+            static NO_REQ_SHADERS: std::cell::RefCell<strata_shader::fast_hash::HashSet<u64>> =
+                std::cell::RefCell::new(strata_shader::fast_hash::HashSet::default());
+        }
+        if NO_REQ_SHADERS.with_borrow(|s| s.contains(&hash)) {
+            return None;
+        }
         let n = {
             let mut asking = self
                 .asking_shaders
@@ -3181,31 +3251,134 @@ impl ComputeRunner {
             let n = asking.entry(hash).or_insert_with(|| {
                 crate::bma::has_spec_id(ps, strata_shader::spirv::SPEC_ID_REQUESTS).then_some(0)
             });
-            let n = n.as_mut()?;
+            let Some(n) = n.as_mut() else {
+                NO_REQ_SHADERS.with_borrow_mut(|s| {
+                    if s.len() < 4096 {
+                        s.insert(hash);
+                    }
+                });
+                return None;
+            };
             *n = n.wrapping_add(1);
             *n
         };
         if n < FIRST || asks(n) {
             return None;
         }
-        let state = GraphicsPsoState {
-            no_requests: true,
-            ..state.clone()
-        };
-        self.gfx_pipeline_or_build(stages, formats, &state).ok()?
+        self.gfx_pipeline_or_build_with(stages, formats, state, depth_override, true)
+            .ok()?
     }
 
+    #[cfg(test)]
     fn gfx_pipeline_or_build(
         &self,
         stages: GraphicsStages<'_>,
         formats: &[vk::Format],
         state: &GraphicsPsoState,
     ) -> Result<Option<vk::Pipeline>, GpuError> {
+        self.gfx_pipeline_or_build_with(
+            stages,
+            formats,
+            state,
+            state.depth_format,
+            state.no_requests,
+        )
+    }
+
+    fn gfx_pipeline_or_build_with(
+        &self,
+        stages: GraphicsStages<'_>,
+        formats: &[vk::Format],
+        state: &GraphicsPsoState,
+        depth_override: Option<vk::Format>,
+        no_requests: bool,
+    ) -> Result<Option<vk::Pipeline>, GpuError> {
         if !async_pipelines() || !crate::batch::in_title_work() {
-            return self
-                .gfx_pipeline_for_stages(stages, formats, state)
-                .map(Some);
+            let mut s = state_for_depth(state, depth_override);
+            if no_requests && !s.no_requests {
+                s.to_mut().no_requests = true;
+            }
+            return self.gfx_pipeline_for_stages(stages, formats, &s).map(Some);
         }
+        // Thread-local L1 cache for the common case (<=8 color targets, no extra
+        // HS/DS/GS/Task stages) — avoids `state_for_depth`/`no_requests` clones,
+        // `Vec<i32>` allocation in `gfx_key`, and `self.gfx_pipelines` Mutex lock.
+        let fast_l1 = if formats.len() <= 8 {
+            let (ph0, ph1) = PREHASHED_STAGES.with(std::cell::Cell::get);
+            match stages {
+                GraphicsStages::Classic {
+                    vs,
+                    hs: None,
+                    ds: None,
+                    gs: None,
+                    ps,
+                } => Some((
+                    if ph0 != 0 { ph0 } else { spirv_hash(vs) },
+                    if ph1 != 0 { ph1 } else { spirv_hash(ps) },
+                    false,
+                )),
+                GraphicsStages::Mesh {
+                    task: None,
+                    mesh,
+                    ps,
+                } => Some((
+                    if ph0 != 0 { ph0 } else { spirv_hash(mesh) },
+                    if ph1 != 0 { ph1 } else { spirv_hash(ps) },
+                    true,
+                )),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct GfxL1Key {
+            runner_id: u64,
+            h0: u64,
+            h1: u64,
+            state_hash: u64,
+            fmts: [i32; 8],
+            fmt_len: u8,
+            is_mesh: bool,
+        }
+        thread_local! {
+            static GFX_L1: std::cell::RefCell<[(Option<GfxL1Key>, vk::Pipeline); 512]> =
+                const { std::cell::RefCell::new([(None, vk::Pipeline::null()); 512]) };
+        }
+        let eff_no_req = no_requests || state.no_requests;
+        let fast_slot = fast_l1.map(|(h0, h1, is_mesh)| {
+            let mut fmts = [0i32; 8];
+            for (dst, f) in fmts.iter_mut().zip(formats) {
+                *dst = f.as_raw();
+            }
+            let sh = state.state_hash_with(depth_override, true, eff_no_req);
+            let k = GfxL1Key {
+                runner_id: self.runner_id,
+                h0,
+                h1,
+                state_hash: sh,
+                fmts,
+                fmt_len: formats.len() as u8,
+                is_mesh,
+            };
+            let idx = ((h0 ^ h1.rotate_left(17) ^ sh.rotate_left(31) ^ (formats.len() as u64))
+                as usize)
+                & 511;
+            (k, idx)
+        });
+        if let Some((k, idx)) = fast_slot
+            && let Some(p) = GFX_L1.with_borrow(|c| {
+                let (ck, cp) = c[idx];
+                (ck == Some(k) && cp != vk::Pipeline::null()).then_some(cp)
+            })
+        {
+            return Ok(Some(p));
+        }
+        let mut s = state_for_depth(state, depth_override);
+        if no_requests && !s.no_requests {
+            s.to_mut().no_requests = true;
+        }
+        let state = &*s;
         let key = Self::gfx_key(stages, formats, state);
         let ready = |r: &Self| {
             r.gfx_pipelines
@@ -3215,6 +3388,9 @@ impl ComputeRunner {
                 .map(|&(_, p)| p)
         };
         if let Some(p) = ready(self) {
+            if let Some((k, idx)) = fast_slot {
+                GFX_L1.with_borrow_mut(|c| c[idx] = (Some(k), p));
+            }
             return Ok(Some(p));
         }
         if self.gfx_async.is_failed(&key) {
@@ -3250,7 +3426,7 @@ impl ComputeRunner {
             let state_owned = state.clone();
             let me = self as *const Self as usize;
             let key2 = key.clone();
-            let is_amd_windows = cfg!(windows) && self.vendor_id == 0x1002;
+            let is_amd_windows = crate::pso_async::cap_windows_pipeline_workers(self.vendor_id);
             let spawned = gfx_pso_pool_send(
                 is_amd_windows,
                 Box::new(move || {

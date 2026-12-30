@@ -235,6 +235,303 @@ pub struct ImageSpec {
     pub components: vk::ComponentMapping,
 }
 
+/// Normalized key for recycling same-description [`GpuImage`]s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ImageSpareKey {
+    pub format: vk::Format,
+    pub width: u32,
+    pub height: u32,
+    pub shape: ImageShape,
+    pub mips: u32,
+    pub storage: bool,
+    pub components: [u32; 4],
+}
+
+impl ImageSpareKey {
+    pub(crate) fn from_spec(spec: &ImageSpec) -> Self {
+        let shape = match spec.shape {
+            ImageShape::D2 { layers } => ImageShape::D2 {
+                layers: layers.max(1),
+            },
+            ImageShape::D3 { depth } => ImageShape::D3 {
+                depth: depth.max(1),
+            },
+            ImageShape::Cube { cubes } => ImageShape::Cube {
+                cubes: cubes.max(1),
+            },
+        };
+        let max_mips = 32
+            - spec
+                .width
+                .max(spec.height)
+                .max(shape.depth())
+                .leading_zeros();
+        let mips = spec.mips.clamp(1, max_mips.max(1));
+        let c = if spec.storage {
+            vk::ComponentMapping::default()
+        } else {
+            spec.components
+        };
+        Self {
+            format: spec.format,
+            width: spec.width,
+            height: spec.height,
+            shape,
+            mips,
+            storage: spec.storage,
+            components: [
+                c.r.as_raw() as u32,
+                c.g.as_raw() as u32,
+                c.b.as_raw() as u32,
+                c.a.as_raw() as u32,
+            ],
+        }
+    }
+
+    pub(crate) fn from_image(img: &GpuImage) -> Self {
+        let shape = match img.shape {
+            ImageShape::D2 { layers } => ImageShape::D2 {
+                layers: layers.max(1),
+            },
+            ImageShape::D3 { depth } => ImageShape::D3 {
+                depth: depth.max(1),
+            },
+            ImageShape::Cube { cubes } => ImageShape::Cube {
+                cubes: cubes.max(1),
+            },
+        };
+        let c = img.components;
+        Self {
+            format: img.format,
+            width: img.width,
+            height: img.height,
+            shape,
+            mips: img.mips,
+            storage: img.storage,
+            components: [
+                c.r.as_raw() as u32,
+                c.g.as_raw() as u32,
+                c.b.as_raw() as u32,
+                c.a.as_raw() as u32,
+            ],
+        }
+    }
+}
+
+/// Conservative byte estimate for image-spare LRU accounting.
+pub(crate) fn estimate_image_bytes(
+    format: vk::Format,
+    width: u32,
+    height: u32,
+    shape: ImageShape,
+    mips: u32,
+) -> u64 {
+    let elem = element_bytes(format).max(1) as u64;
+    let compressed = crate::texture::is_block_compressed(format);
+    let layers = shape.layers() as u64;
+    let mut total = 0u64;
+    for level in 0..mips.max(1) {
+        let w = (width >> level.min(31)).max(1) as u64;
+        let h = (height >> level.min(31)).max(1) as u64;
+        let d = (shape.depth() >> level.min(31)).max(1) as u64;
+        let (bx, by) = if compressed {
+            (w.div_ceil(4), h.div_ceil(4))
+        } else {
+            (w, h)
+        };
+        let level_bytes = bx
+            .saturating_mul(by)
+            .saturating_mul(d)
+            .saturating_mul(layers)
+            .saturating_mul(elem);
+        total = total.saturating_add(level_bytes);
+    }
+    total.max(4096)
+}
+
+pub(crate) const DEFAULT_IMAGE_SPARES_MB: u64 = 128;
+pub(crate) const DEFAULT_IMAGE_SPARES_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const DEFAULT_IMAGE_SPARES_MAX_ENTRIES: usize = 256;
+
+pub(crate) fn image_spares_cap_bytes() -> u64 {
+    image_spares_cap_bytes_from(|k| crate::envx::var(k).ok())
+}
+
+pub(crate) fn image_spares_cap_bytes_from<F: Fn(&str) -> Option<String>>(get: F) -> u64 {
+    let mb = match get("STRATA_IMAGE_SPARES_MB") {
+        Some(v) => v.trim().parse::<u64>().unwrap_or(DEFAULT_IMAGE_SPARES_MB),
+        None => DEFAULT_IMAGE_SPARES_MB,
+    };
+    mb.saturating_mul(1024 * 1024)
+}
+
+struct SpareEntry<T> {
+    item: T,
+    bytes: u64,
+    returned_at: std::time::Instant,
+    seq: u64,
+}
+
+/// Bounded LRU + TTL pool of idle resources keyed by [`ImageSpareKey`].
+pub(crate) struct Spares<T> {
+    cap_bytes: u64,
+    ttl: std::time::Duration,
+    max_entries: usize,
+    used_bytes: u64,
+    count: usize,
+    next_seq: u64,
+    buckets: std::collections::HashMap<ImageSpareKey, std::collections::VecDeque<SpareEntry<T>>>,
+}
+
+pub(crate) type ImageSpares = Spares<GpuImage>;
+
+impl<T> Default for Spares<T> {
+    fn default() -> Self {
+        Self::new(
+            image_spares_cap_bytes(),
+            DEFAULT_IMAGE_SPARES_TTL,
+            DEFAULT_IMAGE_SPARES_MAX_ENTRIES,
+        )
+    }
+}
+
+impl<T> Spares<T> {
+    pub(crate) fn new(cap_bytes: u64, ttl: std::time::Duration, max_entries: usize) -> Self {
+        Self {
+            cap_bytes,
+            ttl,
+            max_entries,
+            used_bytes: 0,
+            count: 0,
+            next_seq: 0,
+            buckets: std::collections::HashMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn used_bytes(&self) -> u64 {
+        self.used_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.count
+    }
+
+    pub(crate) fn drain_expired(&mut self, now: std::time::Instant) -> Vec<T> {
+        let mut evicted = Vec::new();
+        let ttl = self.ttl;
+        self.buckets.retain(|_, q| {
+            while let Some(front) = q.front() {
+                if now.saturating_duration_since(front.returned_at) >= ttl {
+                    if let Some(e) = q.pop_front() {
+                        self.used_bytes = self.used_bytes.saturating_sub(e.bytes);
+                        self.count = self.count.saturating_sub(1);
+                        evicted.push(e.item);
+                    }
+                } else {
+                    break;
+                }
+            }
+            !q.is_empty()
+        });
+        evicted
+    }
+
+    pub(crate) fn drain_all(&mut self) -> Vec<T> {
+        let mut out = Vec::with_capacity(self.count);
+        for (_, mut q) in self.buckets.drain() {
+            while let Some(e) = q.pop_front() {
+                out.push(e.item);
+            }
+        }
+        self.used_bytes = 0;
+        self.count = 0;
+        out
+    }
+
+    pub(crate) fn take(
+        &mut self,
+        key: &ImageSpareKey,
+        now: std::time::Instant,
+    ) -> (Option<T>, Vec<T>) {
+        let mut expired = Vec::new();
+        let mut found = None;
+        let ttl = self.ttl;
+        let mut remove_bucket = false;
+        if let Some(q) = self.buckets.get_mut(key) {
+            while let Some(front) = q.front() {
+                if now.saturating_duration_since(front.returned_at) >= ttl {
+                    if let Some(e) = q.pop_front() {
+                        self.used_bytes = self.used_bytes.saturating_sub(e.bytes);
+                        self.count = self.count.saturating_sub(1);
+                        expired.push(e.item);
+                    }
+                } else {
+                    break;
+                }
+            }
+            if let Some(e) = q.pop_back() {
+                self.used_bytes = self.used_bytes.saturating_sub(e.bytes);
+                self.count = self.count.saturating_sub(1);
+                found = Some(e.item);
+            }
+            remove_bucket = q.is_empty();
+        }
+        if remove_bucket {
+            self.buckets.remove(key);
+        }
+        (found, expired)
+    }
+
+    pub(crate) fn put(
+        &mut self,
+        key: ImageSpareKey,
+        item: T,
+        bytes: u64,
+        now: std::time::Instant,
+    ) -> Vec<T> {
+        if self.cap_bytes == 0 || self.max_entries == 0 || bytes > self.cap_bytes {
+            return vec![item];
+        }
+        let mut evicted = self.drain_expired(now);
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        self.buckets.entry(key).or_default().push_back(SpareEntry {
+            item,
+            bytes,
+            returned_at: now,
+            seq,
+        });
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        self.count = self.count.saturating_add(1);
+        while self.used_bytes > self.cap_bytes || self.count > self.max_entries {
+            let oldest_key = self
+                .buckets
+                .iter()
+                .filter_map(|(k, q)| q.front().map(|e| (*k, e.seq)))
+                .min_by_key(|&(_, s)| s)
+                .map(|(k, _)| k);
+            let Some(k) = oldest_key else {
+                break;
+            };
+            let mut empty = false;
+            if let Some(q) = self.buckets.get_mut(&k) {
+                if let Some(e) = q.pop_front() {
+                    self.used_bytes = self.used_bytes.saturating_sub(e.bytes);
+                    self.count = self.count.saturating_sub(1);
+                    evicted.push(e.item);
+                }
+                empty = q.is_empty();
+            }
+            if empty {
+                self.buckets.remove(&k);
+            }
+        }
+        evicted
+    }
+}
+
 /// A device-local image and views of it for every class it can be read as.
 pub struct GpuImage {
     pub image: vk::Image,
@@ -377,6 +674,10 @@ pub fn level_extent(width: u32, height: u32, m: u32) -> (u32, u32) {
 pub struct ImageBindings {
     pub textures: Vec<Option<(vk::ImageView, Option<vk::Sampler>, ImageDim)>>,
     pub storage: Vec<Option<(vk::ImageView, ImageDim)>>,
+    /// Sorted, deduplicated indices of populated `Some` slots in `textures`.
+    pub(crate) tex_slots: Vec<u16>,
+    /// Sorted, deduplicated indices of populated `Some` slots in `storage`.
+    pub(crate) stor_slots: Vec<u16>,
     /// The looked-up table the shaders use ([`crate::texture::LookupRef`]).
     pub lookup: Option<crate::texture::LookupRef>,
 }
@@ -408,6 +709,15 @@ impl ImageBindings {
         if self.textures.len() <= i {
             self.textures.resize(i + 1, None);
         }
+        if self.textures[i].is_none()
+            && let Ok(s) = u16::try_from(slot)
+        {
+            if self.tex_slots.last().is_none_or(|&last| last < s) {
+                self.tex_slots.push(s);
+            } else if let Err(pos) = self.tex_slots.binary_search(&s) {
+                self.tex_slots.insert(pos, s);
+            }
+        }
         self.textures[i] = Some((view, sampler, dim));
     }
 
@@ -421,6 +731,15 @@ impl ImageBindings {
         let i = slot as usize;
         if self.storage.len() <= i {
             self.storage.resize(i + 1, None);
+        }
+        if self.storage[i].is_none()
+            && let Ok(s) = u16::try_from(slot)
+        {
+            if self.stor_slots.last().is_none_or(|&last| last < s) {
+                self.stor_slots.push(s);
+            } else if let Err(pos) = self.stor_slots.binary_search(&s) {
+                self.stor_slots.insert(pos, s);
+            }
         }
         self.storage[i] = Some((view, dim.for_storage()));
     }
@@ -560,7 +879,7 @@ pub fn aspect_of(format: vk::Format) -> vk::ImageAspectFlags {
 }
 
 /// The aspect sampled / copied as texel data (depth for depth/stencil).
-fn data_aspect(format: vk::Format) -> vk::ImageAspectFlags {
+pub(crate) fn data_aspect(format: vk::Format) -> vk::ImageAspectFlags {
     let a = aspect_of(format);
     if a.contains(vk::ImageAspectFlags::DEPTH) {
         vk::ImageAspectFlags::DEPTH
@@ -617,6 +936,20 @@ impl ComputeRunner {
     /// the views every class it can be bound as needs.
     pub fn create_image(&self, spec: &ImageSpec) -> Result<GpuImage, GpuError> {
         let _gpu_label = crate::gpu_times::label_named("create_image");
+        if spec.width > 0 && spec.height > 0 && !self.is_device_lost() {
+            let key = ImageSpareKey::from_spec(spec);
+            let (reused, expired) = self
+                .image_spares
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(&key, std::time::Instant::now());
+            for img in expired {
+                self.destroy_image_raw(img);
+            }
+            if let Some(img) = reused {
+                return Ok(img);
+            }
+        }
         let format = spec.format;
         let aspect = aspect_of(format);
         let is_depth = aspect.contains(vk::ImageAspectFlags::DEPTH)
@@ -1205,6 +1538,45 @@ impl ComputeRunner {
         result
     }
 
+    /// Copies multiple rectangles from `src` into `img` under a single
+    /// pipeline barrier and layout transition pair.
+    pub(crate) fn copy_buffer_to_parts(
+        &self,
+        img: &GpuImage,
+        src: vk::Buffer,
+        regions: &[vk::BufferImageCopy],
+    ) -> Result<(), GpuError> {
+        if regions.is_empty() {
+            return Ok(());
+        }
+        let _gpu_label = crate::gpu_times::label_named("title copies, into images");
+        self.one_shot(|dev, cmd| {
+            let written = [vk::MemoryBarrier2::default()
+                .src_stage_mask(
+                    vk::PipelineStageFlags2::COMPUTE_SHADER
+                        | vk::PipelineStageFlags2::TRANSFER
+                        | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                )
+                .src_access_mask(
+                    vk::AccessFlags2::SHADER_WRITE
+                        | vk::AccessFlags2::TRANSFER_WRITE
+                        | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
+                        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                )
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+            // SAFETY: recording into the batch's command buffer.
+            unsafe {
+                dev.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().memory_barriers(&written),
+                );
+            }
+            record_image_upload_from(dev, cmd, img, src, regions, vk::ImageLayout::GENERAL);
+        })
+    }
+
     /// Replaces a part of a colour image of one layer with what `src` holds
     /// when the commands before this one are done, in rows of `row_texels`.
     pub(crate) fn copy_buffer_to_part(
@@ -1215,7 +1587,6 @@ impl ComputeRunner {
         offset: u64,
         row_texels: u32,
     ) -> Result<(), GpuError> {
-        let _gpu_label = crate::gpu_times::label_named("title copies, into images");
         let region = [vk::BufferImageCopy::default()
             .buffer_offset(offset)
             .buffer_row_length(row_texels)
@@ -1235,21 +1606,7 @@ impl ComputeRunner {
                 height: part.size[1],
                 depth: 1,
             })];
-        self.one_shot(|dev, cmd| {
-            let written = [vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
-                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
-            // SAFETY: recording into the batch's command buffer.
-            unsafe {
-                dev.cmd_pipeline_barrier2(
-                    cmd,
-                    &vk::DependencyInfo::default().memory_barriers(&written),
-                );
-            }
-            record_image_upload_from(dev, cmd, img, src, &region, vk::ImageLayout::GENERAL);
-        })
+        self.copy_buffer_to_parts(img, src, &region)
     }
 
     /// Replaces the image's contents with `tight`: for each level from 0,
@@ -1485,7 +1842,8 @@ impl ComputeRunner {
         let _gpu_label = crate::gpu_times::label_named("upload_image_detiled_gpu");
         validate_detile_jobs(jobs, src.len(), tight_len)?;
         validate_detile_dispatch_limits(jobs, self.max_workgroup_count)?;
-        let pipeline = self.pipeline_for_now(&detile_words(), None)?;
+        let (hash, words) = detile_spv();
+        let pipeline = self.pipeline_for_now_hashed(hash, words)?;
         let regions = copy_regions(img, tight_len, block);
         // The kept pair when not deferred and no other upload holds it: grown to fit, reused.
         if !crate::batch::in_title_work()
@@ -1613,14 +1971,13 @@ impl ComputeRunner {
             ));
         }
         let mirror_bda = mirror.bda;
-        let detile = self.pipeline_for_now(&detile_words(), None)?;
+        let (dhash, dwords) = detile_spv();
+        let detile = self.pipeline_for_now_hashed(dhash, dwords)?;
         let scatter = if entries.is_empty() {
             None
         } else {
-            Some(self.pipeline_for_now(
-                &crate::passes::spirv_words(strata_runtime_shaders::SCATTER_UPLOAD_SPV),
-                None,
-            )?)
+            let (shash, swords) = scatter_upload_spv();
+            Some(self.pipeline_for_now_hashed(shash, swords)?)
         };
         let regions = copy_regions(img, tight_len, block);
         let mut ent = self.alloc_bda_buffer((entries.len() * 8).max(16) as u64)?;
@@ -1711,11 +2068,10 @@ impl ComputeRunner {
         for o in owed {
             owed_regions.push(check(o)?);
         }
-        let detile = self.pipeline_for_now(&detile_words(), None)?;
-        let table = self.pipeline_for_now(
-            &crate::passes::spirv_words(strata_runtime_shaders::TABLE_RETILE_SPV),
-            None,
-        )?;
+        let (dhash, dwords) = detile_spv();
+        let detile = self.pipeline_for_now_hashed(dhash, dwords)?;
+        let (thash, twords) = table_retile_spv();
+        let table = self.pipeline_for_now_hashed(thash, twords)?;
         let mut bufs = Vec::with_capacity(owed.len() + 1);
         for o in owed.iter().chain(cont.as_ref()) {
             match self.alloc_vram_bda_buffer(o.tight.max(16) as u64, &[]) {
@@ -2144,11 +2500,10 @@ impl ComputeRunner {
         if regions.len() as u32 != img.mips {
             return Err(GpuError::Unsupported("copy_owed_range: levels not covered"));
         }
-        let detile = self.pipeline_for_now(&detile_words(), None)?;
-        let table = self.pipeline_for_now(
-            &crate::passes::spirv_words(strata_runtime_shaders::TABLE_RETILE_SPV),
-            None,
-        )?;
+        let (dhash, dwords) = detile_spv();
+        let detile = self.pipeline_for_now_hashed(dhash, dwords)?;
+        let (thash, twords) = table_retile_spv();
+        let table = self.pipeline_for_now_hashed(thash, twords)?;
         let a = self.alloc_vram_bda_buffer(tight.max(16) as u64, &[])?;
         let b = match self.alloc_vram_bda_buffer(foot.max(16) as u64, &[]) {
             Ok(b) => b,
@@ -2261,7 +2616,8 @@ impl ComputeRunner {
         let _gpu_label = crate::gpu_times::label_named("upload_image_detiled_gpu_async");
         validate_detile_jobs(jobs, src.len(), tight_len)?;
         validate_detile_dispatch_limits(jobs, self.max_workgroup_count)?;
-        let pipeline = self.pipeline_for_now(&detile_words(), None)?;
+        let (hash, words) = detile_spv();
+        let pipeline = self.pipeline_for_now_hashed(hash, words)?;
         let regions = copy_regions(img, tight_len, block);
         let staging = self.detile_staging(src)?;
         let tight = match self.alloc_vram_bda_buffer(tight_len.max(16) as u64, &[]) {
@@ -2324,7 +2680,7 @@ impl ComputeRunner {
                 let cmds = [cmd];
                 let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
                 let res = {
-                    let _queue = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let _queue = self.lock_queue();
                     self.device.queue_submit(self.queue, &submit, fence)
                 };
                 if let Err(e) = res {
@@ -3000,7 +3356,8 @@ impl ComputeRunner {
         }
     }
 
-    /// Destroys an image no recorded or running work uses.
+    /// Destroys an image no recorded or running work uses, recycling it into
+    /// [`ComputeRunner::image_spares`] when eligible.
     pub(crate) fn destroy_image_now(&self, mut img: GpuImage) {
         // Its other-encoding and swizzled views go first (the image and
         // memory are this one's).
@@ -3028,6 +3385,56 @@ impl ComputeRunner {
             .map(|v| ash::vk::Handle::as_raw(v))
             .collect::<Vec<_>>();
         self.forget_descriptors(&views);
+        let recyclable = !self.is_device_lost()
+            && img.block_views.iter().all(Option::is_none)
+            && img.atomic_views.iter().all(Option::is_none);
+        if recyclable {
+            let key = ImageSpareKey::from_image(&img);
+            let bytes =
+                estimate_image_bytes(img.format, img.width, img.height, img.shape, img.mips);
+            let evicted = self
+                .image_spares
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put(key, img, bytes, std::time::Instant::now());
+            for old in evicted {
+                self.destroy_image_raw(old);
+            }
+            return;
+        }
+        self.destroy_image_raw_after_forget(img);
+    }
+
+    /// Unconditionally destroys an image and all its views/memory without recycling.
+    pub(crate) fn destroy_image_raw(&self, mut img: GpuImage) {
+        for twin in [img.twin.take(), img.swizzled.take()].into_iter().flatten() {
+            let views = std::iter::once(twin.view)
+                .chain(twin.alt_views.iter().copied().flatten())
+                .collect::<Vec<_>>();
+            self.forget_descriptors(
+                &views
+                    .iter()
+                    .map(|&v| ash::vk::Handle::as_raw(v))
+                    .collect::<Vec<_>>(),
+            );
+            for v in views {
+                // SAFETY: no submission uses it (as for the image below).
+                unsafe { self.device.destroy_image_view(v, None) };
+            }
+        }
+        let views = [Some(img.view), img.depth_stencil_attachment_view]
+            .into_iter()
+            .chain(img.alt_views.iter().copied())
+            .chain(img.block_views.iter().copied())
+            .chain(img.atomic_views.iter().copied())
+            .flatten()
+            .map(|v| ash::vk::Handle::as_raw(v))
+            .collect::<Vec<_>>();
+        self.forget_descriptors(&views);
+        self.destroy_image_raw_after_forget(img);
+    }
+
+    fn destroy_image_raw_after_forget(&self, img: GpuImage) {
         // SAFETY: no submission uses it (all submissions are waited on).
         unsafe {
             if let Some(view) = img.depth_stencil_attachment_view {
@@ -3362,8 +3769,19 @@ impl ComputeRunner {
     }
 }
 
-fn detile_words() -> Vec<u32> {
-    crate::passes::spirv_words(strata_runtime_shaders::DETILE_SPV)
+fn detile_spv() -> (u64, &'static [u32]) {
+    static CACHED: std::sync::OnceLock<(u64, Vec<u32>)> = std::sync::OnceLock::new();
+    crate::passes::cached_spirv(&CACHED, strata_runtime_shaders::DETILE_SPV)
+}
+
+fn scatter_upload_spv() -> (u64, &'static [u32]) {
+    static CACHED: std::sync::OnceLock<(u64, Vec<u32>)> = std::sync::OnceLock::new();
+    crate::passes::cached_spirv(&CACHED, strata_runtime_shaders::SCATTER_UPLOAD_SPV)
+}
+
+fn table_retile_spv() -> (u64, &'static [u32]) {
+    static CACHED: std::sync::OnceLock<(u64, Vec<u32>)> = std::sync::OnceLock::new();
+    crate::passes::cached_spirv(&CACHED, strata_runtime_shaders::TABLE_RETILE_SPV)
 }
 
 /// Computes `stencil_u8[4*i..4*i+4] -> u32[4*i..4*i+4]` (zero-extended raw bits)
@@ -4779,7 +5197,7 @@ impl ComputeRunner {
                 let waited = {
                     // The fallback may call vkQueueWaitIdle, which requires
                     // external synchronization with all use of this queue.
-                    let _queue = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let _queue = self.lock_queue();
                     unsafe { self.wait_submitted_fence(self.queue, p.fence) }
                 };
                 unsafe {
@@ -5762,6 +6180,88 @@ mod bindings_room_tests {
                 time(false),
                 time(true)
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod image_spares_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn key(w: u32, h: u32, format: vk::Format) -> ImageSpareKey {
+        ImageSpareKey::from_spec(&ImageSpec {
+            format,
+            width: w,
+            height: h,
+            shape: ImageShape::D2 { layers: 1 },
+            mips: 1,
+            storage: false,
+            components: vk::ComponentMapping::default(),
+        })
+    }
+
+    #[test]
+    fn spares_key_match_lru_eviction_and_ttl() {
+        assert_eq!(image_spares_cap_bytes_from(|_| Some("0".into())), 0);
+        assert_eq!(
+            image_spares_cap_bytes_from(|_| Some("64".into())),
+            64 * 1024 * 1024
+        );
+        let t0 = Instant::now();
+        let mut pool = Spares::<u32>::new(100, Duration::from_secs(5), 8);
+        let k1 = key(64, 64, vk::Format::R8G8B8A8_UNORM);
+        let k2 = key(128, 128, vk::Format::R8G8B8A8_UNORM);
+        let k3 = key(32, 32, vk::Format::R16G16B16A16_SFLOAT);
+
+        // Oversized item is immediately rejected.
+        assert_eq!(pool.put(k1, 9, 101, t0), vec![9]);
+        assert_eq!(pool.len(), 0);
+
+        assert!(pool.put(k1, 1, 40, t0).is_empty());
+        assert!(
+            pool.put(k2, 2, 40, t0 + Duration::from_millis(10))
+                .is_empty()
+        );
+        // Adding k3 (40) exceeds 100 -> evicts oldest (k1, 1).
+        assert_eq!(pool.put(k3, 3, 40, t0 + Duration::from_millis(20)), vec![1]);
+        assert_eq!(pool.used_bytes(), 80);
+
+        // Key mismatch misses; key match hits.
+        assert_eq!(pool.take(&k1, t0 + Duration::from_millis(30)).0, None);
+        assert_eq!(pool.take(&k2, t0 + Duration::from_millis(30)).0, Some(2));
+
+        // TTL expiry discards k3 after 5 s.
+        let (hit, expired) = pool.take(&k3, t0 + Duration::from_secs(6));
+        assert_eq!(hit, None);
+        assert_eq!(expired, vec![3]);
+        assert_eq!(pool.used_bytes(), 0);
+        assert_eq!(pool.len(), 0);
+    }
+
+    #[test]
+    fn create_and_destroy_reuses_same_spec_image() {
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        let spec = ImageSpec {
+            format: vk::Format::R8G8B8A8_UNORM,
+            width: 64,
+            height: 64,
+            shape: ImageShape::D2 { layers: 1 },
+            mips: 1,
+            storage: false,
+            components: vk::ComponentMapping::default(),
+        };
+        let first = runner.create_image(&spec).unwrap();
+        let first_handle = first.image;
+        runner.destroy_image_now(first);
+        let second = runner.create_image(&spec).unwrap();
+        let reused = second.image == first_handle;
+        runner.destroy_image_now(second);
+        let cap = image_spares_cap_bytes();
+        if cap > 0 {
+            assert!(reused, "expected ImageSpares to recycle matching VkImage");
         }
     }
 }

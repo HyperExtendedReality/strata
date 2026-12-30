@@ -1397,8 +1397,35 @@ pub struct ResourceInner {
     pub mem: Block,
     /// A placed resource's heap (kept alive while the resource lives).
     pub heap: *mut c_void,
+    /// True when registered with `strata_gpu::card_only::take` at creation.
+    gpu_only_registered: bool,
     /// The resource's own memory (committed and reserved resources).
     _owned: Option<Owned>,
+}
+
+/// Whether D3D12 resource-level GPU-only tracking is enabled
+/// (`STRATA_GPU_ONLY_BUFFERS`, default on; `0` disables).
+fn gpu_only_buffers_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::envx::var("STRATA_GPU_ONLY_BUFFERS").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Returns `true` when a buffer resource belongs to a GPU-only heap (or a
+/// large write-combine custom heap) and should avoid per-batch copy-backs
+/// unless explicitly read by the CPU.
+fn should_register_gpu_only(desc: &ResourceDesc, hp: &HeapProperties, size: u64) -> bool {
+    if !gpu_only_buffers_enabled()
+        || desc.dimension != DIMENSION_BUFFER
+        || size < strata_gpu::card_home::BLOCK
+    {
+        return false;
+    }
+    match (hp.heap_type, hp.cpu_page_property) {
+        (1, _) => true, // D3D12_HEAP_TYPE_DEFAULT
+        (4, 1) => true, // CUSTOM + CPU_PAGE_PROPERTY_NOT_AVAILABLE
+        (4, 2) => strata_gpu::card_only::wc_cutoff().is_some_and(|min| size >= min), // CUSTOM + WRITE_COMBINE
+        _ => false,
+    }
 }
 
 // SAFETY: the heap pointer is a COM object reference only.
@@ -1423,6 +1450,9 @@ impl Drop for ResourceInner {
                 .release_range(self.mem.gpu_va, self.mem.size);
         }
 
+        if self.gpu_only_registered && self.mem.console_va != 0 {
+            strata_gpu::card_only::give_back(self.mem.console_va);
+        }
         if !self.heap.is_null() {
             unsafe { release(self.heap) };
         }
@@ -1841,6 +1871,11 @@ impl Com<ResourceInner> {
                     owned: true,
                     uma: in_uma,
                 };
+                let gpu_only_registered =
+                    addr != 0 && should_register_gpu_only(&desc, &heap_props, mem.size);
+                if gpu_only_registered {
+                    strata_gpu::card_only::take(addr, mem.size);
+                }
                 return Com::boxed(
                     &RESOURCE_VTABLE,
                     device,
@@ -1849,6 +1884,7 @@ impl Com<ResourceInner> {
                         heap_props,
                         mem,
                         heap: std::ptr::null_mut(),
+                        gpu_only_registered,
                         _owned: Some(Owned::xmem_hook(device, mem, attrs)),
                     },
                 );
@@ -1878,6 +1914,11 @@ impl Com<ResourceInner> {
         } else {
             desc
         };
+        let gpu_only_registered =
+            mem.console_va != 0 && should_register_gpu_only(&desc, &heap_props, mem.size);
+        if gpu_only_registered {
+            strata_gpu::card_only::take(mem.console_va, mem.size);
+        }
         Com::boxed(
             &RESOURCE_VTABLE,
             device,
@@ -1886,6 +1927,7 @@ impl Com<ResourceInner> {
                 heap_props,
                 mem,
                 heap,
+                gpu_only_registered,
                 _owned: mem.owned.then_some(Owned::block(device, mem)),
             },
         )
@@ -5901,6 +5943,7 @@ fn translate_graphics_pso(b: &Backend, key: PipelineKey, s: GraphicsSource) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key, e);
+        crate::d3d12x::bump_pipelines_gen();
     };
     let traced_inputs = crate::d3d12x::trace_draws_enabled().then(|| s.vertex_inputs.clone());
     let ps_io = strata_shader::container::fssm_blocks(&s.ps)
@@ -6214,6 +6257,7 @@ fn translate_compute_pso(b: &Backend, key: PipelineKey, cs: &[u8], root: Option<
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(key, e);
+                crate::d3d12x::bump_pipelines_gen();
             }
             Err(e) => crate::crash::log_line(&format!("compute PSO not translated: {e}")),
         },
@@ -6224,6 +6268,7 @@ fn translate_compute_pso(b: &Backend, key: PipelineKey, cs: &[u8], root: Option<
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(key, entry);
+                crate::d3d12x::bump_pipelines_gen();
             }
             Err(error) => {
                 crate::crash::log_line(&format!("DX compute PSO not translated: {error}"))
@@ -9022,6 +9067,7 @@ unsafe extern "win64" fn dev_create_state_object(
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .insert(key, entry);
+                            crate::d3d12x::bump_pipelines_gen();
                             compiled = true;
                             break;
                         }
@@ -11630,6 +11676,35 @@ mod command_signature_tests {
         assert_eq!(w[5], BUFFER_VIEW_MAGIC);
         assert_eq!(w[6], 0x600);
         assert_eq!(cbv_view(0x1000, 0x608)[2], 0x61);
+    }
+
+    #[test]
+    fn should_register_gpu_only_filters_by_heap_type_and_size() {
+        let mut desc = ResourceDesc::default();
+        desc.dimension = DIMENSION_BUFFER;
+        let hp = |heap_type, cpu_page_property| HeapProperties {
+            heap_type,
+            cpu_page_property,
+            memory_pool_preference: 0,
+            creation_node_mask: 1,
+            visible_node_mask: 1,
+        };
+        let block = strata_gpu::card_home::BLOCK;
+        // DEFAULT >= 64 KiB -> true; smaller -> false.
+        assert!(should_register_gpu_only(&desc, &hp(1, 0), block));
+        assert!(!should_register_gpu_only(&desc, &hp(1, 0), block - 1));
+        // UPLOAD / READBACK -> false.
+        assert!(!should_register_gpu_only(&desc, &hp(2, 2), 4 << 20));
+        assert!(!should_register_gpu_only(&desc, &hp(3, 3), 4 << 20));
+        // CUSTOM + NOT_AVAILABLE -> true; WRITE_BACK -> false.
+        assert!(should_register_gpu_only(&desc, &hp(4, 1), block));
+        assert!(!should_register_gpu_only(&desc, &hp(4, 3), 4 << 20));
+        // CUSTOM + WRITE_COMBINE -> true only >= 1 MiB.
+        assert!(!should_register_gpu_only(&desc, &hp(4, 2), 512 << 10));
+        assert!(should_register_gpu_only(&desc, &hp(4, 2), 1 << 20));
+        // Non-buffer resources -> false.
+        desc.dimension = 3; // Texture2D
+        assert!(!should_register_gpu_only(&desc, &hp(1, 0), 4 << 20));
     }
 }
 

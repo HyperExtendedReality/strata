@@ -46,6 +46,21 @@ fn should_save_bg_driver_cache() -> bool {
         .is_ok()
 }
 
+thread_local! {
+    static QUEUE_LOCK_OWNER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) struct QueueLockGuard<'a> {
+    _guard: std::sync::MutexGuard<'a, ()>,
+    prev_owner: usize,
+}
+
+impl Drop for QueueLockGuard<'_> {
+    fn drop(&mut self) {
+        QUEUE_LOCK_OWNER.with(|owner| owner.set(self.prev_owner));
+    }
+}
+
 pub struct BdaBuffer {
     pub buffer: vk::Buffer,
     pub memory: vk::DeviceMemory,
@@ -290,6 +305,11 @@ unsafe impl Send for KeptBuffer {}
 unsafe impl Sync for KeptBuffer {}
 
 pub struct ComputeRunner {
+    /// Process-unique instance id so thread-local pipeline L1 caches never alias
+    /// across runner lifecycles in tests.
+    pub(crate) runner_id: u64,
+    /// Lock-free flag indicating whether `self.barriers` has pending barriers.
+    pub(crate) has_pending_barriers: AtomicBool,
     /// The GPU detile upload's staging and packed buffers, kept and grown
     /// (`upload_image_detiled_gpu`): each upload allocated and freed both,
     /// two `vkAllocateMemory` calls (milliseconds for a 4K plane) per
@@ -297,6 +317,18 @@ pub struct ComputeRunner {
     pub(crate) detile_scratch: Mutex<[Option<KeptBuffer>; 2]>,
     /// The widening copies' two buffers ([`Self::copy_stencil_to_r32`]).
     pub(crate) widen_scratch: Mutex<[Option<KeptBuffer>; 2]>,
+    /// Reusable VRAM scratch buffers for `display::upscale_image` (src, mid, dst).
+    pub(crate) upscale_scratch: Mutex<[Option<KeptBuffer>; 3]>,
+    /// Queried `VK_EXT_descriptor_buffer` limits when the physical device advertises it.
+    pub descriptor_buffer_caps: Option<crate::desc_buffer::DescriptorBufferCaps>,
+    /// Policy for `STRATA_DESCRIPTOR_BUFFER` (`auto` | `1` | `0`).
+    pub descriptor_buffer_policy: crate::desc_buffer::DescriptorBufferPolicy,
+    /// Policy for `STRATA_SHADER_OBJECT` (`auto` | `1` | `0`).
+    pub shader_object_policy: crate::shader_object::ShaderObjectPolicy,
+    /// `VK_KHR_push_descriptor` dispatcher when enabled on this device.
+    pub(crate) push_desc: Option<crate::desc_buffer::PushDescriptorDispatch>,
+    /// Per-frame ring allocator for `VK_EXT_descriptor_buffer` slices when active.
+    pub(crate) desc_ring: Option<Mutex<crate::desc_buffer::DescriptorRingAllocator>>,
     /// The arenas image uploads are cut from (`crate::upload_arena`).
     pub(crate) upload_arenas: Mutex<crate::upload_arena::Arenas<KeptBuffer>>,
     pub(crate) copy_tables: Mutex<crate::copy_tables::CopyTables>,
@@ -305,6 +337,8 @@ pub struct ComputeRunner {
     /// Idle buffers in CPU-cached memory, for read-backs
     /// ([`Self::alloc_readback_buffer`]).
     cached_reads: Mutex<Vec<KeptBuffer>>,
+    /// Same-description idle [`GpuImage`]s recycled before calling `vkCreateImage`.
+    pub(crate) image_spares: Mutex<crate::images::ImageSpares>,
     pub(crate) _entry: ash::Entry,
     pub(crate) instance: ash::Instance,
     pub(crate) pdev: vk::PhysicalDevice,
@@ -328,6 +362,10 @@ pub struct ComputeRunner {
     pub(crate) idle_fences: Mutex<Vec<vk::Fence>>,
     pub(crate) async_batches: Mutex<std::collections::VecDeque<crate::batch::AsyncBatch>>,
     pub(crate) async_in_flight_count: std::sync::atomic::AtomicUsize,
+    /// Optional Vulkan 1.2 timeline semaphore for O(1) batch reaping and waiting.
+    pub(crate) batch_timeline: Option<(vk::Semaphore, AtomicU64)>,
+    /// Monotonic timestamp (ns) of the last unsuccessful non-blocking fence reap poll.
+    pub(crate) reap_poll_ns: AtomicU64,
     /// Number of threads with an open thread-local `BATCH` slot.
     pub(crate) open_batches: std::sync::atomic::AtomicUsize,
     /// Freed objects until nothing can use them.
@@ -1224,8 +1262,13 @@ impl ComputeRunner {
                 let mut f11 = vk::PhysicalDeviceVulkan11Features::default()
                     .shader_draw_parameters(avail_f11.shader_draw_parameters == vk::TRUE)
                     .storage_buffer16_bit_access(avail_f11.storage_buffer16_bit_access == vk::TRUE);
+                let timeline_batch_wanted =
+                    !crate::envx::var("STRATA_TIMELINE_BATCH").is_ok_and(|v| v.trim() == "0");
+                let timeline_semaphore_enabled =
+                    avail_f12.timeline_semaphore == vk::TRUE && timeline_batch_wanted;
                 let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
                     .buffer_device_address(true)
+                    .timeline_semaphore(avail_f12.timeline_semaphore == vk::TRUE)
                     .draw_indirect_count(avail_f12.draw_indirect_count == vk::TRUE)
                     .shader_buffer_int64_atomics(avail_f12.shader_buffer_int64_atomics == vk::TRUE)
                     .shader_shared_int64_atomics(avail_f12.shader_shared_int64_atomics == vk::TRUE)
@@ -1737,12 +1780,47 @@ impl ComputeRunner {
                         .flatten(),
                 );
                 crate::pipeline_in_flight::set_driver_job_cap(
-                    if cfg!(windows) && props.vendor_id == 0x1002 {
+                    if crate::pso_async::cap_windows_pipeline_workers(props.vendor_id) {
                         crate::pso_async::AMD_WINDOWS_MAX_PIPELINE_WORKERS
                     } else {
                         0
                     },
                 );
+                let batch_timeline = if timeline_semaphore_enabled {
+                    let mut type_info = vk::SemaphoreTypeCreateInfo::default()
+                        .semaphore_type(vk::SemaphoreType::TIMELINE)
+                        .initial_value(0);
+                    let create_info = vk::SemaphoreCreateInfo::default().push_next(&mut type_info);
+                    device
+                        .create_semaphore(&create_info, None)
+                        .ok()
+                        .map(|sem| (sem, AtomicU64::new(0)))
+                } else {
+                    None
+                };
+                let descriptor_buffer_caps = if optional.descriptor_buffer {
+                    // SAFETY: `pdev` advertises `VK_EXT_descriptor_buffer`.
+                    Some(crate::desc_buffer::DescriptorBufferCaps::query(
+                        &instance, pdev,
+                    ))
+                } else {
+                    None
+                };
+                let descriptor_buffer_policy =
+                    crate::desc_buffer::DescriptorBufferPolicy::from_env();
+                let shader_object_policy = crate::shader_object::ShaderObjectPolicy::from_env();
+                let push_desc = optional
+                    .push_descriptor
+                    .then(|| crate::desc_buffer::PushDescriptorDispatch::new(&instance, &device));
+                let desc_ring = descriptor_buffer_caps
+                    .filter(|_| descriptor_buffer_policy.is_active(optional.descriptor_buffer))
+                    .map(|caps| {
+                        Mutex::new(crate::desc_buffer::DescriptorRingAllocator::new(
+                            16 << 20,
+                            caps.offset_alignment,
+                            3,
+                        ))
+                    });
                 let mut runner = Self {
                     _entry: entry,
                     instance,
@@ -1758,6 +1836,8 @@ impl ComputeRunner {
                     idle_fences: Mutex::default(),
                     async_batches: Mutex::default(),
                     async_in_flight_count: std::sync::atomic::AtomicUsize::new(0),
+                    batch_timeline,
+                    reap_poll_ns: AtomicU64::new(0),
                     open_batches: std::sync::atomic::AtomicUsize::new(0),
                     yard: Mutex::default(),
                     sending: Default::default(),
@@ -1873,6 +1953,11 @@ impl ComputeRunner {
                         props.limits.max_image_array_layers,
                     ],
                     pipeline_cache,
+                    runner_id: {
+                        static NEXT_RUNNER_ID: AtomicU64 = AtomicU64::new(1);
+                        NEXT_RUNNER_ID.fetch_add(1, Ordering::Relaxed)
+                    },
+                    has_pending_barriers: AtomicBool::new(false),
                     pipeline_cache_lock: std::sync::RwLock::new(()),
                     pipeline_usage: Mutex::default(),
                     mesh_rest_pipeline: Mutex::new(None),
@@ -1880,10 +1965,17 @@ impl ComputeRunner {
                     oom_breakers: Default::default(),
                     detile_scratch: Mutex::new([None, None]),
                     widen_scratch: Mutex::new([None, None]),
+                    upscale_scratch: Mutex::new([None, None, None]),
+                    descriptor_buffer_caps,
+                    descriptor_buffer_policy,
+                    shader_object_policy,
+                    push_desc,
+                    desc_ring,
                     upload_arenas: Default::default(),
                     copy_tables: Default::default(),
                     staging_pool: Mutex::new(Vec::new()),
                     cached_reads: Mutex::new(Vec::new()),
+                    image_spares: Mutex::new(crate::images::ImageSpares::default()),
                     pipelines: Mutex::new(HashMap::default()),
                     gfx_pipelines: Mutex::new(HashMap::default()),
                     gfx_singleflight: crate::graphics::PipelineSingleflight::default(),
@@ -2397,9 +2489,53 @@ impl ComputeRunner {
         sizes
     }
 
+    /// Whether `VK_EXT_descriptor_buffer` is both supported and permitted by policy.
+    pub fn descriptor_buffer_active(&self) -> bool {
+        self.descriptor_buffer_policy
+            .is_active(self.optional.descriptor_buffer)
+    }
+
+    /// Whether `VK_EXT_shader_object` is both supported and permitted by policy.
+    pub fn shader_object_active(&self) -> bool {
+        self.shader_object_policy
+            .is_active(self.optional.shader_object)
+    }
+
+    /// Whether `VK_KHR_push_descriptor` is enabled on this device.
+    pub fn push_descriptor_active(&self) -> bool {
+        self.optional.push_descriptor
+    }
+
+    /// Whether Vulkan 1.2 timeline-semaphore async batching is active.
+    pub fn timeline_batch_active(&self) -> bool {
+        self.batch_timeline.is_some()
+    }
+
+    /// Whether `VK_EXT_mesh_shader` is enabled on this device.
+    pub fn mesh_shader_active(&self) -> bool {
+        self.mesh_shader
+    }
+
     /// Reclaims idle command buffers and trims transient rings under OOM pressure.
     pub fn emergency_reclaim(&self) {
         self.unbury(true);
+        let spared = self
+            .image_spares
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain_all();
+        for img in spared {
+            self.destroy_image_raw(img);
+        }
+        let upscale = std::mem::take(
+            &mut *self
+                .upscale_scratch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        for k in upscale.into_iter().flatten() {
+            self.destroy_bda_buffer_now(k.0);
+        }
         self.trim_image_heap();
         self.free_idle_upload_arenas();
         let idle =
@@ -2877,8 +3013,12 @@ impl ComputeRunner {
                 buf.clear();
                 let def = info(default_view(dim, false));
                 buf.resize(n, def);
-                for (i, t) in b.textures.iter().enumerate().take(n) {
-                    if let Some(t) = *t
+                for &s in &b.tex_slots {
+                    let i = s as usize;
+                    if i >= n {
+                        break;
+                    }
+                    if let Some(t) = b.textures[i]
                         && t.2 == dim
                     {
                         buf[i] = info(t.0);
@@ -2888,9 +3028,13 @@ impl ComputeRunner {
             samp_buf.clear();
             let def_samp = vk::DescriptorImageInfo::default().sampler(self.default_sampler);
             samp_buf.resize(n, def_samp);
-            for (i, t) in b.textures.iter().enumerate().take(n) {
-                if let Some(s) = t.and_then(|t| t.1) {
-                    samp_buf[i] = vk::DescriptorImageInfo::default().sampler(s);
+            for &s in &b.tex_slots {
+                let i = s as usize;
+                if i >= n {
+                    break;
+                }
+                if let Some(samp) = b.textures[i].and_then(|t| t.1) {
+                    samp_buf[i] = vk::DescriptorImageInfo::default().sampler(samp);
                 }
             }
             let stor_dims = [ImageDim::D2, ImageDim::D3, ImageDim::D2Array];
@@ -2902,8 +3046,12 @@ impl ComputeRunner {
                 buf.clear();
                 let def = info(default_view(dim, true));
                 buf.resize(n, def);
-                for (i, t) in b.storage.iter().enumerate().take(n) {
-                    if let Some(t) = *t
+                for &s in &b.stor_slots {
+                    let i = s as usize;
+                    if i >= n {
+                        break;
+                    }
+                    if let Some(t) = b.storage[i]
                         && t.1 == dim
                     {
                         buf[i] = info(t.0);
@@ -4212,7 +4360,7 @@ impl ComputeRunner {
     ) -> Result<(), GpuError> {
         // Work batched on this thread goes to the queue first.
         let _ = self.flush_batch();
-        let _queue = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _queue = self.lock_queue();
         if self.is_device_lost() {
             return Err(vk::Result::ERROR_DEVICE_LOST.into());
         }
@@ -4406,10 +4554,20 @@ impl ComputeRunner {
                         | vk::AccessFlags2::SHADER_WRITE,
                 )];
             let mut bound = None;
+            let follow = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(
+                    vk::AccessFlags2::SHADER_READ
+                        | vk::AccessFlags2::UNIFORM_READ
+                        | vk::AccessFlags2::SHADER_WRITE,
+                )];
             for &(pipeline, push, groups) in list {
+                let barriers = if bound.is_some() { &follow } else { &full };
                 dev.cmd_pipeline_barrier2(
                     cmd,
-                    &vk::DependencyInfo::default().memory_barriers(&full),
+                    &vk::DependencyInfo::default().memory_barriers(barriers),
                 );
                 if bound != Some(pipeline) {
                     self.last_bound_pipeline
@@ -4653,6 +4811,21 @@ impl ComputeRunner {
             Some((hash, words)) => (*hash, &words[..]),
             None => (hash, spirv_words),
         };
+        if dispatches.len() == 1 {
+            let mut one = [dispatches[0]];
+            let pipeline = match self.paired(hash, spirv_words, &mut one) {
+                Some(p) => p,
+                None => {
+                    one[0] = dispatches[0];
+                    self.pipeline_for_hashed(hash, spirv_words, None)?
+                }
+            };
+            // SAFETY: freed below (or held by the open batch until completion).
+            let set = unsafe { self.image_set(bindings)? };
+            let res = unsafe { self.dispatch_recorded(pipeline, set, one) };
+            unsafe { self.free_image_set(set) };
+            return res;
+        }
         let mut halved = dispatches.to_vec();
         let pipeline = match self.paired(hash, spirv_words, &mut halved) {
             Some(p) => p,
@@ -4877,7 +5050,20 @@ impl ComputeRunner {
         if self.subgroup_size != 64 {
             return None;
         }
-        let axis = pair_groups_axis(spirv_words)?;
+        thread_local! {
+            static PAIR_AXIS_CACHE: std::cell::RefCell<HashMap<u64, Option<usize>>> =
+                std::cell::RefCell::new(HashMap::default());
+        }
+        let axis = PAIR_AXIS_CACHE.with_borrow_mut(|cache| {
+            if let Some(&cached) = cache.get(&hash) {
+                return cached;
+            }
+            let res = pair_groups_axis(spirv_words);
+            if cache.len() < 2048 {
+                cache.insert(hash, res);
+            }
+            res
+        })?;
         if dispatches.iter().any(|d| d.1[axis] % 2 != 0) {
             return None;
         }
@@ -4971,13 +5157,27 @@ impl ComputeRunner {
                     && s >= self.min_subgroup_size
                     && s <= self.max_subgroup_size
         });
-        let key = (hash, size.unwrap_or(0));
+        let size_val = size.unwrap_or(0);
+        let key = (hash, size_val);
+        thread_local! {
+            static CS_L1: std::cell::RefCell<[(u64, u64, u32, vk::Pipeline); 256]> =
+                const { std::cell::RefCell::new([(0, 0, 0, vk::Pipeline::null()); 256]) };
+        }
+        let l1_idx = ((hash ^ u64::from(size_val).wrapping_mul(0x9e37_79b9)) as usize) & 255;
+        if let Some(p) = CS_L1.with_borrow(|c| {
+            let e = c[l1_idx];
+            (e.0 == self.runner_id && e.1 == hash && e.2 == size_val && e.3 != vk::Pipeline::null())
+                .then_some(e.3)
+        }) {
+            return Ok(p);
+        }
         if let Some(&(_, p)) = self
             .pipelines
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
         {
+            CS_L1.with_borrow_mut(|c| c[l1_idx] = (self.runner_id, hash, size_val, p));
             return Ok(p);
         }
         if !crate::graphics::async_pipelines()
@@ -4996,7 +5196,7 @@ impl ComputeRunner {
         if started {
             let words = spirv_words.to_vec();
             let me = self as *const Self as usize;
-            let is_amd_windows = cfg!(windows) && self.vendor_id == 0x1002;
+            let is_amd_windows = crate::pso_async::cap_windows_pipeline_workers(self.vendor_id);
             let spawned = cs_pso_pool_send(
                 is_amd_windows,
                 Box::new(move || {
@@ -5100,6 +5300,24 @@ impl ComputeRunner {
             // the title's queue, where a refused or hung pipeline would stop it.
             None => Err(GpuError::Unsupported("compute pipeline could not be built")),
         }
+    }
+
+    /// [`Self::pipeline_for_now`] with a caller-cached SPIR-V hash to skip
+    /// re-hashing on cache hits.
+    pub(crate) fn pipeline_for_now_hashed(
+        &self,
+        hash: u64,
+        spirv_words: &[u32],
+    ) -> Result<vk::Pipeline, GpuError> {
+        if let Some(&(_, p)) = self
+            .pipelines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(hash, 0))
+        {
+            return Ok(p);
+        }
+        self.pipeline_for_now(spirv_words, None)
     }
 
     /// [`Self::pipeline_for`], built on this thread (Strata's own passes,
@@ -5833,7 +6051,7 @@ impl ComputeRunner {
                     crate::stall::WaitKind::QueueLock,
                     (&self.queue_lock as *const _) as u64,
                 );
-                let _queue = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _queue = self.lock_queue();
                 crate::pipeline_refused::work::sent(cmds.iter().map(|&c| vk::Handle::as_raw(c)));
                 self.device.queue_submit(self.queue, &submit, fence)
             };
@@ -5865,7 +6083,7 @@ impl ComputeRunner {
                         crate::stall::WaitKind::QueueLock,
                         (&self.queue_lock as *const _) as u64,
                     );
-                    let _queue = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let _queue = self.lock_queue();
                     self.wait_submitted_fence(self.queue, fence)
                 } else {
                     wait
@@ -5893,7 +6111,7 @@ impl ComputeRunner {
     }
 
     pub(crate) fn wait_idle(&self) -> Result<(), vk::Result> {
-        let _queue = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _queue = self.lock_queue();
         let _transfer = self
             .transfer
             .as_ref()
@@ -6205,10 +6423,53 @@ impl ComputeRunner {
     /// Waits for `fence` in bounded 1.5 s slices (replacing unbounded `u64::MAX`
     /// waits). After 10 s, logs unfinished in-flight submissions/pipelines and
     /// checks `collect_device_fault_diagnostic()`.
+    /// Sliced wait on a Vulkan 1.2 timeline semaphore mirroring
+    /// [`Self::wait_fence_sliced`] so TDR/device-lost checks stay responsive.
+    pub(crate) unsafe fn wait_timeline_sliced(
+        &self,
+        sem: vk::Semaphore,
+        value: u64,
+    ) -> Result<(), vk::Result> {
+        let _stall =
+            crate::stall::enter_wait(crate::stall::WaitKind::FenceWait, vk::Handle::as_raw(sem));
+        let waiting = self.stall_watch.waiting();
+        let sems = [sem];
+        let vals = [value];
+        let result = wait_fence_sliced_driver(
+            FENCE_WAIT_SLICE_NS,
+            FENCE_HANG_WARN_SECS * 1_000_000_000,
+            |slice_ns| {
+                let wait_info = vk::SemaphoreWaitInfo::default()
+                    .semaphores(&sems)
+                    .values(&vals);
+                let done = unsafe { self.device.wait_semaphores(&wait_info, slice_ns) };
+                if done.is_ok() {
+                    waiting.signalled();
+                }
+                done
+            },
+            || self.is_device_lost(),
+            |elapsed_ns| {
+                eprintln!(
+                    "[strata] slow timeline wait ({} s) for value {value}",
+                    elapsed_ns / 1_000_000_000
+                );
+                false
+            },
+        );
+        if result == Err(vk::Result::ERROR_DEVICE_LOST) {
+            self.log_device_fault();
+        }
+        result
+    }
+
     pub(crate) unsafe fn wait_fence_sliced(&self, fence: vk::Fence) -> Result<(), vk::Result> {
         let started = std::time::Instant::now();
         let marks_before = self.gpu_markers.read_work_marks();
         let result = unsafe { self.wait_fence_sliced_inner(fence) };
+        if result == Err(vk::Result::ERROR_DEVICE_LOST) {
+            self.log_device_fault();
+        }
         // Host submission check: Windows resets a GPU whose work runs for about 2 s, so work that
         // takes a large part of that is named while it still finishes.
         let took = started.elapsed();
@@ -6327,11 +6588,81 @@ impl ComputeRunner {
         }
     }
 
+    pub(crate) fn lock_queue(&self) -> QueueLockGuard<'_> {
+        let guard = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let addr = (&self.queue_lock as *const Mutex<()>) as usize;
+        let prev_owner = QUEUE_LOCK_OWNER.with(|owner| owner.replace(addr));
+        QueueLockGuard {
+            _guard: guard,
+            prev_owner,
+        }
+    }
+
+    fn current_thread_holds_queue_lock(&self) -> bool {
+        let addr = (&self.queue_lock as *const Mutex<()>) as usize;
+        QUEUE_LOCK_OWNER.with(|owner| owner.get() == addr)
+    }
+
+    fn query_nv_checkpoints_if_lost(&self) -> Option<u64> {
+        if !self.is_device_lost() {
+            return None;
+        }
+        if self.current_thread_holds_queue_lock() {
+            return unsafe {
+                self.gpu_markers
+                    .query_nv_checkpoints(self.queue)
+                    .last()
+                    .map(|(_, word)| *word)
+            };
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        loop {
+            match self.queue_lock.try_lock() {
+                Ok(guard) => {
+                    let addr = (&self.queue_lock as *const Mutex<()>) as usize;
+                    let prev_owner = QUEUE_LOCK_OWNER.with(|owner| owner.replace(addr));
+                    let _tracked = QueueLockGuard {
+                        _guard: guard,
+                        prev_owner,
+                    };
+                    return unsafe {
+                        self.gpu_markers
+                            .query_nv_checkpoints(self.queue)
+                            .last()
+                            .map(|(_, word)| *word)
+                    };
+                }
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                    let guard = poisoned.into_inner();
+                    let addr = (&self.queue_lock as *const Mutex<()>) as usize;
+                    let prev_owner = QUEUE_LOCK_OWNER.with(|owner| owner.replace(addr));
+                    let _tracked = QueueLockGuard {
+                        _guard: guard,
+                        prev_owner,
+                    };
+                    return unsafe {
+                        self.gpu_markers
+                            .query_nv_checkpoints(self.queue)
+                            .last()
+                            .map(|(_, word)| *word)
+                    };
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+
     /// What the driver reports about a device loss (`VK_EXT_device_fault`):
     /// its description, faulting addresses and vendor codes. `None` without
-    /// the extension or when the driver reports nothing.
+    /// the extension, while the device is not lost, or when the driver reports
+    /// nothing.
     pub fn device_fault_report(&self) -> Option<String> {
-        if !self.optional.device_fault {
+        if !self.optional.device_fault || !self.is_device_lost() {
             return None;
         }
         unsafe {
@@ -6487,12 +6818,7 @@ impl ComputeRunner {
     /// and the last software-recorded marker word.
     pub fn collect_device_fault_diagnostic(&self) -> crate::tdr::DeviceFaultDiagnostic {
         let fault_report = self.device_fault_report();
-        let nv_marker = unsafe {
-            self.gpu_markers
-                .query_nv_checkpoints(self.queue)
-                .last()
-                .map(|(_, word)| *word)
-        };
+        let nv_marker = self.query_nv_checkpoints_if_lost();
         let amd_marker = self.gpu_markers.read_amd_marker();
         let marker_word = nv_marker
             .or(amd_marker)
@@ -6565,6 +6891,7 @@ impl ComputeRunner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push_uav();
+        self.has_pending_barriers.store(true, Ordering::Release);
     }
 
     /// Record a deferred Synchronization2 memory barrier derived from D3D12 resource states.
@@ -6581,6 +6908,7 @@ impl ComputeRunner {
                 vk::PipelineStageFlags2::ALL_COMMANDS,
                 vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
             );
+        self.has_pending_barriers.store(true, Ordering::Release);
     }
 
     /// Snapshot Synchronization2 barrier coalescing telemetry.
@@ -6595,17 +6923,24 @@ impl ComputeRunner {
     /// When a persistent batch command buffer is open on this thread, records
     /// the barrier inline with zero queue submission or CPU fence wait.
     pub fn flush_barriers(&self) -> Result<bool, GpuError> {
-        let mut coalescer = self.barriers.lock().unwrap_or_else(|e| e.into_inner());
-        if coalescer.is_empty() {
+        if !self.has_pending_barriers.load(Ordering::Acquire) {
             return Ok(false);
         }
-        if self.record_barriers_in_batch(&mut coalescer)? {
+        let mut coalescer = self.barriers.lock().unwrap_or_else(|e| e.into_inner());
+        if coalescer.is_empty() {
+            self.has_pending_barriers.store(false, Ordering::Release);
+            return Ok(false);
+        }
+        let recorded = self.record_barriers_in_batch(&mut coalescer)?;
+        if recorded {
+            self.has_pending_barriers.store(false, Ordering::Release);
             return Ok(true);
         }
         // No open batch command buffer on this thread: there is no unsubmitted
         // GPU work in flight on this command stream to separate, so discard
         // stale barriers instead of forcing a synchronous `submit_buffers_and_wait`.
         let _ = coalescer.take_counts();
+        self.has_pending_barriers.store(false, Ordering::Release);
         Ok(false)
     }
 
@@ -6697,7 +7032,13 @@ impl Drop for ComputeRunner {
                     .get_mut()
                     .unwrap_or_else(|e| e.into_inner()),
             );
-            for k in kept.into_iter().chain(widening).flatten() {
+            let upscale = std::mem::take(
+                &mut *self
+                    .upscale_scratch
+                    .get_mut()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            for k in kept.into_iter().chain(widening).chain(upscale).flatten() {
                 self.destroy_bda_buffer_now(k.0);
             }
             let pooled = std::mem::take(
@@ -6735,6 +7076,14 @@ impl Drop for ComputeRunner {
             for kept in self.card_back.take_buffers() {
                 self.destroy_bda_buffer_now(kept);
             }
+            let spared = self
+                .image_spares
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain_all();
+            for img in spared {
+                self.destroy_image_raw(img);
+            }
             self.unbury_all();
             // The device is idle or lost, so every deferred release may run now.
             // Both retire threads must finish before the device is destroyed
@@ -6762,6 +7111,9 @@ impl Drop for ComputeRunner {
 
             for fence in self.idle_fences.get_mut().unwrap().drain(..) {
                 self.device.destroy_fence(fence, None);
+            }
+            if let Some((sem, _)) = self.batch_timeline.take() {
+                self.device.destroy_semaphore(sem, None);
             }
             for (pool, _) in self.idle_recording.get_mut().unwrap().drain(..) {
                 self.device.destroy_command_pool(pool, None);
@@ -7105,6 +7457,29 @@ mod driver_cache_tests {
         let _backend = runner.active_fault_backend();
         let diag = runner.collect_device_fault_diagnostic();
         assert!(!diag.description.is_empty());
+    }
+
+    #[test]
+    fn lock_queue_tracks_and_restores_ownership() {
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        assert!(!runner.current_thread_holds_queue_lock());
+        {
+            let _guard = runner.lock_queue();
+            assert!(runner.current_thread_holds_queue_lock());
+        }
+        assert!(!runner.current_thread_holds_queue_lock());
+    }
+
+    #[test]
+    fn device_fault_report_is_none_while_device_is_alive() {
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        assert!(!runner.is_device_lost());
+        assert!(runner.device_fault_report().is_none());
+        assert!(runner.query_nv_checkpoints_if_lost().is_none());
     }
 }
 
@@ -8098,5 +8473,41 @@ mod heap_breaker_tests {
         let memory = ask(other).expect("the other heap still serves");
         // SAFETY: just made, unused.
         unsafe { runner.device.free_memory_counted(memory, None) };
+    }
+
+    #[test]
+    fn descriptor_buffer_and_shader_object_accessors_match_caps() {
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        assert_eq!(
+            runner.descriptor_buffer_active(),
+            runner
+                .descriptor_buffer_policy
+                .is_active(runner.optional.descriptor_buffer)
+        );
+        assert_eq!(
+            runner.shader_object_active(),
+            runner
+                .shader_object_policy
+                .is_active(runner.optional.shader_object)
+        );
+        assert_eq!(
+            runner.push_descriptor_active(),
+            runner.optional.push_descriptor
+        );
+        if runner.optional.descriptor_buffer {
+            assert!(runner.descriptor_buffer_caps.is_some());
+        } else {
+            assert!(runner.descriptor_buffer_caps.is_none());
+        }
+        let words: Vec<u32> = strata_runtime_shaders::CAS_9TAP_SPV
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let hash = spirv_hash(&words);
+        let p1 = runner.pipeline_for_now_hashed(hash, &words).unwrap();
+        let p2 = runner.pipeline_for_now_hashed(hash, &words).unwrap();
+        assert_eq!(p1, p2);
     }
 }

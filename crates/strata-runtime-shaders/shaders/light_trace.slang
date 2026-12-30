@@ -79,6 +79,32 @@ float2 slopes() {
     return float2(ty * float(pc.width) / max(float(pc.height), 1.0), ty);
 }
 
+// Fast variants taking precomputed `sl = slopes()` and `inv_sl = rcp(sl)`.
+float2 seen_at_sl(float3 v, float2 inv_sl) {
+    float2 k = v.xy * (inv_sl * rcp(max(v.z, 1e-4)));
+    return float2(0.5 + 0.5 * k.x, 0.5 - 0.5 * k.y);
+}
+
+float3 place_at_sl(float2 uv, float z, float2 sl) {
+    return float3((uv.x * 2.0 - 1.0) * sl.x * z, (1.0 - uv.y * 2.0) * sl.y * z, z);
+}
+
+float plane_depth_sl(Texel t, float2 uv_of, float3 v, float2 sl) {
+    float down = dot(v, t.faces);
+    float s = dot(place_at_sl(uv_of, t.z, sl), t.faces) / (abs(down) > 1e-6 ? down : 1e-6);
+    float z = v.z * s;
+    return down < 0.0 && z > 0.7 * t.z && z < 1.4 * t.z ? z : t.z;
+}
+
+uint meets_sl(Texel t, float2 uv_of, float3 v, float along, float2 sl) {
+    if (t.z > SKY) {
+        return 0u;
+    }
+    float behind = v.z - plane_depth_sl(t, uv_of, v, sl);
+    float thick = max(0.25, 0.06 * t.z) + abs(along);
+    return behind > 0.0015 * v.z + 0.002 && behind < thick ? 1u : 0u;
+}
+
 // Where in the picture (0..1) a place in view space is.
 float2 seen_at(float3 v) {
     float2 k = v.xy / (slopes() * max(v.z, 1e-4));
@@ -472,6 +498,25 @@ void main(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : S
 #endif
 
 #if LIGHT_PASS == 3 || LIGHT_PASS == 4
+static const float3 WAY4[16] = {
+    float3(-0.46770717, -0.46770717, -0.75000000),
+    float3(-0.38268344, -0.92387953, 0.00000000),
+    float3(0.38268344, -0.92387953, 0.00000000),
+    float3(0.46770717, -0.46770717, -0.75000000),
+    float3(-0.92387953, -0.38268343, 0.00000000),
+    float3(-0.46770717, -0.46770717, 0.75000000),
+    float3(0.46770717, -0.46770717, 0.75000000),
+    float3(0.92387953, -0.38268343, 0.00000000),
+    float3(-0.92387953, 0.38268343, 0.00000000),
+    float3(-0.46770717, 0.46770717, 0.75000000),
+    float3(0.46770717, 0.46770717, 0.75000000),
+    float3(0.92387953, 0.38268343, 0.00000000),
+    float3(-0.46770717, 0.46770717, -0.75000000),
+    float3(-0.38268344, 0.92387953, 0.00000000),
+    float3(0.38268344, 0.92387953, 0.00000000),
+    float3(0.46770717, 0.46770717, -0.75000000)
+};
+
 // Cascade c: 160x90 >> c points, 4x4 << 2c directions of the whole sphere, each ray a stretch four
 // times as long as the one before. All have about as many rays.
 static const uint CASCADES = 4u;
@@ -517,25 +562,72 @@ float3 way_of(uint2 d, uint s) {
 static const uint STEPS = 6u;
 static const float LEAST_UP = 0.08;
 
+groupshared float4 sh_pt_at[4];
+groupshared float4 sh_pt_face[4];
+groupshared float sh_pt_uvy[4];
+groupshared float4 sh_nb_face[16];
+groupshared uint2 sh_nb_q[16];
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void main(uint3 at : SV_DispatchThreadID) {
+void main(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
     // One thread a ray: `at` counts directions within points, so a group's are neighbours.
     uint c = pc.depth_slices;
     uint s = side(c);
     uint2 g = grid(c);
     uint2 i = at.xy / s;
     uint2 di = at.xy % s;
+    uint pt_count = (c == 0u) ? 4u : 1u;
+    uint2 base_i = (gid.xy * 8u) / s;
+    uint lp = (c == 0u) ? ((gtid.y >> 2) * 2u + (gtid.x >> 2)) : 0u;
+
+    // Cooperatively load the workgroup's points (4 for c==0, 1 for c>=1) before any return.
+    if (gi < pt_count) {
+        uint2 pi = base_i + ((c == 0u) ? uint2(gi & 1u, gi >> 1) : uint2(0u, 0u));
+        if (all(pi < g)) {
+            Point pt = (c == 0u) ? point_of(pi, g) : node_of(c, pi);
+            sh_pt_at[gi] = float4(pt.at, pt.sky ? 1.0 : 0.0);
+            sh_pt_face[gi] = float4(pt.faces, pt.uv.x);
+            sh_pt_uvy[gi] = pt.uv.y;
+        } else {
+            sh_pt_at[gi] = float4(0.0, 0.0, 0.0, 1.0);
+            sh_pt_face[gi] = float4(0.0, 0.0, -1.0, 0.0);
+            sh_pt_uvy[gi] = 0.0;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Cooperatively load coarse-cascade neighbors and precompute direction-independent weights.
+    if (c + 1u < CASCADES && gi < pt_count * 4u) {
+        uint p_idx = gi >> 2;
+        uint k = gi & 3u;
+        uint2 ng = grid(c + 1u);
+        float3 p_at = sh_pt_at[p_idx].xyz;
+        float3 p_faces = sh_pt_face[p_idx].xyz;
+        float2 p_uv = float2(sh_pt_face[p_idx].w, sh_pt_uvy[p_idx]);
+        float2 f = p_uv * float2(PX, PY) / float(2u << c) - 0.5;
+        int2 f0 = int2(floor(f));
+        f -= float2(f0);
+        int2 q = clamp(f0 + int2(int(k & 1u), int(k >> 1)), int2(0, 0), int2(ng) - 1);
+        Point n = node_of(c + 1u, uint2(q));
+        float inv_off_scale = rcp(max(0.03 * p_at.z, 0.02));
+        float w = ((k & 1u) != 0u ? f.x : 1.0 - f.x) * ((k >> 1) != 0u ? f.y : 1.0 - f.y) + 1e-3;
+        float off = abs(dot(n.at - p_at, p_faces)) * inv_off_scale;
+        w *= rcp(1.0 + off * off) * (n.sky ? 1e-4 : 1.0);
+        sh_nb_face[gi] = float4(n.faces, w);
+        sh_nb_q[gi] = uint2(q);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
     if (any(i >= g)) {
         return;
     }
     Point p;
-    if (c == 0u) {
-        p = point_of(i, g);
-    } else {
-        p = node_of(c, i);
-    }
-    float3 d = way_of(di, s);
+    p.at = sh_pt_at[lp].xyz;
+    p.sky = sh_pt_at[lp].w > 0.5;
+    p.faces = sh_pt_face[lp].xyz;
+    p.uv = float2(sh_pt_face[lp].w, sh_pt_uvy[lp]);
+    float3 d = (c == 0u) ? WAY4[di.y * 4u + di.x] : way_of(di, s);
     uint to = ray_at(c, i, di);
     float up = dot(d, p.faces);
     // A direction stands for all around it: of one along the surface or under it, what is above.
@@ -549,6 +641,7 @@ void main(uint3 at : SV_DispatchThreadID) {
     }
     // Two points' distance on the surface is what the first stretch is long.
     float2 sl = slopes();
+    float2 inv_sl = rcp(sl);
     float unit = p.at.z * 2.0 * sl.y / float(PY) * 2.0;
     float t0 = c == 0u ? 0.0 : unit * float(1u << (2u * (c - 1u)));
     float t1 = unit * float(1u << (2u * c));
@@ -559,20 +652,25 @@ void main(uint3 at : SV_DispatchThreadID) {
     float3 light = float3(0.0, 0.0, 0.0);
     float open = 1.0;
     float before = from.z + d.z * t0;
-    float step_mul = (c + 1u == CASCADES) ? 1.41421356 : 1.25992105;
+    bool fast_steps = (pc.flags & FLAG_FAST_STEPS) != 0u;
+    uint steps = fast_steps ? 4u : STEPS;
+    float step_mul = fast_steps
+        ? ((c + 1u == CASCADES) ? 1.68179283 : 1.41421356)
+        : ((c + 1u == CASCADES) ? 1.41421356 : 1.25992105);
     float t_exp = t0 * step_mul;
-    for (uint k = 0u; k < STEPS; ++k) {
-        float x = (float(k) + 1.0) / float(STEPS);
+    float inv_steps = rcp(float(steps));
+    for (uint k = 0u; k < steps; ++k) {
+        float x = (float(k) + 1.0) * inv_steps;
         float t = c == 0u ? t1 * x * x : t_exp;
         t_exp *= step_mul;
         float3 v = from + d * t;
-        float2 uv = seen_at(v);
+        float2 uv = seen_at_sl(v, inv_sl);
         if (v.z < 0.05 || any(uv < 0.0) || any(uv >= 1.0)) {
             break;
         }
         uint l = c == 0u ? 0u : c - 1u;
         Texel m = texel_uv(l, uv);
-        if (meets(m, centre_of(l, uv), v, v.z - before) != 0u) {
+        if (meets_sl(m, centre_of(l, uv), v, v.z - before, sl) != 0u) {
             light = sent_by(m, d);
             open = 0.0;
             break;
@@ -585,24 +683,18 @@ void main(uint3 at : SV_DispatchThreadID) {
         if (c + 1u < CASCADES) {
             beyond.w = 0.0;
             // The four points of the next cascade around this one, those of its surface most, each by
-            // the four directions this one spans.
-            uint2 ng = grid(c + 1u);
-            float2 f = p.uv * float2(PX, PY) / float(2u << c) - 0.5;
-            int2 f0 = int2(floor(f));
-            f -= float2(f0);
+            // the four directions this one spans (preloaded into LDS).
             float sum = 0.0;
-            float inv_off_scale = rcp(max(0.03 * p.at.z, 0.02));
-            for (int k = 0; k < 4; ++k) {
-                int2 q = clamp(f0 + int2(k & 1, k >> 1), int2(0, 0), int2(ng) - 1);
-                Point n = node_of(c + 1u, uint2(q));
-                float w = ((k & 1) != 0 ? f.x : 1.0 - f.x) * ((k >> 1) != 0 ? f.y : 1.0 - f.y) + 1e-3;
-                float off = abs(dot(n.at - p.at, p.faces)) * inv_off_scale;
-                w *= rcp(1.0 + off * off) * (n.sky ? 1e-4 : 1.0);
+            uint base_nb = lp * 4u;
+            for (uint k = 0u; k < 4u; ++k) {
+                uint idx = base_nb + k;
+                uint2 q = sh_nb_q[idx];
+                float4 nf = sh_nb_face[idx];
                 // What it looks at through its own surface it does not see.
-                w *= saturate(dot(n.faces, d) * 4.0 + 0.5) + 1e-3;
+                float w = nf.w * (saturate(dot(nf.xyz, d) * 4.0 + 0.5) + 1e-3);
                 float4 l = float4(0.0, 0.0, 0.0, 0.0);
                 for (uint j = 0u; j < 4u; ++j) {
-                    l += unpack_ray(rays()[ray_at(c + 1u, uint2(q), di * 2u + uint2(j & 1u, j >> 1))]);
+                    l += unpack_ray(rays()[ray_at(c + 1u, q, di * 2u + uint2(j & 1u, j >> 1))]);
                 }
                 beyond += w * 0.25 * l;
                 sum += w;
@@ -617,24 +709,6 @@ void main(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #if LIGHT_PASS == 4
-static const float3 WAY4[16] = {
-    float3(-0.46770717, -0.46770717, -0.75000000),
-    float3(-0.38268344, -0.92387953, 0.00000000),
-    float3(0.38268344, -0.92387953, 0.00000000),
-    float3(0.46770717, -0.46770717, -0.75000000),
-    float3(-0.92387953, -0.38268343, 0.00000000),
-    float3(-0.46770717, -0.46770717, 0.75000000),
-    float3(0.46770717, -0.46770717, 0.75000000),
-    float3(0.92387953, -0.38268343, 0.00000000),
-    float3(-0.92387953, 0.38268343, 0.00000000),
-    float3(-0.46770717, 0.46770717, 0.75000000),
-    float3(0.46770717, 0.46770717, 0.75000000),
-    float3(0.92387953, 0.38268343, 0.00000000),
-    float3(-0.46770717, 0.46770717, -0.75000000),
-    float3(-0.38268344, 0.92387953, 0.00000000),
-    float3(0.38268344, 0.92387953, 0.00000000),
-    float3(0.46770717, 0.46770717, -0.75000000)
-};
 
 [shader("compute")]
 [numthreads(8, 8, 1)]

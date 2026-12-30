@@ -194,11 +194,109 @@ impl LightMethod {
     }
 }
 
+/// Software GI quality/cost preset (`STRATA_GI_PRESET`).
+/// All presets run on non-RT GPUs (including Wave64 / 128 B push-constant cards).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GiQualityPreset {
+    UltraLow,
+    Low,
+    Balanced,
+    #[default]
+    High,
+}
+
+impl GiQualityPreset {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::UltraLow => "ultra-low",
+            Self::Low => "low",
+            Self::Balanced => "balanced",
+            Self::High => "high",
+        }
+    }
+
+    pub fn from_name(raw: &str) -> Option<Self> {
+        let norm: String = raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        match norm.as_str() {
+            "ultralow" | "ultra" | "min" | "0" => Some(Self::UltraLow),
+            "low" | "1" => Some(Self::Low),
+            "balanced" | "medium" | "med" | "2" => Some(Self::Balanced),
+            "high" | "full" | "default" | "3" => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        let Ok(raw) = crate::envx::var("STRATA_GI_PRESET") else {
+            return Self::High;
+        };
+        Self::from_name(&raw).unwrap_or_else(|| {
+            eprintln!("[strata-gpu] light: unknown STRATA_GI_PRESET `{raw}`, using high");
+            Self::High
+        })
+    }
+
+    pub const fn fast_steps(self) -> bool {
+        matches!(self, Self::UltraLow | Self::Low | Self::Balanced)
+    }
+
+    pub const fn half_crease(self) -> bool {
+        matches!(self, Self::UltraLow | Self::Low | Self::Balanced)
+    }
+
+    pub const fn use_store(self) -> bool {
+        !matches!(self, Self::UltraLow)
+    }
+
+    pub const fn crease_scale(self) -> f32 {
+        match self {
+            Self::UltraLow => 0.5,
+            Self::Low | Self::Balanced | Self::High => 1.0,
+        }
+    }
+}
+
+/// Parses `STRATA_GI_CADENCE` (clamped to `1..=4`, default `1`).
+pub fn parse_gi_cadence(raw: Option<&str>) -> u32 {
+    raw.and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|n| n.clamp(1, 4))
+        .unwrap_or(1)
+}
+
+/// Resolves the effective [`LightMethod`] given an optional explicit
+/// `STRATA_LIGHT` override and the active [`GiQualityPreset`].
+pub fn resolve_light_method(
+    explicit_light: Option<&str>,
+    gi_preset: GiQualityPreset,
+) -> LightMethod {
+    if let Some(s) = explicit_light.map(str::trim).filter(|s| !s.is_empty()) {
+        return LightMethod::from_name(s).unwrap_or_else(|| {
+            let method = LightMethod::default();
+            eprintln!(
+                "[strata-gpu] light: no method `{s}`, {} it is",
+                method.name()
+            );
+            method
+        });
+    }
+    if matches!(gi_preset, GiQualityPreset::Low | GiQualityPreset::UltraLow) {
+        LightMethod::Standard
+    } else {
+        LightMethod::default()
+    }
+}
+
 /// Complete configuration for non-RT reflection/GI stand-in & screen-probe bounding.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AmbientConfig {
     pub mode: AmbientMode,
     pub method: LightMethod,
+    pub gi_preset: GiQualityPreset,
+    pub gi_cadence: u32,
     pub rt_band: Option<RtBand>,
     pub probe_neutral: Option<f32>,
     pub air_probe_multiple: f32,
@@ -217,6 +315,8 @@ impl Default for AmbientConfig {
             } else {
                 LightMethod::default()
             },
+            gi_preset: GiQualityPreset::High,
+            gi_cadence: 1,
             rt_band: None,
             probe_neutral: None,
             air_probe_multiple: DEFAULT_AIR_PROBE_MULTIPLE,
@@ -284,9 +384,15 @@ impl AmbientConfig {
             };
         let once = env_first("STRATA_AMBIENT_ONCE", "SCARLETT_AMBIENT_ONCE")
             .is_some_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+        let gi_preset = GiQualityPreset::from_env();
+        let gi_cadence = parse_gi_cadence(crate::envx::var("STRATA_GI_CADENCE").ok().as_deref());
+        let explicit_light = crate::envx::var("STRATA_LIGHT").ok();
+        let method = resolve_light_method(explicit_light.as_deref(), gi_preset);
         Self {
             mode,
-            method: LightMethod::from_env(),
+            method,
+            gi_preset,
+            gi_cadence,
             rt_band,
             probe_neutral,
             air_probe_multiple,
@@ -1019,6 +1125,10 @@ const AMBIENT_FLAG_NEAR: u32 = 64;
 const AMBIENT_FLAG_GLOSSY: u32 = 128;
 /// `FLAG_OPEN` in the shader.
 const AMBIENT_FLAG_OPEN: u32 = 256;
+/// `FLAG_FAST_STEPS` in the shader (4 raymarch steps per ray in `CASCADE`).
+const AMBIENT_FLAG_FAST_STEPS: u32 = 512;
+/// `FLAG_HALF_CREASE` in the shader (6-tap crease AO spiral in `RAISE`).
+const AMBIENT_FLAG_HALF_CREASE: u32 = 1024;
 
 /// Returns `(src_fmt_tag, bytes_per_texel)` for HDR radiance/air `GpuImage`
 /// formats supported directly by `ambient_fallback.slang`.
@@ -1126,6 +1236,10 @@ pub struct AmbientFallbackState {
     cells_pre: Option<f32>,
     mean_pre: Option<f32>,
     added_pre: Option<f32>,
+    /// Temporal cadence counter and last traced camera/pre-exposure for skip guards.
+    resolve_frame: u64,
+    last_trace_camera: Option<Camera>,
+    last_trace_pre: Option<f32>,
 }
 
 /// What light held at pre-exposure `then` is times to be held at `now`; 1 when
@@ -1253,6 +1367,9 @@ impl AmbientFallbackState {
             cells_pre: None,
             mean_pre: None,
             added_pre: None,
+            resolve_frame: 0,
+            last_trace_camera: None,
+            last_trace_pre: None,
         })
     }
 
@@ -1475,6 +1592,16 @@ impl AmbientFallbackState {
                 AMBIENT_FLAG_NEAR
             } else {
                 0
+            }
+            | if self.config.gi_preset.fast_steps() {
+                AMBIENT_FLAG_FAST_STEPS
+            } else {
+                0
+            }
+            | if self.config.gi_preset.half_crease() {
+                AMBIENT_FLAG_HALF_CREASE
+            } else {
+                0
             };
         let most_mult = self.config.rt_band.map_or(self.most_mult, |b| b.most);
         crate::passes::AmbientFallbackParams {
@@ -1492,7 +1619,7 @@ impl AmbientFallbackState {
             flags,
             follow: follow_for(dt),
             jump_factor: self.jump_factor,
-            crease_strength: self.config.crease.strength,
+            crease_strength: self.config.crease.strength * self.config.gi_preset.crease_scale(),
             crease_radius: self.config.crease.radius_m,
             near_plane: self.near_plane,
             tan_y: self.tan_y,
@@ -1529,14 +1656,8 @@ impl AmbientFallbackState {
         );
         keep.carry = self.carry("the places lit", self.added_pre);
         keep.store_addr = self.trace_bda();
-        runner.ambient_fallback_dispatch(
-            keep,
-            [
-                (RADIANCE_CELL_W as u32).div_ceil(8),
-                (RADIANCE_CELL_H as u32).div_ceil(8),
-                1,
-            ],
-        )?;
+        runner
+            .ambient_fallback_dispatch(keep, [RADIANCE_CELL_W as u32, RADIANCE_CELL_H as u32, 1])?;
         let mut mean = self.base_params(
             AmbientFallbackMode::Mean,
             radiance_bda,
@@ -1658,6 +1779,32 @@ impl AmbientFallbackState {
         self.open.as_ref().map_or(0, |(b, _)| b.bda)
     }
 
+    fn should_skip_trace(&self) -> bool {
+        let cadence = self.config.gi_cadence.clamp(1, 4);
+        if cadence <= 1 || !self.gathered || (self.resolve_frame % u64::from(cadence) == 0) {
+            return false;
+        }
+        let pre_ratio = carry_ratio(self.pre_now, self.last_trace_pre);
+        if !(0.8..=1.25).contains(&pre_ratio) {
+            return false;
+        }
+        if let (Some(now), Some(then)) = (self.camera, self.last_trace_camera) {
+            let dx = now.at[0] - then.at[0];
+            let dy = now.at[1] - then.at[1];
+            let dz = now.at[2] - then.at[2];
+            if dx * dx + dy * dy + dz * dz > 0.25 {
+                return false;
+            }
+            let dot_ahead = now.ahead[0] * then.ahead[0]
+                + now.ahead[1] * then.ahead[1]
+                + now.ahead[2] * then.ahead[2];
+            if dot_ahead <= 0.96 {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Runs `PLACE` + `GATHER` (LDS Wave64) + `RAISE` over a packed `R9G9B9E5` (`uint32`)
     /// diffuse screen-probe UAV (`CS_ScreenProbes_TemporalResolve_*`).
     pub fn record_diffuse_resolve(
@@ -1678,8 +1825,12 @@ impl AmbientFallbackState {
         if !is_const && !self.kept_once {
             return Ok(());
         }
-        if !is_const {
-            let store = self.record_store(runner, depth_r32f_bda, width, height)?;
+        if !is_const && !self.should_skip_trace() {
+            let store = if self.config.gi_preset.use_store() {
+                self.record_store(runner, depth_r32f_bda, width, height)?
+            } else {
+                0
+            };
             let place = self.base_params(
                 AmbientFallbackMode::Place,
                 diffuse_rgb9e5_bda,
@@ -1718,7 +1869,11 @@ impl AmbientFallbackState {
                 gather.mode = AmbientFallbackMode::Smooth as u32;
                 runner.ambient_fallback_dispatch(gather, POINT_GROUPS)?;
             }
+            self.gathered = true;
+            self.last_trace_camera = self.camera;
+            self.last_trace_pre = self.pre_now;
         }
+        self.resolve_frame = self.resolve_frame.wrapping_add(1);
         let mut raise = self.base_params(
             AmbientFallbackMode::Raise,
             diffuse_rgb9e5_bda,
@@ -1829,14 +1984,8 @@ impl AmbientFallbackState {
         keep.flags |= fmt_tag << AMBIENT_SRC_FMT_SHIFT;
         keep.carry = self.carry("the places lit", self.added_pre);
         keep.store_addr = self.trace_bda();
-        runner.ambient_fallback_dispatch(
-            keep,
-            [
-                (RADIANCE_CELL_W as u32).div_ceil(8),
-                (RADIANCE_CELL_H as u32).div_ceil(8),
-                1,
-            ],
-        )?;
+        runner
+            .ambient_fallback_dispatch(keep, [RADIANCE_CELL_W as u32, RADIANCE_CELL_H as u32, 1])?;
         let mut mean = self.base_params(
             AmbientFallbackMode::Mean,
             bda,
@@ -3668,5 +3817,145 @@ mod live_fallback_tests {
         assert_eq!(ambient_floor(None), 0.0);
         assert_eq!(ambient_floor(Some(" 0.3 ")), 0.3);
         assert_eq!(ambient_floor(Some("-1")), 0.0);
+    }
+
+    #[test]
+    fn gi_preset_and_cadence_parsing_and_skip_policy() {
+        assert_eq!(
+            GiQualityPreset::from_name("ultra-low"),
+            Some(GiQualityPreset::UltraLow)
+        );
+        assert_eq!(
+            GiQualityPreset::from_name("low"),
+            Some(GiQualityPreset::Low)
+        );
+        assert_eq!(
+            GiQualityPreset::from_name("balanced"),
+            Some(GiQualityPreset::Balanced)
+        );
+        assert_eq!(
+            GiQualityPreset::from_name("high"),
+            Some(GiQualityPreset::High)
+        );
+        assert_eq!(GiQualityPreset::from_name("unknown"), None);
+
+        assert_eq!(parse_gi_cadence(None), 1);
+        assert_eq!(parse_gi_cadence(Some("0")), 1);
+        assert_eq!(parse_gi_cadence(Some("2")), 2);
+        assert_eq!(parse_gi_cadence(Some("99")), 4);
+
+        assert_eq!(
+            resolve_light_method(None, GiQualityPreset::High),
+            LightMethod::RadianceCascades
+        );
+        assert_eq!(
+            resolve_light_method(None, GiQualityPreset::Balanced),
+            LightMethod::RadianceCascades
+        );
+        assert_eq!(
+            resolve_light_method(None, GiQualityPreset::Low),
+            LightMethod::Standard
+        );
+        assert_eq!(
+            resolve_light_method(None, GiQualityPreset::UltraLow),
+            LightMethod::Standard
+        );
+        assert_eq!(
+            resolve_light_method(Some("beamtracing"), GiQualityPreset::Low),
+            LightMethod::BeamTracing
+        );
+
+        let Ok(runner) = crate::runner::ComputeRunner::new() else {
+            return;
+        };
+        let cfg = AmbientConfig {
+            mode: AmbientMode::Estimate { share: 1.0 },
+            gi_preset: GiQualityPreset::Balanced,
+            gi_cadence: 2,
+            ..Default::default()
+        };
+        let mut state = AmbientFallbackState::new(&runner, cfg).unwrap();
+        // Before first gather: must never skip.
+        assert!(!state.should_skip_trace());
+        let cam_a = Camera {
+            at: [0.0, 0.0, 0.0, 0.45],
+            right: [1.0, 0.0, 0.0, 0.8],
+            up: [0.0, 1.0, 0.0, 0.0],
+            ahead: [0.0, 0.0, 1.0, 0.0],
+            near: 0.1,
+        };
+        state.gathered = true;
+        state.resolve_frame = 1;
+        state.camera = Some(cam_a);
+        state.last_trace_camera = Some(cam_a);
+        state.pre_now = Some(1.0);
+        state.last_trace_pre = Some(1.0);
+        assert!(state.should_skip_trace());
+
+        // Even frame triggers trace.
+        state.resolve_frame = 2;
+        assert!(!state.should_skip_trace());
+        state.resolve_frame = 1;
+
+        // Pre-exposure jump forces fresh trace.
+        state.pre_now = Some(2.0);
+        assert!(!state.should_skip_trace());
+        state.pre_now = Some(1.0);
+
+        // Camera jump (> 0.5 m) forces fresh trace.
+        let mut cam_far = cam_a;
+        cam_far.at[0] = 1.0;
+        state.camera = Some(cam_far);
+        assert!(!state.should_skip_trace());
+
+        // Camera turn (dot <= 0.96) forces fresh trace.
+        let mut cam_turn = cam_a;
+        cam_turn.ahead = [0.5, 0.0, 0.866, 0.0];
+        state.camera = Some(cam_turn);
+        assert!(!state.should_skip_trace());
+
+        state.destroy(&runner);
+    }
+
+    #[test]
+    fn gi_balanced_and_half_rate_cadence_produce_finite_lit_output() {
+        let Ok(runner) = crate::runner::ComputeRunner::new() else {
+            return;
+        };
+        let (w, h) = (320u32, 180u32);
+        let n = (w * h) as usize;
+        let cfg = AmbientConfig {
+            mode: AmbientMode::Estimate { share: 1.0 },
+            gi_preset: GiQualityPreset::Balanced,
+            gi_cadence: 2,
+            ..Default::default()
+        };
+        let mut state = AmbientFallbackState::new(&runner, cfg).unwrap();
+        let mut rad = runner.alloc_bda_buffer((n * 16) as u64).unwrap();
+        let mut depth = runner.alloc_bda_buffer((n * 4) as u64).unwrap();
+        let mut diffuse = runner.alloc_bda_buffer((n * 4) as u64).unwrap();
+        unsafe {
+            rad.as_mut_slice::<[f32; 4]>(n).fill([0.3, 0.3, 0.3, 1.0]);
+            depth.as_mut_slice::<f32>(n).fill(0.02);
+        }
+        for _ in 0..3 {
+            unsafe { diffuse.as_mut_slice::<u32>(n).fill(0) };
+            state
+                .record_radiance_keep(&runner, rad.bda, w, h, 0.033)
+                .unwrap();
+            state
+                .record_diffuse_resolve(&runner, diffuse.bda, depth.bda, w, h, 0.033, false, 0)
+                .unwrap();
+            runner.flush_batch().unwrap();
+            let sample = unpack_rgb9e5(unsafe { diffuse.as_slice::<u32>(n) }[n / 2]);
+            assert!(
+                sample.iter().all(|v| v.is_finite()) && sample[0] > 0.05 && sample[0] < 1.5,
+                "unexpected balanced cadence GI sample: {sample:?}"
+            );
+        }
+        for b in [diffuse, depth, rad] {
+            runner.free_bda_buffer(b);
+        }
+        state.destroy(&runner);
     }
 }

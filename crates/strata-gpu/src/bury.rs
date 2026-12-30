@@ -119,6 +119,13 @@ impl ComputeRunner {
             .put(at, g);
     }
 
+    /// Whether non-pooled Vulkan destruction in [`ComputeRunner::unbury`] is
+    /// offloaded to [`ComputeRunner::retire_queue`] (`STRATA_ASYNC_REAPER`, default on).
+    fn async_reaper_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| !crate::envx::var("STRATA_ASYNC_REAPER").is_ok_and(|v| v.trim() == "0"))
+    }
+
     /// Lets go what may go now. `short` of memory, without [`lag`].
     pub(crate) fn unbury(&self, short: bool) {
         let done = if self.all_finished() {
@@ -164,8 +171,33 @@ impl ComputeRunner {
     fn let_go(&self, g: Grave) {
         match g {
             Grave::Buffer(b) if self.poolable(&b) => self.pool_idle_buffer(b),
+            Grave::Buffer(b) if !b.imported_host && Self::async_reaper_enabled() => {
+                let (buffer, memory, should_unmap) = (b.buffer, b.memory, !b.ptr.is_null());
+                let dev = self.device.clone();
+                self.retire_queue.retire(move || {
+                    use crate::memcount::Counted as _;
+                    // SAFETY: buried until all referencing submissions finished;
+                    // `ComputeRunner::drop` drains `retire_queue` before `destroy_device`.
+                    unsafe {
+                        if should_unmap {
+                            dev.unmap_memory(memory);
+                        }
+                        dev.destroy_buffer(buffer, None);
+                        dev.free_memory_counted(memory, None);
+                    }
+                });
+            }
             Grave::Buffer(b) => self.destroy_bda_buffer_now(b),
             Grave::Image(i) => self.destroy_image_now(*i),
+            Grave::Sampler(s) if Self::async_reaper_enabled() => {
+                self.forget_descriptors(&[ash::vk::Handle::as_raw(s)]);
+                let dev = self.device.clone();
+                self.retire_queue.retire(move || {
+                    // SAFETY: buried until all referencing submissions finished;
+                    // `ComputeRunner::drop` drains `retire_queue` before `destroy_device`.
+                    unsafe { dev.destroy_sampler(s, None) };
+                });
+            }
             Grave::Sampler(s) => self.destroy_sampler_now(s),
         }
     }
@@ -215,5 +247,19 @@ mod tests {
         runner.finish_in_flight_submission(id);
         runner.unbury(false);
         assert_eq!(waiting(&runner), 0);
+    }
+
+    #[test]
+    fn async_reaper_destroys_non_pooled_buffer_cleanly_on_drop() {
+        let Ok(runner) = ComputeRunner::new() else {
+            return;
+        };
+        let big = runner.alloc_bda_buffer(16 << 20).unwrap();
+        let id = runner.begin_submission(1);
+        runner.free_bda_buffer(big);
+        runner.finish_in_flight_submission(id);
+        runner.unbury(false);
+        // `runner` drops here and drains `retire_queue` before `destroy_device`.
+        drop(runner);
     }
 }

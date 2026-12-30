@@ -2697,4 +2697,108 @@ mod duplicate_residency_and_prospective_budget_tests {
         assert_eq!(p2.len(), 1);
         assert!(mgr.resident_bytes <= gib - card_budget_safety_margin(gib));
     }
+
+    #[test]
+    fn reverse_rebar_controller_hysteresis_and_env() {
+        let gib = 1024 * 1024 * 1024;
+        assert!(reverse_rebar_enabled_from(true, 8 * gib, |_| None));
+        assert!(!reverse_rebar_enabled_from(false, 8 * gib, |_| None));
+        assert!(!reverse_rebar_enabled_from(true, 16 * gib, |_| None));
+        assert!(reverse_rebar_enabled_from(true, 16 * gib, |_| {
+            Some("1".into())
+        }));
+        assert!(!reverse_rebar_enabled_from(true, 8 * gib, |_| {
+            Some("0".into())
+        }));
+
+        let mut ctl = ReverseRebarSpillController::new(true);
+        // 85% -> below 88% trigger: Hold.
+        assert_eq!(ctl.evaluate(850, 1000), ReverseRebarAction::Hold);
+        // 90% -> triggers spill down to 80% target (100 units).
+        assert_eq!(ctl.evaluate(900, 1000), ReverseRebarAction::Spill(100));
+        // 78% -> in deadband [75%, 88%): Hold while spilling.
+        assert_eq!(ctl.evaluate(780, 1000), ReverseRebarAction::Hold);
+        // 70% -> below 75% restore threshold: Restore up to 75% (50 units).
+        assert_eq!(ctl.evaluate(700, 1000), ReverseRebarAction::Restore(50));
+        // Disabled controller always holds.
+        let mut off = ReverseRebarSpillController::new(false);
+        assert_eq!(off.evaluate(990, 1000), ReverseRebarAction::Hold);
+    }
+}
+
+/// Auto-enables Reverse ReBAR spill control on discrete GPUs with `<= 8 GiB` VRAM,
+/// unless overridden by `STRATA_REVERSE_REBAR`.
+pub fn reverse_rebar_enabled(is_discrete: bool, vram_bytes: u64) -> bool {
+    reverse_rebar_enabled_from(is_discrete, vram_bytes, |k| crate::envx::var(k).ok())
+}
+
+pub fn reverse_rebar_enabled_from<F: Fn(&str) -> Option<String>>(
+    is_discrete: bool,
+    vram_bytes: u64,
+    get: F,
+) -> bool {
+    const EIGHT_GIB: u64 = 8 * 1024 * 1024 * 1024;
+    match get("STRATA_REVERSE_REBAR") {
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        None => is_discrete && vram_bytes <= EIGHT_GIB,
+    }
+}
+
+/// Action recommended by [`ReverseRebarSpillController`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReverseRebarAction {
+    Hold,
+    /// Spill at least this many bytes from VRAM to host memory.
+    Spill(u64),
+    /// Restore up to this many bytes from host memory back into VRAM.
+    Restore(u64),
+}
+
+/// Hysteresis controller that spills cold allocations out of small discrete
+/// VRAM (`>= 88%` -> `80%`) and restores them once pressure clears (`< 75%`).
+#[derive(Debug, Clone, Copy)]
+pub struct ReverseRebarSpillController {
+    pub enabled: bool,
+    pub spill_trigger_pct: u64,
+    pub spill_target_pct: u64,
+    pub restore_below_pct: u64,
+    spilling: bool,
+}
+
+impl ReverseRebarSpillController {
+    pub const fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            spill_trigger_pct: 88,
+            spill_target_pct: 80,
+            restore_below_pct: 75,
+            spilling: false,
+        }
+    }
+
+    pub fn is_spilling(&self) -> bool {
+        self.spilling
+    }
+
+    pub fn evaluate(&mut self, used_bytes: u64, budget_bytes: u64) -> ReverseRebarAction {
+        if !self.enabled || budget_bytes == 0 {
+            self.spilling = false;
+            return ReverseRebarAction::Hold;
+        }
+        let trigger = budget_bytes.saturating_mul(self.spill_trigger_pct) / 100;
+        let target = budget_bytes.saturating_mul(self.spill_target_pct) / 100;
+        let restore = budget_bytes.saturating_mul(self.restore_below_pct) / 100;
+        if used_bytes >= trigger {
+            self.spilling = true;
+            return ReverseRebarAction::Spill(used_bytes.saturating_sub(target));
+        }
+        if used_bytes < restore {
+            self.spilling = false;
+            return ReverseRebarAction::Restore(restore.saturating_sub(used_bytes));
+        }
+        ReverseRebarAction::Hold
+    }
 }

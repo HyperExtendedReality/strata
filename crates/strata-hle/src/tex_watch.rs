@@ -30,7 +30,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use strata_shader::fast_hash::HashMap;
+use strata_shader::fast_hash::{HashMap, HashSet};
 
 const BLOCK: u64 = crate::phys_section::PAGE;
 /// How long blocks an asynchronous system call writes stay unarmed.
@@ -47,9 +47,20 @@ struct Armed {
     at: Vec<(u64, u32)>,
 }
 
+/// Write-watched 2 MiB cold chunk size (32 × 64 KiB blocks) and 8 MiB
+/// coalesced `GetWriteWatch` poll window.
+const COLD_CHUNK: u64 = 2 << 20;
+const WW_WINDOW: u64 = 8 << 20;
+const WW_COALESCE_INTERVAL: Duration = Duration::from_millis(2);
+
 #[derive(Default)]
 struct State {
     epochs: HashMap<Key, u64>,
+    /// Per-2 MiB chunk write count for write-watched allocations; a zero entry
+    /// means all 32 blocks in the chunk have epoch 0 and hash in O(1).
+    chunk_epochs: HashMap<u64, u64>,
+    /// Last coalesced `GetWriteWatch` poll per 8 MiB window: `(generation, when)`.
+    ww_polled: HashMap<u64, (u64, Instant)>,
     armed: HashMap<Key, Armed>,
     /// Armed addresses, to the memory they show.
     by_address: HashMap<u64, Key>,
@@ -58,6 +69,39 @@ struct State {
     /// Write-watched allocations: base to (length, generation).
     allocs: std::collections::BTreeMap<u64, (u64, u64)>,
     next_gen: u64,
+    /// Block addresses previously confirmed to be committed `PAGE_READWRITE`
+    /// (`0x04`), so re-arms can skip `VirtualQuery`.
+    known_rw: HashSet<u64>,
+}
+
+const MAX_KNOWN_RW: usize = 262_144;
+
+fn note_known_rw(s: &mut State, at: u64, old: u32) {
+    if old == 0x04 {
+        if s.known_rw.len() >= MAX_KNOWN_RW {
+            s.known_rw.clear();
+        }
+        s.known_rw.insert(at);
+    } else {
+        s.known_rw.remove(&at);
+    }
+}
+
+fn clear_known_rw_range(s: &mut State, base: u64, len: u64) {
+    if s.known_rw.is_empty() || len == 0 {
+        return;
+    }
+    let first = base & !(BLOCK - 1);
+    let end = base.saturating_add(len);
+    if end.saturating_sub(first) / BLOCK > s.known_rw.len() as u64 {
+        s.known_rw.retain(|&a| a < first || a >= end);
+        return;
+    }
+    let mut at = first;
+    while at < end {
+        s.known_rw.remove(&at);
+        at += BLOCK;
+    }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -230,6 +274,8 @@ pub fn allocated(base: u64, len: u64) {
         s.next_gen += 1;
         let g = s.next_gen;
         s.allocs.insert(base, (len, g));
+        clear_chunk_range(s, base, len);
+        clear_known_rw_range(s, base, len);
         disarm_range(s, base, len);
     });
     bump_epoch_range(base, len);
@@ -244,6 +290,8 @@ pub fn freed(base: u64) {
         let removed = s.allocs.remove(&base);
         // Other memory may be there next, with nothing to open it.
         if let Some((len, _)) = removed {
+            clear_chunk_range(s, base, len);
+            clear_known_rw_range(s, base, len);
             disarm_range(s, base, len);
         }
         removed
@@ -260,24 +308,91 @@ fn alloc_of(s: &State, va: u64, end: u64) -> Option<(u64, u64)> {
     (end <= b + l).then_some((b, g))
 }
 
-/// Takes the pages written in `[first, end)` (block aligned, inside one
-/// write-watched allocation) since the last look into the blocks' epochs,
-/// and gives the range's token. Called under the lock: looks are ordered.
-fn write_watched(s: &mut State, first: u64, end: u64, generation: u64) -> Option<u64> {
-    let mut written = Vec::new();
-    if !os::take_written(first, end - first, &mut written) {
-        return None;
+fn clear_chunk_range(s: &mut State, base: u64, len: u64) {
+    if len == 0 {
+        return;
     }
-    for page in written {
-        *s.epochs.entry((0, page & !(BLOCK - 1))).or_default() += 1;
+    let end = base.saturating_add(len);
+    if !s.chunk_epochs.is_empty() {
+        let first_c = base & !(COLD_CHUNK - 1);
+        s.chunk_epochs.retain(|&c, _| c < first_c || c >= end);
     }
+    if !s.ww_polled.is_empty() {
+        let first_w = base & !(WW_WINDOW - 1);
+        s.ww_polled.retain(|&w, _| w < first_w || w >= end);
+    }
+}
+
+fn note_written_pages(s: &mut State, pages: &[u64]) {
+    for &page in pages {
+        let blk = page & !(BLOCK - 1);
+        *s.epochs.entry((0, blk)).or_default() += 1;
+        *s.chunk_epochs.entry(blk & !(COLD_CHUNK - 1)).or_default() += 1;
+    }
+}
+
+/// Computes the write-watched token for `[first, end)` using O(1) folding for
+/// untouched 2 MiB chunks and falling back to per-block epochs for dirty chunks.
+fn write_watched_token(s: &State, first: u64, end: u64, generation: u64) -> u64 {
     let mut t = mix(0, (usize::MAX, generation), 0);
     let mut at = first;
     while at < end {
+        if at & (COLD_CHUNK - 1) == 0
+            && at.saturating_add(COLD_CHUNK) <= end
+            && s.chunk_epochs.get(&at).copied().unwrap_or(0) == 0
+        {
+            t = mix(t, (usize::MAX - 1, at), 0);
+            at += COLD_CHUNK;
+            continue;
+        }
         t = mix(t, (0, at), s.epochs.get(&(0, at)).copied().unwrap_or(0));
         at += BLOCK;
     }
-    Some(t | 1)
+    t | 1
+}
+
+/// Takes the pages written in `[first, end)` (block aligned, inside one
+/// write-watched allocation `[alloc_base, alloc_base + alloc_len)`) since the
+/// last look into the blocks' epochs, and gives the range's token. Coalesces
+/// non-forced polls across the enclosing 8 MiB window to cut `GetWriteWatch`
+/// syscall overhead. Called under the lock: looks are ordered.
+fn write_watched(
+    s: &mut State,
+    alloc_base: u64,
+    alloc_len: u64,
+    first: u64,
+    end: u64,
+    generation: u64,
+    force_poll: bool,
+) -> Option<u64> {
+    let alloc_end = alloc_base.saturating_add(alloc_len);
+    let win_start = (first & !(WW_WINDOW - 1)).max(alloc_base);
+    let win_end = (end.next_multiple_of(WW_WINDOW)).min(alloc_end);
+    let now = Instant::now();
+    let skip_poll = !force_poll
+        && win_end.saturating_sub(win_start) <= WW_WINDOW
+        && s.ww_polled.get(&win_start).is_some_and(|&(g, at)| {
+            g == generation && now.duration_since(at) < WW_COALESCE_INTERVAL
+        });
+    if !skip_poll {
+        let (poll_start, poll_end) = if win_end.saturating_sub(win_start) <= WW_WINDOW {
+            (win_start, win_end)
+        } else {
+            (first, end)
+        };
+        let mut written = Vec::new();
+        if !os::take_written(poll_start, poll_end - poll_start, &mut written) {
+            return None;
+        }
+        note_written_pages(s, &written);
+        if poll_end.saturating_sub(poll_start) <= WW_WINDOW {
+            if s.ww_polled.len() >= 4096 {
+                s.ww_polled.clear();
+            }
+            s.ww_polled.insert(poll_start, (generation, now));
+        }
+    }
+    Some(write_watched_token(s, first, end, generation))
 }
 
 /// Writes and arms so far (for the stats line).
@@ -287,6 +402,7 @@ pub fn counts() -> (u64, u64) {
 
 /// Disarms the blocks armed in `[base, base + len)`.
 fn disarm_range(s: &mut State, base: u64, len: u64) {
+    clear_known_rw_range(s, base, len);
     if s.by_address.is_empty() {
         return;
     }
@@ -347,6 +463,7 @@ pub fn slot_changing(at: u64) {
         return;
     }
     with(|s| {
+        s.known_rw.remove(&at);
         if let Some(key) = s.by_address.get(&at).copied() {
             disarm(s, key);
         }
@@ -490,9 +607,21 @@ fn watch_allocated(block: u64) -> Option<bool> {
         if s.armed.contains_key(&key) {
             return Some(true);
         }
-        let Some(old) = os::arm(block) else {
+        let armed_old = if s.known_rw.contains(&block) {
+            match os::arm_known_rw(block) {
+                Some(old) => Some(old),
+                None => {
+                    s.known_rw.remove(&block);
+                    os::arm(block)
+                }
+            }
+        } else {
+            os::arm(block)
+        };
+        let Some(old) = armed_old else {
             return Some(false);
         };
+        note_known_rw(s, block, old);
         s.by_address.insert(block, key);
         s.armed.insert(
             key,
@@ -512,7 +641,10 @@ pub fn page_showing(key: Key) {
         return;
     }
     with(|s| {
-        if s.armed.contains_key(&key) {
+        if let Some(armed) = s.armed.get(&key) {
+            for &(a, _) in &armed.at {
+                s.known_rw.remove(&a);
+            }
             disarm(s, key);
         }
     });
@@ -922,7 +1054,10 @@ pub fn token(va: u64, len: u64) -> Option<u64> {
         if let Some((b, generation)) = alloc_of(s, va, end) {
             let l = s.allocs[&b].0;
             let wend = end.next_multiple_of(BLOCK).min(b + l);
-            return (write_watched(s, first.max(b), wend, generation), true);
+            return (
+                write_watched(s, b, l, first.max(b), wend, generation, false),
+                true,
+            );
         }
         let mut t = 0u64;
         let mut at = first;
@@ -995,7 +1130,7 @@ pub fn arm(va: u64, len: u64) -> Option<u64> {
             let l = s.allocs[&b].0;
             let first = (va & !(BLOCK - 1)).max(b);
             let wend = end.next_multiple_of(BLOCK).min(b + l);
-            Some(write_watched(s, first, wend, generation))
+            Some(write_watched(s, b, l, first, wend, generation, true))
         });
         if let Some(t) = watched {
             if t.is_some() {
@@ -1015,7 +1150,7 @@ pub fn arm(va: u64, len: u64) -> Option<u64> {
     if let Some(end) = va.checked_add(len) {
         let first = va & !(BLOCK - 1);
         let n_blocks = end.saturating_sub(first).div_ceil(BLOCK);
-        if n_blocks <= 16 {
+        if n_blocks <= 64 {
             let fast_token = with(|s| {
                 if !s.held.is_empty() {
                     let now = Instant::now();
@@ -1072,8 +1207,22 @@ pub fn arm(va: u64, len: u64) -> Option<u64> {
             if !s.armed.contains_key(key) {
                 let mut done = Vec::with_capacity(addresses.len());
                 for &a in addresses {
-                    match os::arm(a) {
-                        Some(old) => done.push((a, old)),
+                    let armed_old = if s.known_rw.contains(&a) {
+                        match os::arm_known_rw(a) {
+                            Some(old) => Some(old),
+                            None => {
+                                s.known_rw.remove(&a);
+                                os::arm(a)
+                            }
+                        }
+                    } else {
+                        os::arm(a)
+                    };
+                    match armed_old {
+                        Some(old) => {
+                            note_known_rw(s, a, old);
+                            done.push((a, old));
+                        }
                         None => {
                             for (a, old) in done {
                                 os::protect(a, old);
@@ -1278,6 +1427,25 @@ pub(crate) mod os {
         (unsafe { VirtualProtect(at as *mut c_void, BLOCK as usize, read_only, &mut old) } != 0)
             .then_some(old)
     }
+
+    /// Fast path for a block previously confirmed to be committed `PAGE_READWRITE`
+    /// (`0x04`): skips `VirtualQuery` and calls `VirtualProtect` directly. If the
+    /// prior protection is no longer `0x04`, restores `old` and returns `None` so
+    /// the caller falls back to [`arm`].
+    pub fn arm_known_rw(at: u64) -> Option<u32> {
+        let mut old = 0;
+        // SAFETY: previously confirmed committed block of title memory; if its
+        // protection changed we restore it immediately and fall back to `arm`.
+        if unsafe { VirtualProtect(at as *mut c_void, BLOCK as usize, 0x02, &mut old) } == 0 {
+            return None;
+        }
+        if old == 0x04 {
+            return Some(old);
+        }
+        let mut _ignored = 0;
+        unsafe { VirtualProtect(at as *mut c_void, BLOCK as usize, old, &mut _ignored) };
+        None
+    }
 }
 
 #[cfg(not(windows))]
@@ -1293,6 +1461,9 @@ pub(crate) mod os {
     }
     pub fn protect(_at: u64, _protection: u32) {}
     pub fn arm(_at: u64) -> Option<u32> {
+        None
+    }
+    pub fn arm_known_rw(_at: u64) -> Option<u32> {
         None
     }
     pub fn protection(_at: u64) -> Option<u32> {
@@ -1407,5 +1578,52 @@ mod tests {
                 "plane {i} token must update immediately after sequential video_written"
             );
         }
+    }
+
+    #[test]
+    fn known_rw_tracks_rw_blocks_and_clears_ranges() {
+        let mut s = State::default();
+        note_known_rw(&mut s, 0x1000_0000, 0x04);
+        note_known_rw(&mut s, 0x1001_0000, 0x04);
+        note_known_rw(&mut s, 0x1002_0000, 0x40);
+        assert!(s.known_rw.contains(&0x1000_0000));
+        assert!(s.known_rw.contains(&0x1001_0000));
+        assert!(!s.known_rw.contains(&0x1002_0000));
+        // Non-RW replaces RW entry.
+        note_known_rw(&mut s, 0x1001_0000, 0x40);
+        assert!(!s.known_rw.contains(&0x1001_0000));
+        // Range clear removes overlapping entries only (including huge ranges).
+        note_known_rw(&mut s, 0x1003_0000, 0x04);
+        clear_known_rw_range(&mut s, 0x1000_0000, BLOCK);
+        assert!(!s.known_rw.contains(&0x1000_0000));
+        assert!(s.known_rw.contains(&0x1003_0000));
+        clear_known_rw_range(&mut s, 0x1000_0000, 1 << 40);
+        assert!(s.known_rw.is_empty());
+    }
+
+    #[test]
+    fn cold_2mib_chunk_hash_invalidates_on_single_page_write() {
+        let mut s = State::default();
+        let base = 0x20_0000_0000u64; // 2 MiB aligned
+        let end = base + COLD_CHUNK;
+        let t_cold1 = write_watched_token(&s, base, end, 7);
+        let t_cold2 = write_watched_token(&s, base, end, 7);
+        assert_eq!(t_cold1, t_cold2);
+        // Touch a single 64 KiB page inside the 2 MiB chunk.
+        note_written_pages(&mut s, &[base + 5 * BLOCK]);
+        let t_dirty = write_watched_token(&s, base, end, 7);
+        assert_ne!(
+            t_cold1, t_dirty,
+            "single page write must invalidate cold chunk token"
+        );
+        // An unrelated chunk remains cold and clearing removes journal entries.
+        let other = base + COLD_CHUNK;
+        assert_eq!(s.chunk_epochs.get(&other).copied().unwrap_or(0), 0);
+        clear_chunk_range(&mut s, base, COLD_CHUNK);
+        assert!(!s.chunk_epochs.contains_key(&base));
+        assert_eq!(
+            write_watched_token(&s, base, end, 8),
+            write_watched_token(&s, base, end, 8)
+        );
     }
 }

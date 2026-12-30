@@ -8,13 +8,76 @@
 //! nothing happened to those (`strata_gpu::texture`, `texture_memo.rs`).
 
 use crate::d3d12x::{PipelineEntry, StageSgprs};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use strata_gpu::images::ImageBindings;
-use strata_gpu::texture::RunAnswers;
+use strata_gpu::texture::{LookupRef, RunAnswers};
 use strata_shader::resource::{ImageBinding, Number, Origin, ResourceKind};
 
+/// Inline stack buffer for `Asked::tables` / `Asked::numbers` with `Vec` overflow
+/// fallback so `Asked::of` performs zero heap allocations on the hot path.
+#[derive(Clone, Debug)]
+enum SmallWords<const N: usize> {
+    Inline { buf: [u32; N], len: usize },
+    Heap(Vec<u32>),
+}
+
+impl<const N: usize> Default for SmallWords<N> {
+    fn default() -> Self {
+        Self::Inline {
+            buf: [0; N],
+            len: 0,
+        }
+    }
+}
+
+impl<const N: usize> SmallWords<N> {
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, v: u32) {
+        match self {
+            Self::Inline { buf, len } if *len < N => {
+                buf[*len] = v;
+                *len += 1;
+            }
+            Self::Inline { buf, len } => {
+                let mut heap = Vec::with_capacity(N * 2);
+                heap.extend_from_slice(&buf[..*len]);
+                heap.push(v);
+                *self = Self::Heap(heap);
+            }
+            Self::Heap(heap) => heap.push(v),
+        }
+    }
+
+    #[inline]
+    fn extend_pair(&mut self, a: u32, b: u32) {
+        self.push(a);
+        self.push(b);
+    }
+
+    #[inline]
+    fn to_vec(&self) -> Vec<u32> {
+        self.as_slice().to_vec()
+    }
+}
+
+impl<const N: usize> PartialEq<[u32]> for SmallWords<N> {
+    #[inline]
+    fn eq(&self, other: &[u32]) -> bool {
+        self.as_slice() == other
+    }
+}
+
 /// Programs' answers kept at once.
-const KEPT: usize = 48;
+const KEPT: usize = 192;
 /// One of so many is worked out again as well.
 const CHECK_ONE_OF: u64 = 256;
 
@@ -73,7 +136,11 @@ impl Regs {
         }
     }
 
-    fn put(self, (sgprs, hi): (&[u32; 32], &[u32; 32]), to: &mut Vec<u32>) {
+    fn put_small<const N: usize>(
+        self,
+        (sgprs, hi): (&[u32; 32], &[u32; 32]),
+        to: &mut SmallWords<N>,
+    ) {
         let mut read = self.read;
         let mut lone = self.lone;
         while lone != 0 {
@@ -85,9 +152,16 @@ impl Regs {
         to.push(read);
         while read != 0 {
             let k = read.trailing_zeros() as usize;
-            to.extend([sgprs[k], hi[k]]);
+            to.extend_pair(sgprs[k], hi[k]);
             read &= read - 1;
         }
+    }
+
+    #[cfg(test)]
+    fn put(self, (sgprs, hi): (&[u32; 32], &[u32; 32]), to: &mut Vec<u32>) {
+        let mut small = SmallWords::<64>::default();
+        self.put_small((sgprs, hi), &mut small);
+        to.extend_from_slice(small.as_slice());
     }
 }
 
@@ -148,19 +222,42 @@ impl BindRegs {
     }
 }
 
+/// Compact inline bitmask for up to 64 picked material whole-number flags
+/// (zero heap allocation on ~73k material switches per 15 s).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WholeMask {
+    bits: u64,
+    len: u8,
+}
+
+impl WholeMask {
+    #[inline]
+    pub(crate) fn push(&mut self, is_whole: bool) -> bool {
+        if self.len >= 64 {
+            return false;
+        }
+        if is_whole {
+            self.bits |= 1u64 << self.len;
+        }
+        self.len += 1;
+        true
+    }
+}
+
 struct Kept {
     program: (*const (), u64, u64),
     tables: Vec<u32>,
     numbers: Vec<u32>,
     /// Whether the picked ones were of whole numbers, which sets the sampler.
-    whole: Vec<bool>,
+    whole: WholeMask,
     answers: RunAnswers,
-    bindings: ImageBindings,
+    bindings: Rc<ImageBindings>,
 }
 
 #[derive(Default)]
 struct Run {
     kept: Vec<Kept>,
+    by_prog: strata_shader::fast_hash::HashMap<(*const (), u64, u64), Vec<usize>>,
     next: usize,
 }
 
@@ -172,6 +269,7 @@ thread_local! {
 pub(crate) fn end() {
     RUN.with_borrow_mut(|r| {
         r.kept.clear();
+        r.by_prog.clear();
         r.next = 0;
     });
 }
@@ -213,8 +311,8 @@ pub(crate) fn enabled() -> bool {
 /// What a draw's bindings are told by.
 pub(crate) struct Asked {
     program: (*const (), u64, u64),
-    tables: Vec<u32>,
-    numbers: Vec<u32>,
+    tables: SmallWords<64>,
+    numbers: SmallWords<32>,
 }
 
 impl Asked {
@@ -232,15 +330,15 @@ impl Asked {
             1 => Some((&geometry.sgprs, &geometry.hi)),
             _ => geometry.extra.get(k - 2).map(|(s, h)| (s, h)),
         };
-        let (mut tables, mut numbers) = (Vec::with_capacity(48), Vec::new());
+        let (mut tables, mut numbers) = (SmallWords::<64>::default(), SmallWords::<32>::default());
         for (k, r) in stages.iter().enumerate() {
             if *r != Regs::default() {
-                r.put(words(k)?, &mut tables);
+                r.put_small(words(k)?, &mut tables);
             }
         }
         for (k, r) in regs.picks.iter().enumerate() {
             if *r != Regs::default() {
-                r.put(words(k)?, &mut numbers);
+                r.put_small(words(k)?, &mut numbers);
             }
         }
         Some(Self {
@@ -254,65 +352,114 @@ impl Asked {
         })
     }
 
-    /// The bindings kept for them, if they still hold (`holds`). `pick` enters
-    /// the materials anew where only those are others, and says which are of
-    /// whole numbers.
-    pub(crate) fn find(
+    /// The bindings kept for them, if they still hold (`holds`), returned as a
+    /// shared `Rc<ImageBindings>` with zero `Vec` cloning on the hit path.
+    /// `set_lookup` computes the updated `LookupRef` (when the shader uses
+    /// lookups) and mutates `Kept::bindings.lookup` in place while `strong_count == 1`.
+    pub(crate) fn find_shared(
         &self,
         holds: impl FnOnce(&mut RunAnswers) -> bool,
-        pick: impl FnOnce() -> Option<Vec<bool>>,
-    ) -> Option<ImageBindings> {
+        pick: impl FnOnce() -> Option<WholeMask>,
+        set_lookup: impl FnOnce() -> Result<Option<LookupRef>, String>,
+    ) -> Result<Option<Rc<ImageBindings>>, String> {
         RUN.with_borrow_mut(|run| {
-            let mut programs = false;
-            let Some(k) = run.kept.iter_mut().find(|k| {
-                let same = k.program == self.program;
-                programs |= same;
-                same && k.tables == self.tables
-            }) else {
-                count(3 + usize::from(programs));
-                return None;
+            let Some(indices) = run.by_prog.get(&self.program) else {
+                count(3);
+                return Ok(None);
             };
+            let Some(&idx) = indices
+                .iter()
+                .find(|&&i| run.kept[i].tables.as_slice() == self.tables.as_slice())
+            else {
+                count(4);
+                return Ok(None);
+            };
+            let k = &mut run.kept[idx];
             if !holds(&mut k.answers) {
                 count(5);
-                return None;
+                return Ok(None);
             }
             // (Materials others pushed out are entered again as well.)
-            let other = k.numbers != self.numbers;
+            let other = k.numbers.as_slice() != self.numbers.as_slice();
             if std::mem::take(&mut k.answers.renewed) || other {
-                if pick().as_ref() != Some(&k.whole) {
+                if pick() != Some(k.whole) {
                     count(6);
-                    return None;
+                    return Ok(None);
                 }
                 if other {
-                    k.numbers.clone_from(&self.numbers);
+                    k.numbers.clear();
+                    k.numbers.extend_from_slice(self.numbers.as_slice());
                     count(1);
                 }
             }
+            if let Some(lookup) = set_lookup()? {
+                Rc::make_mut(&mut k.bindings).lookup = Some(lookup);
+            }
             count(0);
-            Some(k.bindings.clone())
+            Ok(Some(Rc::clone(&k.bindings)))
         })
     }
 
-    pub(crate) fn keep(self, whole: Vec<bool>, answers: RunAnswers, bindings: &ImageBindings) {
+    #[cfg(test)]
+    pub(crate) fn find(
+        &self,
+        holds: impl FnOnce(&mut RunAnswers) -> bool,
+        pick: impl FnOnce() -> Option<WholeMask>,
+    ) -> Option<ImageBindings> {
+        self.find_shared(holds, pick, || Ok(None))
+            .ok()
+            .flatten()
+            .map(|rc| (*rc).clone())
+    }
+
+    pub(crate) fn keep(
+        self,
+        whole: WholeMask,
+        answers: RunAnswers,
+        bindings: ImageBindings,
+    ) -> Rc<ImageBindings> {
+        let rc = Rc::new(bindings);
         let new = Kept {
             program: self.program,
-            tables: self.tables,
-            numbers: self.numbers,
+            tables: self.tables.to_vec(),
+            numbers: self.numbers.to_vec(),
             whole,
             answers,
-            bindings: bindings.clone(),
+            bindings: Rc::clone(&rc),
         };
         RUN.with_borrow_mut(|run| {
-            let same = |k: &Kept| k.program == new.program && k.tables == new.tables;
-            if let Some(k) = run.kept.iter().position(same) {
-                run.kept[k] = new;
-            } else if run.kept.len() < KEPT {
-                run.kept.push(new);
-            } else {
-                run.kept[run.next] = new;
-                run.next = (run.next + 1) % KEPT;
+            let existing = run.by_prog.get(&new.program).and_then(|v| {
+                v.iter()
+                    .copied()
+                    .find(|&i| run.kept[i].tables == new.tables)
+            });
+            if let Some(i) = existing {
+                run.kept[i] = new;
+                return;
             }
+            let slot = if run.kept.len() < KEPT {
+                let i = run.kept.len();
+                run.kept.push(new);
+                i
+            } else {
+                let i = run.next;
+                let old_prog = run.kept[i].program;
+                if let Some(list) = run.by_prog.get_mut(&old_prog) {
+                    list.retain(|&idx| idx != i);
+                    if list.is_empty() {
+                        run.by_prog.remove(&old_prog);
+                    }
+                }
+                run.kept[i] = new;
+                run.next = (run.next + 1) % KEPT;
+                i
+            };
+            run.by_prog
+                .entry(run.kept[slot].program)
+                .or_default()
+                .push(slot);
         });
+        rc
     }
 }
 
@@ -393,21 +540,42 @@ mod tests {
 
     #[test]
     fn kept_bindings_go_when_tables_materials_or_images_say_so() {
-        let asked = |t: u32, n: u32| Asked {
-            program: (std::ptr::null(), 1, 2),
-            tables: vec![t],
-            numbers: vec![n],
+        let asked = |t: u32, n: u32| {
+            let mut tables = SmallWords::default();
+            tables.push(t);
+            let mut numbers = SmallWords::default();
+            numbers.push(n);
+            Asked {
+                program: (std::ptr::null(), 1, 2),
+                tables,
+                numbers,
+            }
+        };
+        let mask_of = |vals: &[bool]| {
+            let mut m = WholeMask::default();
+            for &v in vals {
+                assert!(m.push(v));
+            }
+            m
         };
         let b = ImageBindings::default();
         end();
-        asked(1, 1).keep(vec![false], RunAnswers::default(), &b);
-        let same = || -> Option<Vec<bool>> { panic!("the same material") };
+        asked(1, 1).keep(mask_of(&[false]), RunAnswers::default(), b);
+        let same = || -> Option<WholeMask> { panic!("the same material") };
         assert!(asked(1, 1).find(|_| true, same).is_some());
         assert!(asked(2, 1).find(|_| true, same).is_none());
         assert!(asked(1, 1).find(|_| false, same).is_none());
-        assert!(asked(1, 2).find(|_| true, || Some(vec![true])).is_none());
+        assert!(
+            asked(1, 2)
+                .find(|_| true, || Some(mask_of(&[true])))
+                .is_none()
+        );
         assert!(asked(1, 2).find(|_| true, || None).is_none());
-        assert!(asked(1, 2).find(|_| true, || Some(vec![false])).is_some());
+        assert!(
+            asked(1, 2)
+                .find(|_| true, || Some(mask_of(&[false])))
+                .is_some()
+        );
         // Entered: known from now on.
         assert!(asked(1, 2).find(|_| true, same).is_some());
         // Something left the shared table: the same material is entered
@@ -420,12 +588,43 @@ mod tests {
         for _ in 0..2 {
             let again = || {
                 entered.set(entered.get() + 1);
-                Some(vec![false])
+                Some(mask_of(&[false]))
             };
             assert!(asked(1, 2).find(left, again).is_some());
         }
         assert_eq!(entered.get(), 1);
         end();
         assert!(asked(1, 2).find(|_| true, same).is_none());
+    }
+
+    #[test]
+    fn keeps_more_than_48_programs_resident_with_indexed_lookup() {
+        end();
+        let b = ImageBindings::default();
+        let no_pick = || -> Option<WholeMask> { None };
+        for i in 0..120u64 {
+            let mut tables = SmallWords::default();
+            tables.push(i as u32);
+            let asked = Asked {
+                program: (std::ptr::null(), i, i.wrapping_add(1)),
+                tables,
+                numbers: SmallWords::default(),
+            };
+            asked.keep(WholeMask::default(), RunAnswers::default(), b.clone());
+        }
+        for i in 0..120u64 {
+            let mut tables = SmallWords::default();
+            tables.push(i as u32);
+            let asked = Asked {
+                program: (std::ptr::null(), i, i.wrapping_add(1)),
+                tables,
+                numbers: SmallWords::default(),
+            };
+            assert!(
+                asked.find(|_| true, no_pick).is_some(),
+                "program {i} evicted"
+            );
+        }
+        end();
     }
 }

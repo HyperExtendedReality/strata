@@ -324,6 +324,9 @@ enum State {
 pub(crate) struct Marking {
     named: std::sync::Mutex<HashMap<u64, u64>>,
     states: std::sync::RwLock<HashMap<u64, State>>,
+    /// Incremented whenever a shader transitions to `State::Made`; `0` means
+    /// no variants exist yet so `made()` can return `None` without locking.
+    made_epoch: std::sync::atomic::AtomicU64,
 }
 
 impl Marking {
@@ -334,22 +337,50 @@ impl Marking {
     }
 
     fn made(&self, spirv: u64) -> Option<Variant> {
-        match self
-            .states
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&spirv)
-        {
-            Some(State::Made(v)) => Some(v.clone()),
-            _ => None,
+        let epoch = self.made_epoch.load(std::sync::atomic::Ordering::Acquire);
+        if epoch == 0 {
+            return None;
         }
+        let ptr = self as *const Self as usize;
+        thread_local! {
+            static L1: std::cell::RefCell<(usize, u64, HashMap<u64, Option<Variant>>)> =
+                std::cell::RefCell::new((0, 0, HashMap::default()));
+        }
+        L1.with_borrow_mut(|(cached_ptr, cached_epoch, map)| {
+            if *cached_ptr != ptr || *cached_epoch != epoch {
+                *cached_ptr = ptr;
+                *cached_epoch = epoch;
+                map.clear();
+            }
+            if let Some(v) = map.get(&spirv) {
+                return v.clone();
+            }
+            let found = match self
+                .states
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&spirv)
+            {
+                Some(State::Made(v)) => Some(v.clone()),
+                _ => None,
+            };
+            if map.len() < 1024 {
+                map.insert(spirv, found.clone());
+            }
+            found
+        })
     }
 
     fn set(&self, spirv: u64, state: State) {
+        let is_made = matches!(state, State::Made(_));
         self.states
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(spirv, state);
+        if is_made {
+            self.made_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 

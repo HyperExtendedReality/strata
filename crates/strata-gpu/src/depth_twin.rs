@@ -42,6 +42,23 @@ pub struct PlanePassWriteback {
 pub struct DepthTwinRegistry {
     next_twin_id: u64,
     twins: HashMap<u64, DepthUavColourTwin>,
+    touched_this_list: std::collections::HashSet<u64>,
+}
+
+/// Returns `true` when per-command-list untouched-plane twin-copy elision is enabled
+/// (`STRATA_TWIN_SAME`, default `true`).
+pub fn twin_same_enabled() -> bool {
+    twin_same_enabled_from(|k| crate::envx::var(k).ok())
+}
+
+pub fn twin_same_enabled_from<F: Fn(&str) -> Option<String>>(get: F) -> bool {
+    match get("STRATA_TWIN_SAME") {
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        None => true,
+    }
 }
 
 impl DepthTwinRegistry {
@@ -49,7 +66,27 @@ impl DepthTwinRegistry {
         Self {
             next_twin_id: 0xF118_0001,
             twins: HashMap::new(),
+            touched_this_list: std::collections::HashSet::new(),
         }
+    }
+
+    /// Starts a new command list scope for untouched-plane twin copy elision.
+    pub fn begin_command_list(&mut self) {
+        self.touched_this_list.clear();
+    }
+
+    /// Records that `depth_resource_id`'s plane was modified in the current command list.
+    pub fn mark_plane_touched(&mut self, depth_resource_id: u64) {
+        self.touched_this_list.insert(depth_resource_id);
+    }
+
+    /// Returns `true` when copying the depth plane into its twin can be elided
+    /// in the current command list because the plane has not been touched and
+    /// `STRATA_TWIN_SAME` is enabled.
+    pub fn can_elide_twin_copy(&self, depth_resource_id: u64) -> bool {
+        twin_same_enabled()
+            && self.twins.contains_key(&depth_resource_id)
+            && !self.touched_this_list.contains(&depth_resource_id)
     }
 
     /// Gets or creates the `R32_UINT` colour twin for `depth_resource_id`.
@@ -141,6 +178,21 @@ mod tests {
 
         let packed = DepthTwinRegistry::pack_d24s8(0x00AB_CDEF, 0x5A);
         assert_eq!(DepthTwinRegistry::unpack_d24s8(packed), (0x00AB_CDEF, 0x5A));
+    }
+
+    #[test]
+    fn twin_same_elides_untouched_plane_within_command_list() {
+        assert!(twin_same_enabled_from(|_| None));
+        assert!(!twin_same_enabled_from(|_| Some("0".into())));
+        let mut reg = DepthTwinRegistry::new();
+        reg.get_or_create(7, 1280, 720, DepthTwinFormat::D24UnormS8Uint);
+        reg.begin_command_list();
+        assert!(reg.can_elide_twin_copy(7));
+        assert!(!reg.can_elide_twin_copy(999));
+        reg.mark_plane_touched(7);
+        assert!(!reg.can_elide_twin_copy(7));
+        reg.begin_command_list();
+        assert!(reg.can_elide_twin_copy(7));
     }
 }
 

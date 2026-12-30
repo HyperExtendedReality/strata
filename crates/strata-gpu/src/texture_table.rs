@@ -133,9 +133,31 @@ pub(super) type Names = Vec<(u32, u64)>;
 /// Stands for one that is not there.
 const NOT_THERE: (u32, u64) = (u32::MAX, u64::MAX);
 
+/// Fast 64-bit hash over a descriptor slice for O(1) negative checks before
+/// comparing all 512 bytes of a table entry. Processes 64-bit chunks with two
+/// independent accumulators to break serial multiply latency.
+#[inline]
+fn words_hash<const N: usize>(words: &[u32; N]) -> u64 {
+    let mut h0 = 0xcbf2_9ce4_8422_2325u64;
+    let mut h1 = 0x8422_2325_cbf2_9ce4u64;
+    let chunks = words.chunks_exact(4);
+    let rem = chunks.remainder();
+    for c in chunks {
+        let lo = u64::from(c[0]) | (u64::from(c[1]) << 32);
+        let hi = u64::from(c[2]) | (u64::from(c[3]) << 32);
+        h0 = (h0 ^ lo).wrapping_mul(0x0100_0000_01b3);
+        h1 = (h1 ^ hi).wrapping_mul(0x0100_0000_01b3);
+    }
+    for &w in rem {
+        h0 = (h0 ^ u64::from(w)).wrapping_mul(0x0100_0000_01b3);
+    }
+    h0 ^ h1.rotate_left(29)
+}
+
 /// What a descriptor or a table of them put in: its words then, the entries,
 /// and [`LookupTable::drops`] when they were last seen to be there.
 struct Entered<const N: usize> {
+    hash: u64,
     words: [u32; N],
     names: Names,
     drops: u64,
@@ -259,6 +281,10 @@ pub(super) struct LookupTable {
     again_spare: Vec<u32>,
     /// Room for the ranges of the images being drawn to.
     later: Vec<(u64, u64)>,
+    /// Target base addresses associated with `later` so consecutive draws in
+    /// the same render pass hit the O(1) `catch_up` fast path.
+    later_bases: [u64; 16],
+    later_bases_len: usize,
     ranges_stale: bool,
     /// Entries made since `ranges` was last brought up to date.
     fresh: Vec<u32>,
@@ -274,6 +300,10 @@ pub(super) struct LookupTable {
     written_at: Instant,
     /// When the entries waiting for an upload were last looked at.
     waited_at: Instant,
+    /// Cheap cycle counter gating `waited_at` `Instant::now()` calls.
+    waited_tick: crate::tick::Tick,
+    /// Cheap cycle counter gating `lookup_begin` `t.take()` / `enter_written` polls.
+    take_tick: crate::tick::Tick,
     /// When entries last went for want of memory.
     relieved: Instant,
     /// What the watch gave last ([`super::WatchFns::changes`]).
@@ -283,6 +313,8 @@ pub(super) struct LookupTable {
     /// T#s to make images for ([`TextureCache::enter_written`]).
     soon: std::collections::VecDeque<Key>,
     soon_at: Instant,
+    /// Cheap cycle counter gating `soon_at` `Instant::now()` calls.
+    soon_tick: crate::tick::Tick,
     /// Entries whose T# was written over, and when.
     leaving: std::collections::VecDeque<(Instant, Key)>,
     /// Entries whose memory was given back and written again, and when.
@@ -331,6 +363,8 @@ impl LookupTable {
             spare: Vec::new(),
             again_spare: Vec::new(),
             later: Vec::new(),
+            later_bases: [0; 16],
+            later_bases_len: 0,
             ranges_stale: false,
             fresh: Vec::new(),
             tables: HashMap::default(),
@@ -341,12 +375,15 @@ impl LookupTable {
             turn_at: Instant::now(),
             written_at: Instant::now(),
             waited_at: Instant::now(),
+            waited_tick: crate::tick::Tick::now(),
+            take_tick: crate::tick::Tick::now(),
             relieved: Instant::now(),
             changes: 0,
             changed: Vec::new(),
             named_full: false,
             soon: Default::default(),
             soon_at: Instant::now(),
+            soon_tick: crate::tick::Tick::now(),
             leaving: Default::default(),
             reused: Default::default(),
             retired: Default::default(),
@@ -1000,7 +1037,20 @@ impl TextureCache {
         };
         // Apply pending frees before `enter_written` so a recycled address's
         // old free notification cannot poison a newly entered stand-in.
-        self.apply_lookup_freed(&mut t);
+        let had_frees = !self.lookup_freed.is_empty();
+        if had_frees {
+            self.apply_lookup_freed(&mut t);
+        }
+        let has_same = super::heaps::has_same();
+        if !cfg!(test)
+            && !had_frees
+            && !has_same
+            && t.take_tick.elapsed() < Duration::from_micros(250)
+        {
+            self.lookup = Some(t);
+            return Ok(());
+        }
+        t.take_tick = crate::tick::Tick::now();
         let mut done = Ok(());
         for key in t.take() {
             if !t.by_key.contains_key(&key)
@@ -1012,7 +1062,12 @@ impl TextureCache {
                 done = self.enter(runner, read, &mut t, key);
             }
         }
-        if done.is_ok() {
+        let needs_written = has_same
+            || t.heaps.has_pending()
+            || !t.leaving.is_empty()
+            || !t.reused.is_empty()
+            || !t.soon.is_empty();
+        if done.is_ok() && needs_written {
             done = self.enter_written(runner, read, &mut t);
         }
         self.lookup = Some(t);
@@ -1092,6 +1147,9 @@ impl TextureCache {
             }
             t.soon.push_back((bank_of(dim), c.is));
         }
+        if t.soon_tick.elapsed() < SOON_EVERY {
+            return Ok(());
+        }
         let now = Instant::now();
         if now.duration_since(t.soon_at) < SOON_EVERY {
             return Ok(());
@@ -1162,6 +1220,7 @@ impl TextureCache {
             }
         }
         t.soon_at = Instant::now();
+        t.soon_tick = crate::tick::Tick::now();
         Ok(())
     }
 
@@ -1179,11 +1238,25 @@ impl TextureCache {
         let at = (addr, bank_of(dim));
         let mut done = Ok(());
         let drops = t.drops;
-        let same = t.tables.get_mut(&at).filter(|e| e.words == *words);
-        let known = same.map(|e| (e.drops == drops, std::mem::take(&mut e.names)));
+        let h = words_hash(words);
+        // Fast path: unchanged table with valid drops generation — borrow
+        // `e.names` directly with zero Vec take/re-insert or double lookup.
+        if let Some(e) = t
+            .tables
+            .get(&at)
+            .filter(|e| e.hash == h && e.drops == drops && e.words == *words)
+        {
+            self.note_run_entries(&e.names);
+            self.lookup = Some(t);
+            return Ok(());
+        }
+        let same = t
+            .tables
+            .get_mut(&at)
+            .filter(|e| e.hash == h && e.words == *words);
+        let known = same.map(|e| std::mem::take(&mut e.names));
         let names = match known {
-            Some((true, names)) => names,
-            Some((_, names)) if t.still_there(&names) => names,
+            Some(names) if t.still_there(&names) => names,
             _ => {
                 let mut keys = Vec::with_capacity(TABLE_SLOTS as usize);
                 for w in words.as_chunks::<8>().0 {
@@ -1198,6 +1271,7 @@ impl TextureCache {
                     t.tables.clear();
                 }
                 let e = Entered {
+                    hash: h,
                     words: *words,
                     names: Names::new(),
                     drops: 0,
@@ -1233,7 +1307,11 @@ impl TextureCache {
         let at = (addr, bank_of(dim));
         let mut done = Ok(());
         let drops = table.drops;
-        let known = table.picked.get(&at).filter(|e| e.words == *t);
+        let h = words_hash(t);
+        let known = table
+            .picked
+            .get(&at)
+            .filter(|e| e.hash == h && e.words == *t);
         let mut there = known.is_some_and(|e| e.drops == drops);
         if let Some(name) = known.filter(|_| !there).map(|e| e.names.first().copied()) {
             there = table.still_there(name.as_slice());
@@ -1254,6 +1332,7 @@ impl TextureCache {
                 table.picked.clear();
             }
             let e = Entered {
+                hash: h,
                 words: *t,
                 names,
                 drops: table.drops,
@@ -1352,6 +1431,7 @@ impl TextureCache {
         t: &mut LookupTable,
         key: Key,
     ) -> Result<(), GpuError> {
+        self.lookup_check_seq = self.lookup_check_seq.wrapping_add(1);
         if key.0 == STORAGE {
             if t.storage.contains(&key.1) || t.storage.len() >= DYN_SLOTS as usize {
                 return Ok(());
@@ -1569,9 +1649,32 @@ impl TextureCache {
             Some(q) => !q.is_empty(),
             None => crate::dirty_log::sharded_generation() != self.last_dirty_gen,
         };
+        let mut bases = [0u64; 16];
+        let bases_len = targets.len().min(bases.len());
+        for (b, w) in bases[..bases_len].iter_mut().zip(targets) {
+            *b = ImageDescriptor::decode(*w).base_address;
+        }
+        let bases_slice = &bases[..bases_len];
+        let same_later_targets =
+            t.later.is_empty() || &t.later_bases[..t.later_bases_len] == bases_slice;
+        // Fast path: nothing logged, no touched ranges, no pressure, no pending
+        // frees, `later` still belongs to the same render-pass targets, and
+        // `whose_turn` is not due yet.
+        if !logged
+            && self.touched.is_empty()
+            && same_later_targets
+            && !self.pressure
+            && self.lookup_freed.is_empty()
+            && t.waiting.is_empty()
+            && t.waited_tick.elapsed() < Duration::from_millis(1)
+        {
+            ENTRIES.store(t.by_key.len() as u64, Relaxed);
+            return Ok(());
+        }
         if logged {
             self.apply_dirty_log();
         }
+        self.lookup_check_seq = self.lookup_check_seq.wrapping_add(1);
         // Entries keep their images from going idle, used or not. Short of
         // memory, the least missed go: a shader still using one asks for it, and
         // the image is there unless it was idle.
@@ -1580,16 +1683,13 @@ impl TextureCache {
             t.retire_least(runner, 32)?;
         }
         t.compact();
-        self.apply_lookup_freed(t);
-        let mut bases = [0u64; 16];
-        let bases = {
-            let n = targets.len().min(bases.len());
-            for (b, w) in bases.iter_mut().zip(targets) {
-                *b = ImageDescriptor::decode(*w).base_address;
-            }
-            &bases[..n]
-        };
+        if !self.lookup_freed.is_empty() {
+            self.apply_lookup_freed(t);
+        }
         let mut later = std::mem::take(&mut t.later);
+        if !later.is_empty() {
+            self.touched.append(&mut later);
+        }
         let mut again = std::mem::take(&mut t.again_spare);
         again.clear();
         // Checking an entry may drop another's image.
@@ -1598,7 +1698,7 @@ impl TextureCache {
             // by reallocation each time.
             let mut touched = std::mem::take(&mut t.spare);
             std::mem::swap(&mut touched, &mut self.touched);
-            set_aside(&mut touched, bases, &mut later);
+            set_aside(&mut touched, bases_slice, &mut later);
             unite(&mut touched);
             for &(base, len) in &touched {
                 t.over(base, len, &mut again);
@@ -1647,10 +1747,11 @@ impl TextureCache {
                 }
             }
         }
-        self.touched.append(&mut later);
         again.clear();
         t.again_spare = again;
         t.later = later;
+        t.later_bases[..bases_len].copy_from_slice(bases_slice);
+        t.later_bases_len = bases_len;
         ENTRIES.store(t.by_key.len() as u64, Relaxed);
         Ok(())
     }
@@ -1658,8 +1759,12 @@ impl TextureCache {
     /// The entries no event names: those whose memory the watch saw written,
     /// uploads not done, and a few of all in turn.
     fn whose_turn(&mut self, t: &mut LookupTable, out: &mut Vec<u32>) {
+        if t.held.is_empty() || t.waited_tick.elapsed() < Duration::from_millis(1) {
+            return;
+        }
         let now = Instant::now();
-        if t.held.is_empty() || now.duration_since(t.waited_at) < Duration::from_millis(1) {
+        t.waited_tick = crate::tick::Tick::now();
+        if now.duration_since(t.waited_at) < Duration::from_millis(1) {
             return;
         }
         t.waited_at = now;

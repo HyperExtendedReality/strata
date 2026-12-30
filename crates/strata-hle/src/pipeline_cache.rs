@@ -165,6 +165,7 @@ fn below_normal_priority() {
 fn below_normal_priority() {}
 
 pub fn flush() {
+    strata_gpu::pipeline_blobs::flush();
     let devices: Vec<_> = RUN
         .lock()
         .unwrap()

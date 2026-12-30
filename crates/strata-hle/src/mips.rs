@@ -481,6 +481,7 @@ fn unreached(address: u64, what: &str) -> ! {
     say(&format!(
         "the title's branch at {address:#x} was reached ({what}), which is not transcribed; stopping"
     ));
+    crate::crash::flush_log(std::time::Duration::from_secs(3));
     std::thread::sleep(std::time::Duration::from_secs(2));
     std::process::abort()
 }

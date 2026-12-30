@@ -3,7 +3,6 @@
 //! acceleration, and OIDN 3 kernel-prediction temporal denoising + 1×–3× supersampling.
 
 use crate::context::GpuError;
-use crate::passes::PassBackend;
 use crate::runner::{BdaBuffer, ComputeRunner};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,13 +95,6 @@ struct TemporalPush {
     reset: u32,
 }
 
-fn spv_words(bytes: &[u8]) -> Vec<u32> {
-    bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
-}
-
 fn as_bytes<T>(val: &T) -> &[u8] {
     // SAFETY: `DenoisePush` and `TemporalPush` are `#[repr(C)]` plain-old-data structs.
     unsafe { std::slice::from_raw_parts((val as *const T).cast::<u8>(), std::mem::size_of::<T>()) }
@@ -143,7 +135,11 @@ impl VkOidnDenoiser {
             return Err(GpuError::Unsupported("zero denoiser extent"));
         }
         if self.config.temporal_supersample || ow != iw || oh != ih {
-            let spv = spv_words(strata_runtime_shaders::OIDN_TEMPORAL_SPV);
+            static TEMPORAL_SPV: std::sync::OnceLock<(u64, Vec<u32>)> = std::sync::OnceLock::new();
+            let (hash, spv) = crate::passes::cached_spirv(
+                &TEMPORAL_SPV,
+                strata_runtime_shaders::OIDN_TEMPORAL_SPV,
+            );
             let push = TemporalPush {
                 color_addr: inputs.color_bda,
                 output_addr: inputs.output_bda,
@@ -158,7 +154,12 @@ impl VkOidnDenoiser {
                 exposure: inputs.exposure.max(1e-4),
                 reset: u32::from(inputs.reset_history || inputs.history_bda == 0),
             };
-            runner.dispatch(&spv, as_bytes(&push), [ow.div_ceil(8), oh.div_ceil(8), 1])?;
+            runner.dispatch_internal_spirv_hashed(
+                hash,
+                spv,
+                as_bytes(&push),
+                [ow.div_ceil(8), oh.div_ceil(8), 1],
+            )?;
             return Ok(OidnStats {
                 used_coop_matrix: false,
                 used_temporal: true,
@@ -182,7 +183,9 @@ impl VkOidnDenoiser {
             OidnQuality::Balanced => 0.80,
             OidnQuality::High => 1.0,
         };
-        let spv = spv_words(strata_runtime_shaders::OIDN_DENOISE_SPV);
+        static DENOISE_SPV: std::sync::OnceLock<(u64, Vec<u32>)> = std::sync::OnceLock::new();
+        let (hash, spv) =
+            crate::passes::cached_spirv(&DENOISE_SPV, strata_runtime_shaders::OIDN_DENOISE_SPV);
         let mut push = DenoisePush {
             color_addr: inputs.color_bda,
             output_addr: inputs.output_bda,
@@ -198,14 +201,24 @@ impl VkOidnDenoiser {
         };
         let mut dispatches = 0u32;
         if self.config.auto_exposure {
-            runner.dispatch(&spv, as_bytes(&push), [1, 1, 1])?;
+            runner.dispatch_internal_spirv_hashed(hash, spv, as_bytes(&push), [1, 1, 1])?;
             dispatches += 1;
         }
         push.mode = 1;
-        runner.dispatch(&spv, as_bytes(&push), [hw.div_ceil(8), hh.div_ceil(8), 1])?;
+        runner.dispatch_internal_spirv_hashed(
+            hash,
+            spv,
+            as_bytes(&push),
+            [hw.div_ceil(8), hh.div_ceil(8), 1],
+        )?;
         dispatches += 1;
         push.mode = 2;
-        runner.dispatch(&spv, as_bytes(&push), [iw.div_ceil(8), ih.div_ceil(8), 1])?;
+        runner.dispatch_internal_spirv_hashed(
+            hash,
+            spv,
+            as_bytes(&push),
+            [iw.div_ceil(8), ih.div_ceil(8), 1],
+        )?;
         dispatches += 1;
 
         let used_coop_matrix =

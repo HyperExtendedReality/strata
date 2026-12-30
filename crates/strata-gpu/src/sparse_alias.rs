@@ -947,7 +947,7 @@ impl ComputeRunner {
             return Err(vk::Result::ERROR_DEVICE_LOST.into());
         }
         let waited = {
-            let _queue = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _queue = self.lock_queue();
             unsafe {
                 let fence = self
                     .device
@@ -1044,7 +1044,7 @@ impl ComputeRunner {
         if !map.contains_key(&resource_va) {
             return Ok(());
         }
-        let queue = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let queue = self.lock_queue();
         let idle = unsafe { self.drain_queue_idle(self.queue) };
         let retired = map.remove(&resource_va);
         drop(queue);
@@ -1383,7 +1383,7 @@ impl ComputeRunner {
             let info = [vk::BindSparseInfo::default().image_binds(&images)];
             let fence = dev.create_fence(&vk::FenceCreateInfo::default(), None)?;
             let result = {
-                let _queue = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _queue = self.lock_queue();
                 dev.queue_bind_sparse(self.queue, &info, fence)
                     .and_then(|()| self.wait_submitted_fence(self.queue, fence))
             };

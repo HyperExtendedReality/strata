@@ -68,10 +68,28 @@ pub(crate) type Key = Box<[u64]>;
 /// key of every slot was 12 KB to build, hash and compare at each draw.
 pub(crate) fn key_into(b: &crate::images::ImageBindings, slots: usize, key: &mut Vec<u64>) {
     key.clear();
-    let n = b.textures.len().max(b.storage.len()).min(slots);
-    for i in 0..n {
-        let tex = b.textures.get(i).copied().flatten();
-        let stor = b.storage.get(i).copied().flatten();
+    let ts = &b.tex_slots;
+    let ss = &b.stor_slots;
+    let (mut ti, mut si) = (0usize, 0usize);
+    while ti < ts.len() || si < ss.len() {
+        let t_slot = ts.get(ti).map_or(usize::MAX, |&s| s as usize);
+        let s_slot = ss.get(si).map_or(usize::MAX, |&s| s as usize);
+        let i = t_slot.min(s_slot);
+        if i >= slots {
+            break;
+        }
+        let tex = if t_slot == i {
+            ti += 1;
+            b.textures.get(i).copied().flatten()
+        } else {
+            None
+        };
+        let stor = if s_slot == i {
+            si += 1;
+            b.storage.get(i).copied().flatten()
+        } else {
+            None
+        };
         if tex.is_none() && stor.is_none() {
             continue;
         }
@@ -348,6 +366,39 @@ mod tests {
         assert!(key_of(&ImageBindings::default(), 64).is_empty());
         // Slots the layout does not have are never written.
         assert!(key_of(&a, 1).is_empty());
+    }
+
+    #[test]
+    fn sparse_key_matches_dense_for_high_and_out_of_order_slots() {
+        let view = |v| vk::ImageView::from_raw(v);
+        let samp = |v| vk::Sampler::from_raw(v);
+        let mut b = ImageBindings::default();
+        b.set_texture(352, view(10), Some(samp(20)));
+        b.set_storage_dim(384, view(30), ImageDim::D3);
+        b.set_texture_dim(3, view(40), None, ImageDim::Cube);
+        b.set_storage(3, view(50));
+        b.set_texture(0, view(60), Some(samp(70)));
+        // Overwrite an existing slot to verify deduplication.
+        b.set_texture(3, view(41), Some(samp(42)));
+        let slots = 400usize;
+        let sparse = key_of(&b, slots);
+        let mut dense = Vec::new();
+        let n = b.textures.len().max(b.storage.len()).min(slots);
+        for i in 0..n {
+            let tex = b.textures.get(i).copied().flatten();
+            let stor = b.storage.get(i).copied().flatten();
+            if tex.is_none() && stor.is_none() {
+                continue;
+            }
+            let class = tex.map_or(0, |t| t.2 as u64 + 1) | stor.map_or(0, |s| s.1 as u64 + 1) << 8;
+            dense.extend_from_slice(&[
+                tex.map_or(0, |t| t.0.as_raw()),
+                tex.and_then(|t| t.1).map_or(0, |s| s.as_raw()),
+                (i as u64) << 32 | class,
+                stor.map_or(0, |s| s.0.as_raw()),
+            ]);
+        }
+        assert_eq!(&*sparse, dense.as_slice());
     }
 
     /// A set may be handed out again only while its key says all it holds.

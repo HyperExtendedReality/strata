@@ -685,6 +685,26 @@ pub type PipelineTable = Arc<Mutex<PipelineMap>>;
 /// Asked at every draw.
 pub(crate) type PipelineMap = strata_shader::fast_hash::HashMap<PipelineKey, PipelineEntry>;
 
+static PIPELINES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+pub(crate) fn bump_pipelines_gen() {
+    PIPELINES_GEN.fetch_add(1, Ordering::AcqRel);
+}
+
+#[inline]
+pub(crate) fn pipelines_gen() -> u64 {
+    PIPELINES_GEN.load(Ordering::Acquire)
+}
+
+/// Whether consecutive single-list executions keep a persistent deferred
+/// Vulkan batch open when write-back deferral is active (`STRATA_COALESCE_LISTS`,
+/// default on; `0` flushes eagerly per list).
+fn coalesce_lists_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !crate::envx::var("STRATA_COALESCE_LISTS").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// Work that fills a pipeline's entry in its device's [`PipelineTable`].
 pub type PipelineJob = Box<dyn FnOnce() + Send>;
 
@@ -1846,6 +1866,7 @@ impl D3D12CommandQueueX {
         }
         let _outer_batch = self.gpu_runner.as_deref().map(|r| r.open_batch());
         batch_raw_writes::clear();
+        crate::bind_run::end();
         for list in lists {
             self.execute_thin_locked_with(list, false);
         }
@@ -2029,6 +2050,7 @@ impl D3D12CommandQueueX {
                 read_buffers: Default::default(),
             },
         );
+        bump_pipelines_gen();
     }
 
     /// Translates a console vertex + pixel shader pair into a graphics
@@ -2043,6 +2065,7 @@ impl D3D12CommandQueueX {
         let quad = self.gpu_runner.as_ref().is_some_and(|r| r.quad_control);
         let entry = translate_graphics(vs_words, ps_words, quad, None)?;
         self.pipelines.lock().unwrap().insert(key, entry);
+        bump_pipelines_gen();
         Ok(())
     }
 
@@ -2066,6 +2089,7 @@ impl D3D12CommandQueueX {
     ) -> Result<(), strata_shader::CompileError> {
         let entry = translate_compute(rdna2_words, workgroup_size)?;
         self.pipelines.lock().unwrap().insert(key, entry);
+        bump_pipelines_gen();
         Ok(())
     }
 
@@ -3771,8 +3795,35 @@ pub(crate) mod batch_raw_writes {
         });
     }
 
+    /// Aggregate `(low, high)` bounds covering all tracked writes across `open`
+    /// and `sent`, or `None` when none exist.
+    pub(crate) fn tracked_bounds(runner: &ComputeRunner) -> Option<(u64, u64)> {
+        with(|s| {
+            if s.looked != s.batches {
+                s.looked = s.batches;
+                s.finished(runner.finished_submissions());
+            }
+            let mut low = u64::MAX;
+            let mut high = 0u64;
+            if s.sent_high != 0 {
+                low = low.min(s.sent_low);
+                high = high.max(s.sent_high);
+            }
+            if let Some((l, h)) = s.open.ranges.bounds() {
+                low = low.min(l);
+                high = high.max(h);
+            }
+            if let Some((l, h)) = s.open.shaders.bounds() {
+                low = low.min(l);
+                high = high.max(h);
+            }
+            (high != 0).then_some((low, high))
+        })
+    }
+
     /// Syncs finished submissions once per draw and returns whether any
     /// tracked writes exist at all.
+    #[allow(dead_code)]
     pub(crate) fn sync_tracked(runner: &ComputeRunner) -> bool {
         with(|s| {
             if s.looked != s.batches {
@@ -3993,6 +4044,15 @@ pub(crate) mod list_timing {
 
     pub(crate) fn add_bind_tex_kind(kind: usize, ns: u64) {
         TEX_SPLIT[kind].0.fetch_add(1, Relaxed);
+        TEX_SPLIT[kind].1.fetch_add(ns, Relaxed);
+        BIND_TEX_NS.fetch_add(ns, Relaxed);
+    }
+
+    pub(crate) fn add_bind_tex_batch(kind: usize, count: u64, ns: u64) {
+        if count == 0 && ns == 0 {
+            return;
+        }
+        TEX_SPLIT[kind].0.fetch_add(count, Relaxed);
         TEX_SPLIT[kind].1.fetch_add(ns, Relaxed);
         BIND_TEX_NS.fetch_add(ns, Relaxed);
     }
@@ -5832,33 +5892,35 @@ impl PipelineEntry {
         out: &mut Vec<(u64, u64)>,
     ) -> bool {
         // A pass's V#s stand side by side in one table.
-        let mut lines = crate::bind_lines::Lines::new();
-        let mut read = |a: u64, dst: &mut [u32]| {
-            lines.read(a, dst, |a, d| mem.dwords_into(a, d)) || mem.dwords_into(a, dst)
-        };
-        for u in &stored.uses {
-            let Some(w) = TitleMemory::descriptor_fixed::<4>(&u.resource, sgprs, &mut read) else {
-                return false;
+        crate::bind_lines::Lines::with_reused(|lines| {
+            let mut read = |a: u64, dst: &mut [u32]| {
+                lines.read(a, dst, |a, d| mem.dwords_into(a, d)) || mem.dwords_into(a, dst)
             };
-            self.trace_table_alternative(&u.resource, sgprs, mem);
-            // A null V#, or one of no records: its stores go nowhere. Taken
-            // for one that cannot be read, each of the title's passes with an
-            // output it does not use counted as having written anywhere
-            // (G279: ~120 a frame).
-            if self.check_store_vsharp(&u.resource, w, sgprs) {
-                out.extend(buffer_range(w));
-            }
-        }
-        stored.picks.iter().all(|p| {
-            picked_vsharps(p, sgprs, mem, &mut |w| {
-                if self.check_store_vsharp(&p.table, w, sgprs)
-                    && let Some(r) = buffer_range(w)
-                    && !out.contains(&r)
-                {
-                    out.push(r);
+            for u in &stored.uses {
+                let Some(w) = TitleMemory::descriptor_fixed::<4>(&u.resource, sgprs, &mut read)
+                else {
+                    return false;
+                };
+                self.trace_table_alternative(&u.resource, sgprs, mem);
+                // A null V#, or one of no records: its stores go nowhere. Taken
+                // for one that cannot be read, each of the title's passes with an
+                // output it does not use counted as having written anywhere
+                // (G279: ~120 a frame).
+                if self.check_store_vsharp(&u.resource, w, sgprs) {
+                    out.extend(buffer_range(w));
                 }
+            }
+            stored.picks.iter().all(|p| {
+                picked_vsharps(p, sgprs, mem, &mut |w| {
+                    if self.check_store_vsharp(&p.table, w, sgprs)
+                        && let Some(r) = buffer_range(w)
+                        && !out.contains(&r)
+                    {
+                        out.push(r);
+                    }
+                })
+                .is_some()
             })
-            .is_some()
         })
     }
 
@@ -7337,7 +7399,7 @@ fn bind_images(
     runner: &ComputeRunner,
     mem: &TitleMemory<'_>,
 ) -> Result<(ImageBindings, Vec<[u32; 8]>), String> {
-    bind_images_staged(entry, sgprs, None, &[], textures, runner, mem)
+    bind_images_staged(entry, sgprs, None, &[], textures, runner, mem, true)
 }
 
 /// The view a store or an atomic (`u`) writes the image of T# `t` through.
@@ -7372,14 +7434,32 @@ fn render_targets_are_probed_only_when_asked() {
     assert!(probe_rt_reads(Some("1".into())));
 }
 
+/// Stack-allocated target T# list for `drawn_to` (avoids per-draw `Vec` alloc).
+struct SmallTargets {
+    items: [[u32; 8]; 9],
+    len: usize,
+}
+
+impl SmallTargets {
+    #[inline]
+    fn as_slice(&self) -> &[[u32; 8]] {
+        &self.items[..self.len]
+    }
+}
+
 /// The T#s of the images a draw renders to.
-fn drawn_to(st: &DrawState) -> Vec<[u32; 8]> {
-    st.colors
-        .iter()
-        .flatten()
-        .chain(&st.depth)
-        .copied()
-        .collect()
+fn drawn_to(st: &DrawState) -> SmallTargets {
+    let mut out = SmallTargets {
+        items: [[0; 8]; 9],
+        len: 0,
+    };
+    for &t in st.colors.iter().flatten().chain(&st.depth) {
+        if out.len < out.items.len() {
+            out.items[out.len] = t;
+            out.len += 1;
+        }
+    }
+    out
 }
 
 /// Binds the first entries of the sampler table at `at`, for the shaders that
@@ -7468,11 +7548,21 @@ fn dispatch_after_its_images<R>(
     f: impl FnOnce() -> R,
 ) -> R {
     let reads = IMAGE_READS.take();
-    let writes: Vec<u64> = writes.iter().map(t_address).collect();
+    let mut writes_stack = [0u64; 8];
+    let writes_heap;
+    let writes_addrs: &[u64] = if writes.len() <= 8 {
+        for (dst, w) in writes_stack.iter_mut().zip(writes) {
+            *dst = t_address(w);
+        }
+        &writes_stack[..writes.len()]
+    } else {
+        writes_heap = writes.iter().map(t_address).collect::<Vec<u64>>();
+        &writes_heap
+    };
     let images = strata_gpu::batch::DispatchImages {
         program: hash,
         reads: &reads,
-        writes: &writes,
+        writes: writes_addrs,
     };
     let r = runner.title_dispatch(images, f);
     if crate::cull_first::is_followed_by_a_wait(hash) {
@@ -7480,6 +7570,24 @@ fn dispatch_after_its_images<R>(
     }
     IMAGE_READS.set(reads);
     r
+}
+
+/// Owned or `bind_run`-cached `ImageBindings` returned by `bind_images_of_draw`.
+enum BoundImages {
+    Owned(ImageBindings),
+    Shared(std::rc::Rc<ImageBindings>),
+}
+
+impl std::ops::Deref for BoundImages {
+    type Target = ImageBindings;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(b) => b,
+            Self::Shared(rc) => rc,
+        }
+    }
 }
 
 /// [`bind_images_staged`] for a draw, or what a draw just before it bound
@@ -7492,7 +7600,7 @@ fn bind_images_of_draw(
     textures: &mut TextureCache,
     runner: &ComputeRunner,
     mem: &TitleMemory<'_>,
-) -> Result<(ImageBindings, Vec<[u32; 8]>), String> {
+) -> Result<(BoundImages, Vec<[u32; 8]>), String> {
     use crate::bind_run;
     let ms = Some((entry.ms_image_count, geo));
     if entry.draw_may_store() {
@@ -7514,7 +7622,8 @@ fn bind_images_of_draw(
     })
     .flatten();
     let Some(asked) = asked else {
-        return bind_images_staged(entry, sgprs, ms, targets, textures, runner, mem);
+        let (b, w) = bind_images_staged(entry, sgprs, ms, targets, textures, runner, mem, false)?;
+        return Ok((BoundImages::Owned(b), w));
     };
     let (_, _, lookups) = bind_meta(entry);
     let read = |a: u64, n: usize| mem.read(a, n);
@@ -7523,7 +7632,7 @@ fn bind_images_of_draw(
         textures.lookup_begin(runner, &read).map_err(failed)?;
     }
     let cell = std::cell::RefCell::new(&mut *textures);
-    let kept = asked.find(
+    let kept = asked.find_shared(
         |a| cell.borrow_mut().run_holds(a),
         || {
             let picked =
@@ -7531,20 +7640,22 @@ fn bind_images_of_draw(
             SGPR_HI.with(|c| c.set(hi));
             picked
         },
-    );
-    if let Some(mut b) = kept {
-        if !bind_run::to_check() {
-            IMAGE_READS.with_borrow_mut(Vec::clear);
+        || {
             if lookups {
-                b.lookup = Some(
-                    textures
-                        .lookup_ref(runner, &read, targets)
-                        .map_err(failed)?,
-                );
+                cell.borrow_mut()
+                    .lookup_ref(runner, &read, targets)
+                    .map(Some)
+                    .map_err(failed)
+            } else {
+                Ok(None)
             }
-            return Ok((b, Vec::new()));
+        },
+    )?;
+    if let Some(b) = kept {
+        if !bind_run::to_check() {
+            return Ok((BoundImages::Shared(b), Vec::new()));
         }
-        let now = bind_images_staged(entry, sgprs, ms, targets, textures, runner, mem)?;
+        let now = bind_images_staged(entry, sgprs, ms, targets, textures, runner, mem, false)?;
         if !bind_run::same(&b, &now.0) {
             bind_run::count(2);
             bind_run::end();
@@ -7562,21 +7673,27 @@ fn bind_images_of_draw(
                 ));
             }
         }
-        return Ok(now);
+        return Ok((BoundImages::Owned(now.0), now.1));
     }
     textures.run_begin();
-    let now = bind_images_staged(entry, sgprs, ms, targets, textures, runner, mem);
+    let now = bind_images_staged(entry, sgprs, ms, targets, textures, runner, mem, false);
     let answers = textures.run_end();
-    if let (Ok((b, writes)), Some(answers)) = (&now, answers)
-        && writes.is_empty()
-    {
-        let whole = pick_materials(entry, sgprs, &hi, geo, textures, runner, mem);
-        SGPR_HI.with(|c| c.set(hi));
-        if let Some(whole) = whole {
-            asked.keep(whole, answers, b);
+    match now {
+        Ok((b, writes)) => {
+            if let Some(answers) = answers
+                && writes.is_empty()
+            {
+                let whole = pick_materials(entry, sgprs, &hi, geo, textures, runner, mem);
+                SGPR_HI.with(|c| c.set(hi));
+                if let Some(whole) = whole {
+                    let rc = asked.keep(whole, answers, b);
+                    return Ok((BoundImages::Shared(rc), writes));
+                }
+            }
+            Ok((BoundImages::Owned(b), writes))
         }
+        Err(e) => Err(e),
     }
-    now
 }
 
 /// Enters the materials a draw's shaders pick from their tables by numbers
@@ -7590,23 +7707,39 @@ fn pick_materials(
     textures: &mut TextureCache,
     runner: &ComputeRunner,
     mem: &TitleMemory<'_>,
-) -> Option<Vec<bool>> {
+) -> Option<crate::bind_run::WholeMask> {
     let read = |a: u64, n: usize| mem.read(a, n);
+    let tracked_bounds = if !cfg!(test) && (runner.batch_pending() || runner.has_in_flight()) {
+        batch_raw_writes::tracked_bounds(runner)
+    } else {
+        None
+    };
     crate::bind_lines::Lines::with_reused(|lines| {
         let mut plain = |a: u64, d: &mut [u32]| {
             let settled = |a: u64, len: usize| {
-                !(runner.batch_pending() || runner.has_in_flight())
-                    || !batch_raw_writes::may_overlap_tracked(Some(runner), a, len as u64 * 4)
+                let bytes = len as u64 * 4;
+                tracked_bounds.is_none_or(|(lo, hi)| {
+                    !(a < hi && a.saturating_add(bytes.max(1)) > lo)
+                        || !batch_raw_writes::may_overlap_tracked(Some(runner), a, bytes)
+                })
             };
             lines.read(a, d, |a, d| settled(a, d.len()) && mem.dwords_into(a, d))
                 || settled(a, d.len()) && mem.dwords_into(a, d)
         };
         let picked = &entry.bind_regs.get()?.picked;
-        let mut whole = Vec::with_capacity(picked.len());
+        let mut whole = crate::bind_run::WholeMask::default();
         for &i in picked {
             let u = &entry.images[i].0;
-            let extra = entry.extra_stages.iter().zip(&geo.extra);
-            let (sgprs, hi) = match extra.clone().find(|(x, _)| x.images.contains(&i)) {
+            let extra = if entry.extra_stages.is_empty() {
+                None
+            } else {
+                entry
+                    .extra_stages
+                    .iter()
+                    .zip(&geo.extra)
+                    .find(|(x, _)| x.images.contains(&i))
+            };
+            let (sgprs, hi) = match extra {
                 Some((_, (s, h))) => (s, h),
                 None if i < entry.ms_image_count => (&geo.sgprs, &geo.hi),
                 None => (sgprs, hi),
@@ -7623,9 +7756,11 @@ fn pick_materials(
                 return None;
             }
             textures.lookup_picked(runner, &read, u.dim, at, &t).ok()?;
-            whole.push(strata_gpu::texture::reads_integer_bits(
+            if !whole.push(strata_gpu::texture::reads_integer_bits(
                 ((t[1] >> 20) & 0x1ff) as u16,
-            ));
+            )) {
+                return None;
+            }
         }
         Some(whole)
     })
@@ -7665,6 +7800,7 @@ fn bind_meta(entry: &PipelineEntry) -> (usize, usize, bool) {
 
 /// [`bind_images`] for a draw to `targets`, where the first `ms.0` images are a mesh program's,
 /// read through its own user SGPRs `ms.1`; the rest through `sgprs`.
+#[allow(clippy::too_many_arguments)]
 fn bind_images_staged(
     entry: &PipelineEntry,
     sgprs: &[u32; 32],
@@ -7673,6 +7809,7 @@ fn bind_images_staged(
     textures: &mut TextureCache,
     runner: &ComputeRunner,
     mem: &TitleMemory<'_>,
+    record_reads: bool,
 ) -> Result<(ImageBindings, Vec<[u32; 8]>), String> {
     let stage_sgprs = sgprs;
     // The pixel shader's high words, as the last `remap_sgprs` left them.
@@ -7686,7 +7823,9 @@ fn bind_images_staged(
     let _restore = RestoreHi(ps_hi);
     let _gpu_label = strata_gpu::gpu_times::label_named("bind images");
     crate::replay_profile::note_thread();
-    IMAGE_READS.with_borrow_mut(Vec::clear);
+    if record_reads {
+        IMAGE_READS.with_borrow_mut(Vec::clear);
+    }
     let mut b = ImageBindings::default();
     let (textures_top, storage_top, lookups) = bind_meta(entry);
     b.reserve(textures_top, storage_top);
@@ -7700,52 +7839,78 @@ fn bind_images_staged(
     // Images whose T# the shader looks up by its words as it runs: read ones
     // are in the shared table, and their own slot holds their sampler;
     // written ones are bound past `DYN_BASE` once all uses are done.
-    let mut looked_up_storage: Vec<strata_shader::resource::ImageDim> = Vec::new();
+    let mut looked_up_storage = [strata_shader::resource::ImageDim::D2; 4];
+    let mut looked_up_storage_len = 0usize;
+    let mut dyn_ns = 0u64;
+    let mut samp_ns = 0u64;
+    let mut tex_split_n = [0u64; 3];
+    let mut tex_split_ns = [0u64; 3];
     if lookups {
         let t_dyn = strata_gpu::tick::Tick::now();
         textures
             .lookup_begin(runner, &read)
             .map_err(|e| format!("looked-up descriptor table: {e}"))?;
-        list_timing::add_bind_dyn(t_dyn.elapsed().as_nanos() as u64);
+        dyn_ns += t_dyn.elapsed().as_nanos() as u64;
     }
+    textures.prepare_bind(runner);
     let track_reads = present_target::wants_reads();
     if track_reads {
         present_target::READS.with(|r| r.borrow_mut().clear());
     }
+    let trace_this = bind_trace_first(entry.spirv_hash);
+    let dump_atlas = atlas_dump_on();
     // Whether the sampler table the shaders pick from is bound.
     let mut sampler_picks_bound = false;
-    let mut has_tracked_writes = !cfg!(test)
-        && (runner.batch_pending() || runner.has_in_flight())
-        && batch_raw_writes::sync_tracked(runner);
-    crate::bind_lines::Lines::with_reused(|lines| {
+    let mut tracked_bounds = if !cfg!(test) && (runner.batch_pending() || runner.has_in_flight()) {
+        batch_raw_writes::tracked_bounds(runner)
+    } else {
+        None
+    };
+    // Track which stage's high-word map is currently loaded in `SGPR_HI` (`0` = ps/cs).
+    let mut cur_stage = 0u8;
+    let res = crate::bind_lines::Lines::with_reused(|lines| {
         // The tables entered for this draw, and word 1 of each one's first T#:
         // a shader that picks ten textures from one table names it ten times.
-        let mut tables: [Option<(u64, strata_shader::resource::ImageDim, u32)>; 4] = [None; 4];
+        let mut tables: [Option<(u64, strata_shader::resource::ImageDim, u32)>; 8] = [None; 8];
         let mut tables_next = 0;
         for (img_i, (u, binding)) in entry.images.iter().enumerate() {
             let extra = ms.and_then(|(_, geo)| {
+                if entry.extra_stages.is_empty() {
+                    return None;
+                }
                 entry
                     .extra_stages
                     .iter()
+                    .enumerate()
                     .zip(&geo.extra)
-                    .find(|(x, _)| x.images.contains(&img_i))
-                    .map(|(_, s)| s)
+                    .find(|((_, x), _)| x.images.contains(&img_i))
+                    .map(|((k, _), s)| (k, s))
             });
             let sgprs = match (ms, extra) {
-                (_, Some((sgprs, hi))) => {
-                    SGPR_HI.with(|c| c.set(*hi));
+                (_, Some((k, (sgprs, hi)))) => {
+                    let st_id = 2 + k as u8;
+                    if cur_stage != st_id {
+                        SGPR_HI.with(|c| c.set(*hi));
+                        cur_stage = st_id;
+                    }
                     sgprs
                 }
                 (Some((n, geo)), None) if img_i < n => {
-                    SGPR_HI.with(|c| c.set(geo.hi));
+                    if cur_stage != 1 {
+                        SGPR_HI.with(|c| c.set(geo.hi));
+                        cur_stage = 1;
+                    }
                     &geo.sgprs
                 }
                 _ => {
-                    SGPR_HI.with(|c| c.set(ps_hi));
+                    if cur_stage != 0 {
+                        SGPR_HI.with(|c| c.set(ps_hi));
+                        cur_stage = 0;
+                    }
                     stage_sgprs
                 }
             };
-            if bind_trace_first(entry.spirv_hash) {
+            if trace_this {
                 let t: Option<[u32; 8]> = TitleMemory::descriptor_fixed::<8>(
                     &u.resource,
                     sgprs,
@@ -7772,7 +7937,7 @@ fn bind_images_staged(
                     tdesc.unwrap_or_else(|| "(not at a fixed place)".into())
                 ));
             }
-            if atlas_dump_on()
+            if dump_atlas
                 && !u.from_table()
                 && let Some(t) = TitleMemory::descriptor_fixed::<8>(
                     &u.resource,
@@ -7784,9 +7949,11 @@ fn bind_images_staged(
             }
             if u.kind == ResourceKind::StorageImage
                 && (u.looked_up() || u.table_looks_up())
-                && !looked_up_storage.contains(&u.dim)
+                && !looked_up_storage[..looked_up_storage_len].contains(&u.dim)
+                && looked_up_storage_len < looked_up_storage.len()
             {
-                looked_up_storage.push(u.dim);
+                looked_up_storage[looked_up_storage_len] = u.dim;
+                looked_up_storage_len += 1;
             }
             if u.looked_up() && !u.in_shared_table() {
                 continue;
@@ -7821,15 +7988,13 @@ fn bind_images_staged(
             }
             let mut read_table = |addr: u64, dst: &mut [u32]| -> bool {
                 let len = dst.len() as u64 * 4;
+                let may_overlap = |bounds: Option<(u64, u64)>, a: u64, l: u64| {
+                    bounds.is_some_and(|(lo, hi)| a < hi && a.saturating_add(l.max(1)) > lo)
+                        && batch_raw_writes::may_overlap_tracked(Some(runner), a, l)
+                };
                 if !cfg!(test)
                     && lines.read(addr, dst, |a, d| {
-                        !(has_tracked_writes
-                            && batch_raw_writes::may_overlap_tracked(
-                                Some(runner),
-                                a,
-                                d.len() as u64 * 4,
-                            ))
-                            && mem.dwords_into(a, d)
+                        !may_overlap(tracked_bounds, a, d.len() as u64 * 4) && mem.dwords_into(a, d)
                     })
                 {
                     return true;
@@ -7845,9 +8010,7 @@ fn bind_images_staged(
                 // [s5+0x2f0] as zeros, and the scene plane stayed black). Only
                 // tracked ranges flush, so the CPU-written heaps of run 269 do
                 // not.
-                if has_tracked_writes
-                    && batch_raw_writes::may_overlap_tracked(Some(runner), addr, len)
-                {
+                if may_overlap(tracked_bounds, addr, len) {
                     batch_raw_writes::check_unsure(runner, |a, d| mem.dwords_into(a, d));
                     let by = match batch_raw_writes::table_writers(addr, len) {
                         Ok(by) => {
@@ -7868,9 +8031,12 @@ fn bind_images_staged(
                                 let new = mem.dwords_into(addr, dst).then_some(&*dst);
                                 let changed = old.as_deref() != new;
                                 batch_raw_writes::note_table_wait(addr, len, &by, changed);
-                                has_tracked_writes = (runner.batch_pending()
-                                    || runner.has_in_flight())
-                                    && batch_raw_writes::sync_tracked(runner);
+                                tracked_bounds = if runner.batch_pending() || runner.has_in_flight()
+                                {
+                                    batch_raw_writes::tracked_bounds(runner)
+                                } else {
+                                    None
+                                };
                             }
                             TABLE_FLUSHES
                                 .fetch_add(u64::from(waited), std::sync::atomic::Ordering::Relaxed);
@@ -7968,7 +8134,7 @@ fn bind_images_staged(
                         b.set_texture(slot, zero, Some(sampler));
                     }
                 }
-                list_timing::add_bind_dyn(t_dyn.elapsed().as_nanos() as u64);
+                dyn_ns += t_dyn.elapsed().as_nanos() as u64;
                 continue;
             }
             if let (Origin::Table { base, offset }, true) = (&u.resource, u.from_table()) {
@@ -8026,7 +8192,9 @@ fn bind_images_staged(
                         ImageBinding::Sampled(_) | ImageBinding::Fetched(_) => {
                             let t_tx = strata_gpu::tick::Tick::now();
                             let made = textures.texture_dim(runner, t, false, u.dim, &read);
-                            note_image_read(&t);
+                            if record_reads {
+                                note_image_read(&t);
+                            }
                             list_timing::add_bind_tex(t_tx.elapsed().as_nanos() as u64);
                             if track_reads {
                                 let d = strata_shader::descriptor::ImageDescriptor::decode(t);
@@ -8204,7 +8372,7 @@ fn bind_images_staged(
                             let s = textures
                                 .sampler_for(runner, sw, u.compare)
                                 .map_err(|e| e.to_string())?;
-                            list_timing::add_bind_samp(t_s.elapsed().as_nanos() as u64);
+                            samp_ns += t_s.elapsed().as_nanos() as u64;
                             Some(s)
                         }
                         _ => None,
@@ -8212,17 +8380,13 @@ fn bind_images_staged(
                     // A null T# (format 0) reads zeros on the console; one Strata
                     // cannot make a view of reads the default image the same way.
                     let t_tx = strata_gpu::tick::Tick::now();
-                    let hits = strata_gpu::texture::bind_stats::clean_count();
-                    let made = textures.texture_dim(runner, t, false, u.dim, &read);
-                    note_image_read(&t);
-                    list_timing::add_bind_tex_kind(
-                        if strata_gpu::texture::bind_stats::clean_count() != hits {
-                            1
-                        } else {
-                            2
-                        },
-                        t_tx.elapsed().as_nanos() as u64,
-                    );
+                    let made = textures.texture_dim_counted(runner, t, u.dim, &read);
+                    if record_reads {
+                        note_image_read(&t);
+                    }
+                    let kind = if matches!(made, Ok((_, true))) { 1 } else { 2 };
+                    tex_split_n[kind] += 1;
+                    tex_split_ns[kind] += t_tx.elapsed().as_nanos() as u64;
                     if track_reads {
                         let d = strata_shader::descriptor::ImageDescriptor::decode(t);
                         present_target::READS.with(|r| {
@@ -8236,7 +8400,7 @@ fn bind_images_staged(
                         });
                     }
                     match made {
-                        Ok(view) => b.set_texture_dim(slot, view, sampler, u.dim),
+                        Ok((view, _)) => b.set_texture_dim(slot, view, sampler, u.dim),
                         Err(e) => null_view_note(&format!("pc {}: {e}", u.pc)),
                     }
                 }
@@ -8256,7 +8420,8 @@ fn bind_images_staged(
                 ImageBinding::Storage(slot) => {
                     let t_tx = strata_gpu::tick::Tick::now();
                     let made = storage_view(textures, runner, t, u, &read);
-                    list_timing::add_bind_tex_kind(0, t_tx.elapsed().as_nanos() as u64);
+                    tex_split_n[0] += 1;
+                    tex_split_ns[0] += t_tx.elapsed().as_nanos() as u64;
                     match made {
                         Ok(view) => {
                             b.set_storage_dim(slot, view, u.dim);
@@ -8272,7 +8437,7 @@ fn bind_images_staged(
         if lookups {
             let t_dyn = strata_gpu::tick::Tick::now();
             bind_looked_up_storage(
-                &looked_up_storage,
+                &looked_up_storage[..looked_up_storage_len],
                 textures,
                 runner,
                 mem,
@@ -8284,10 +8449,20 @@ fn bind_images_staged(
                     .lookup_ref(runner, &read, targets)
                     .map_err(|e| format!("looked-up descriptor table: {e}"))?,
             );
-            list_timing::add_bind_dyn(t_dyn.elapsed().as_nanos() as u64);
+            dyn_ns += t_dyn.elapsed().as_nanos() as u64;
         }
         Ok((b, writes))
-    })
+    });
+    if dyn_ns != 0 {
+        list_timing::add_bind_dyn(dyn_ns);
+    }
+    if samp_ns != 0 {
+        list_timing::add_bind_samp(samp_ns);
+    }
+    for kind in 0..3 {
+        list_timing::add_bind_tex_batch(kind, tex_split_n[kind], tex_split_ns[kind]);
+    }
+    res
 }
 
 /// Logs each change of the title's sun words (words 12 to 15 of the 34 x 16
@@ -9464,6 +9639,27 @@ impl D3D12CommandQueueX {
         mem: &TitleMemory<'_>,
         ranges: &[(u64, u64)],
     ) {
+        self.flush_write_backs_for_ranges_inner(runner, mem, ranges, false);
+    }
+
+    #[track_caller]
+    fn flush_write_backs_for_gpu_ranges(
+        &self,
+        runner: &ComputeRunner,
+        mem: &TitleMemory<'_>,
+        ranges: &[(u64, u64)],
+    ) {
+        self.flush_write_backs_for_ranges_inner(runner, mem, ranges, true);
+    }
+
+    #[track_caller]
+    fn flush_write_backs_for_ranges_inner(
+        &self,
+        runner: &ComputeRunner,
+        mem: &TitleMemory<'_>,
+        ranges: &[(u64, u64)],
+        all_gpu: bool,
+    ) {
         if self.late_wb_len.load(Ordering::Acquire) == 0 {
             return;
         }
@@ -9476,46 +9672,43 @@ impl D3D12CommandQueueX {
         {
             return;
         }
-        // Time per call site (line), logged every 10 s using RDTSC (`Tick`).
+        // Time per call site (line), accumulated thread-locally and logged every 10 s.
         struct SiteTimer(u32, strata_gpu::tick::Tick);
         impl Drop for SiteTimer {
             fn drop(&mut self) {
                 let ns = self.1.elapsed().as_nanos() as u64;
                 thread_local! {
-                    static CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+                    static LOCAL: std::cell::RefCell<(u32, Option<std::time::Instant>, Vec<(u32, u64, u64)>)> =
+                        const { std::cell::RefCell::new((0, None, Vec::new())) };
                 }
-                static SITES: std::sync::Mutex<(Option<std::time::Instant>, Vec<(u32, u64, u64)>)> =
-                    std::sync::Mutex::new((None, Vec::new()));
-                let mut g = SITES.lock().unwrap_or_else(|e| e.into_inner());
-                match g.1.iter_mut().find(|e| e.0 == self.0) {
-                    Some(e) => {
-                        e.1 += 1;
-                        e.2 += ns;
+                LOCAL.with_borrow_mut(|(calls, last_log, sites)| {
+                    match sites.iter_mut().find(|e| e.0 == self.0) {
+                        Some(e) => {
+                            e.1 += 1;
+                            e.2 += ns;
+                        }
+                        None => sites.push((self.0, 1, ns)),
                     }
-                    None => g.1.push((self.0, 1, ns)),
-                }
-                let n = CALLS.with(|c| {
-                    let v = c.get().wrapping_add(1);
-                    c.set(v);
-                    v
+                    *calls = calls.wrapping_add(1);
+                    if *calls & 0x3ff == 0 {
+                        let now = std::time::Instant::now();
+                        let last = *last_log.get_or_insert(now);
+                        if now.duration_since(last).as_secs() >= 10 {
+                            let line = sites
+                                .iter()
+                                .map(|(l, n, ns)| {
+                                    format!("line {l}: {n} calls {} ms", ns / 1_000_000)
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            crate::crash::log_line(&format!(
+                                "write-back flushes by site, last 10 s: {line}"
+                            ));
+                            sites.clear();
+                            *last_log = Some(now);
+                        }
+                    }
                 });
-                if n & 0x3ff == 0 {
-                    let now = std::time::Instant::now();
-                    let last = *g.0.get_or_insert(now);
-                    if now.duration_since(last).as_secs() >= 10 {
-                        let line = g
-                            .1
-                            .iter()
-                            .map(|(l, n, ns)| format!("line {l}: {n} calls {} ms", ns / 1_000_000))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        crate::crash::log_line(&format!(
-                            "write-back flushes by site, last 10 s: {line}"
-                        ));
-                        g.1.clear();
-                        g.0 = Some(now);
-                    }
-                }
             }
         }
         let _site = SiteTimer(
@@ -9526,12 +9719,8 @@ impl D3D12CommandQueueX {
         if textures.late_write_back_count() == 0 {
             return;
         }
-        // The first range is the copy's source: owed images there may land
-        // on the GPU (the copy, or its CPU fallback through `sync_for_read`,
-        // reads after them). A destination is paid the CPU way: a CPU
-        // fallback writes it at once, before a landing still in the batch.
         for (i, &(va, len)) in ranges.iter().enumerate() {
-            let paid = if i == 0 {
+            let paid = if all_gpu || i == 0 {
                 mem.flush_image_alias_for_gpu(runner, &mut textures, va, len)
             } else {
                 mem.flush_image_alias(runner, &mut textures, va, len)
@@ -9647,40 +9836,54 @@ impl D3D12CommandQueueX {
                 return false;
             }
         };
-        {
+        if !writes.is_empty() {
+            static SEEN_CS_LT_FULL: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
             static SEEN_CS_LT: std::sync::OnceLock<
                 std::sync::Mutex<std::collections::HashSet<(u64, u32, u32, u16)>>,
             > = std::sync::OnceLock::new();
-            let targets: Vec<u64> = writes
-                .iter()
-                .map(|w| {
-                    let dd = strata_shader::descriptor::ImageDescriptor::decode(*w);
-                    if (dd.width == 1280 && dd.height == 720 && matches!(dd.format, 20 | 71))
-                        || (dd.width == 10 && dd.height == 6)
-                    {
-                        let th = crate::hang_guard::title_of_spirv(entry.spirv_hash).unwrap_or(0);
-                        let mut s = SEEN_CS_LT
-                            .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        if s.len() < 24 && s.insert((th, dd.width, dd.height, dd.format)) {
-                            crate::crash::log_line(&format!(
-                                "CS_LT t:{th:016x} spv:{:016x} base={:#x} {}x{} f{} groups={groups:?} imgs={}",
-                                entry.spirv_hash,
-                                dd.base_address,
-                                dd.width,
-                                dd.height,
-                                dd.format,
-                                entry.images.len(),
-                            ));
-                        }
+            let mut targets_stack = [0u64; 8];
+            let mut targets_heap = Vec::new();
+            let check_lt = !SEEN_CS_LT_FULL.load(Ordering::Relaxed);
+            for (idx, w) in writes.iter().enumerate() {
+                let dd = strata_shader::descriptor::ImageDescriptor::decode(*w);
+                if check_lt
+                    && ((dd.width == 1280 && dd.height == 720 && matches!(dd.format, 20 | 71))
+                        || (dd.width == 10 && dd.height == 6))
+                {
+                    let th = crate::hang_guard::title_of_spirv(entry.spirv_hash).unwrap_or(0);
+                    let mut s = SEEN_CS_LT
+                        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if s.len() >= 24 {
+                        SEEN_CS_LT_FULL.store(true, Ordering::Relaxed);
+                    } else if s.insert((th, dd.width, dd.height, dd.format)) {
+                        crate::crash::log_line(&format!(
+                            "CS_LT t:{th:016x} spv:{:016x} base={:#x} {}x{} f{} groups={groups:?} imgs={}",
+                            entry.spirv_hash,
+                            dd.base_address,
+                            dd.width,
+                            dd.height,
+                            dd.format,
+                            entry.images.len(),
+                        ));
                     }
-                    dd.base_address
-                })
-                .collect();
+                }
+                if writes.len() <= 8 {
+                    targets_stack[idx] = dd.base_address;
+                } else {
+                    targets_heap.push(dd.base_address);
+                }
+            }
+            let targets: &[u64] = if writes.len() <= 8 {
+                &targets_stack[..writes.len()]
+            } else {
+                &targets_heap
+            };
             present_target::report_pass(
                 'c',
-                &targets,
+                targets,
                 entry.images.iter().filter(|(u, _)| u.looked_up()).count(),
             );
         }
@@ -10374,12 +10577,13 @@ impl D3D12CommandQueueX {
             crate::crash::log_line(&format!("index buffer alias readback: {error}"));
             return false;
         }
+        let drawn = drawn_to(st);
         let t_bind = strata_gpu::tick::Tick::now();
         let (bindings, writes) = match bind_images_of_draw(
             entry,
             sgprs,
             geo,
-            &drawn_to(st),
+            drawn.as_slice(),
             &mut textures,
             runner,
             &mem,
@@ -10558,7 +10762,48 @@ impl D3D12CommandQueueX {
             crate::crash::log_line(&format!("draw skipped: depth target: {e}"));
             return false;
         }
-        let mut state = entry.gfx.clone().unwrap_or_default();
+        thread_local! {
+            static TLS_DRAW_PSO: std::cell::RefCell<strata_gpu::graphics::GraphicsPsoState> =
+                std::cell::RefCell::new(strata_gpu::graphics::GraphicsPsoState::default());
+        }
+        struct ReusedPso(
+            strata_gpu::graphics::GraphicsPsoState,
+            &'static std::thread::LocalKey<
+                std::cell::RefCell<strata_gpu::graphics::GraphicsPsoState>,
+            >,
+        );
+        impl Drop for ReusedPso {
+            fn drop(&mut self) {
+                let _ = self.1.try_with(|c| {
+                    if let Ok(mut g) = c.try_borrow_mut() {
+                        std::mem::swap(&mut *g, &mut self.0);
+                    }
+                });
+            }
+        }
+        impl std::ops::Deref for ReusedPso {
+            type Target = strata_gpu::graphics::GraphicsPsoState;
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+        impl std::ops::DerefMut for ReusedPso {
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                &mut self.0
+            }
+        }
+        let mut state = ReusedPso(
+            TLS_DRAW_PSO.with(|c| {
+                c.try_borrow_mut()
+                    .map(|mut g| std::mem::take(&mut *g))
+                    .unwrap_or_default()
+            }),
+            &TLS_DRAW_PSO,
+        );
+        match &entry.gfx {
+            Some(g) => state.clone_from(g),
+            None => *state = Default::default(),
+        }
         // RECTLIST: triangles through a GS that adds each rect's 4th corner.
         let mut rect_gs = None;
         let is_rectlist =
@@ -10582,126 +10827,139 @@ impl D3D12CommandQueueX {
             let is_light = d.width == 1280 && d.height == 720 && d.format == 71;
             let is_f20 = d.width == 1280 && d.height == 720 && d.format == 20;
             if is_f20 {
+                static SEEN_F20_FULL: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
                 static SEEN_F20: std::sync::OnceLock<
                     std::sync::Mutex<std::collections::HashSet<(u64, bool)>>,
                 > = std::sync::OnceLock::new();
-                let mut s = SEEN_F20
-                    .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if s.len() < 6 && s.insert((entry.spirv_hash, indirect.is_some())) {
-                    let d_info = st.depth.map(|dw| {
-                        let dd = strata_shader::descriptor::ImageDescriptor::decode(dw);
-                        (dd.base_address, dd.width, dd.height, dd.format)
-                    });
-                    crate::crash::log_line(&format!(
-                        "DRAW_F20 base={:#x} ps={:016x} vs={:016x} vc={} ind={} idx={} rect={is_rectlist}/{} depth={}/{}/{:?} d={d_info:?} blend={:?}",
-                        d.base_address,
-                        entry.spirv_hash,
-                        entry.vertex_hash,
-                        args.vertex_count,
-                        indirect.is_some(),
-                        indexed.is_some(),
-                        rect_gs.is_some(),
-                        state.depth_test_enable,
-                        state.depth_write_enable,
-                        state.depth_compare_op,
-                        state
-                            .blend_attachments
-                            .first()
-                            .map(|b| (b.blend_enable, b.color_write_mask.as_raw())),
-                    ));
+                if !SEEN_F20_FULL.load(Ordering::Relaxed) {
+                    let mut s = SEEN_F20
+                        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if s.len() >= 6 {
+                        SEEN_F20_FULL.store(true, Ordering::Relaxed);
+                    } else if s.insert((entry.spirv_hash, indirect.is_some())) {
+                        let d_info = st.depth.map(|dw| {
+                            let dd = strata_shader::descriptor::ImageDescriptor::decode(dw);
+                            (dd.base_address, dd.width, dd.height, dd.format)
+                        });
+                        crate::crash::log_line(&format!(
+                            "DRAW_F20 base={:#x} ps={:016x} vs={:016x} vc={} ind={} idx={} rect={is_rectlist}/{} depth={}/{}/{:?} d={d_info:?} blend={:?}",
+                            d.base_address,
+                            entry.spirv_hash,
+                            entry.vertex_hash,
+                            args.vertex_count,
+                            indirect.is_some(),
+                            indexed.is_some(),
+                            rect_gs.is_some(),
+                            state.depth_test_enable,
+                            state.depth_write_enable,
+                            state.depth_compare_op,
+                            state
+                                .blend_attachments
+                                .first()
+                                .map(|b| (b.blend_enable, b.color_write_mask.as_raw())),
+                        ));
+                    }
                 }
             }
             if is_plane0 || is_hdr1080 {
+                static SEEN_1080_FULL: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
                 static SEEN_1080: std::sync::Mutex<
                     std::collections::BTreeSet<(u8, u64, u64, u32, bool, Option<i32>, bool)>,
                 > = std::sync::Mutex::new(std::collections::BTreeSet::new());
-                let bucket = u8::from(is_hdr1080);
-                let key = (
-                    bucket,
-                    entry.spirv_hash,
-                    entry.vertex_hash,
-                    args.vertex_count,
-                    indexed.is_some(),
-                    st.topology,
-                    is_rectlist,
-                );
-                let mut seen = SEEN_1080.lock().unwrap_or_else(|e| e.into_inner());
-                if seen.len() < 40 && seen.insert(key) {
-                    let d_info = st.depth.map(|dw| {
-                        let dd = strata_shader::descriptor::ImageDescriptor::decode(dw);
-                        format!(
-                            "{:#x} {}x{} f{}",
-                            dd.base_address, dd.width, dd.height, dd.format
-                        )
-                    });
-                    crate::crash::log_line(&format!(
-                        "DRAW_{} base={:#x} fmt={} ps={:016x} vs={:016x} vc={} fv={} inst={} fi={} idx={} topo={:?} pso_rect={} is_rect={is_rectlist} rect_gs={} depth={}/{}/{:?} dtarget={d_info:?} cull={:?} front={:?} vp={:?} sc={:?} blend={:?}",
-                        if is_plane0 { "P0" } else { "HDR1080" },
-                        d.base_address,
-                        d.format,
+                if !SEEN_1080_FULL.load(Ordering::Relaxed) {
+                    let bucket = u8::from(is_hdr1080);
+                    let key = (
+                        bucket,
                         entry.spirv_hash,
                         entry.vertex_hash,
                         args.vertex_count,
-                        args.first_vertex,
-                        args.instance_count,
-                        args.first_instance,
                         indexed.is_some(),
                         st.topology,
-                        state.is_rectlist,
-                        rect_gs.is_some(),
-                        state.depth_test_enable,
-                        state.depth_write_enable,
-                        state.depth_compare_op,
-                        state.cull_mode,
-                        state.front_face,
-                        st.viewport,
-                        st.scissor,
-                        state.blend_attachments.first().map(|b| (
-                            b.blend_enable,
-                            b.src_color_blend_factor,
-                            b.dst_color_blend_factor,
-                            b.color_blend_op,
-                            b.color_write_mask.as_raw()
-                        )),
-                    ));
-                    if is_plane0 && entry.spirv_hash == 0xe643586bc2e2d0c2 {
-                        let rd_u32 = |i: usize| {
-                            push.get(i * 4..i * 4 + 4)
-                                .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                        };
-                        let (p9, p28, p29, p30) = (rd_u32(9), rd_u32(28), rd_u32(29), rd_u32(30));
-                        let vt_ptr = u64::from(p28) | (u64::from(p29) << 32);
-                        let vb_desc = mem.dwords(vt_ptr, 2);
-                        let mut vbs = Vec::new();
-                        if let Some(vd) = &vb_desc {
-                            let vb_va = u64::from(vd[0]) | (u64::from(vd[1] & 0xffff) << 32);
-                            let stride = ((vd[1] >> 16) & 0x3fff) as u64;
-                            for vi in 0..6u64 {
-                                if let Some(xy) = mem.dwords(vb_va + vi * stride, 2) {
-                                    vbs.push([f32::from_bits(xy[0]), f32::from_bits(xy[1])]);
+                        is_rectlist,
+                    );
+                    let mut seen = SEEN_1080.lock().unwrap_or_else(|e| e.into_inner());
+                    if seen.len() >= 40 {
+                        SEEN_1080_FULL.store(true, Ordering::Relaxed);
+                    } else if seen.insert(key) {
+                        let d_info = st.depth.map(|dw| {
+                            let dd = strata_shader::descriptor::ImageDescriptor::decode(dw);
+                            format!(
+                                "{:#x} {}x{} f{}",
+                                dd.base_address, dd.width, dd.height, dd.format
+                            )
+                        });
+                        crate::crash::log_line(&format!(
+                            "DRAW_{} base={:#x} fmt={} ps={:016x} vs={:016x} vc={} fv={} inst={} fi={} idx={} topo={:?} pso_rect={} is_rect={is_rectlist} rect_gs={} depth={}/{}/{:?} dtarget={d_info:?} cull={:?} front={:?} vp={:?} sc={:?} blend={:?}",
+                            if is_plane0 { "P0" } else { "HDR1080" },
+                            d.base_address,
+                            d.format,
+                            entry.spirv_hash,
+                            entry.vertex_hash,
+                            args.vertex_count,
+                            args.first_vertex,
+                            args.instance_count,
+                            args.first_instance,
+                            indexed.is_some(),
+                            st.topology,
+                            state.is_rectlist,
+                            rect_gs.is_some(),
+                            state.depth_test_enable,
+                            state.depth_write_enable,
+                            state.depth_compare_op,
+                            state.cull_mode,
+                            state.front_face,
+                            st.viewport,
+                            st.scissor,
+                            state.blend_attachments.first().map(|b| (
+                                b.blend_enable,
+                                b.src_color_blend_factor,
+                                b.dst_color_blend_factor,
+                                b.color_blend_op,
+                                b.color_write_mask.as_raw()
+                            )),
+                        ));
+                        if is_plane0 && entry.spirv_hash == 0xe643586bc2e2d0c2 {
+                            let rd_u32 = |i: usize| {
+                                push.get(i * 4..i * 4 + 4)
+                                    .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                            };
+                            let (p9, p28, p29, p30) =
+                                (rd_u32(9), rd_u32(28), rd_u32(29), rd_u32(30));
+                            let vt_ptr = u64::from(p28) | (u64::from(p29) << 32);
+                            let vb_desc = mem.dwords(vt_ptr, 2);
+                            let mut vbs = Vec::new();
+                            if let Some(vd) = &vb_desc {
+                                let vb_va = u64::from(vd[0]) | (u64::from(vd[1] & 0xffff) << 32);
+                                let stride = ((vd[1] >> 16) & 0x3fff) as u64;
+                                for vi in 0..6u64 {
+                                    if let Some(xy) = mem.dwords(vb_va + vi * stride, 2) {
+                                        vbs.push([f32::from_bits(xy[0]), f32::from_bits(xy[1])]);
+                                    }
                                 }
                             }
-                        }
-                        let cb_ptr = (u64::from(p9) | (u64::from(p30) << 32)).wrapping_add(32);
-                        let cb_desc = mem.dwords(cb_ptr, 3);
-                        let mut cbs = Vec::new();
-                        if let Some(cd) = &cb_desc {
-                            let cb_va = u64::from(cd[0]) | (u64::from(cd[1] & 0xffff) << 32);
-                            if let Some(cw) = mem.dwords(cb_va, 8) {
-                                cbs = cw.into_iter().map(f32::from_bits).collect();
+                            let cb_ptr = (u64::from(p9) | (u64::from(p30) << 32)).wrapping_add(32);
+                            let cb_desc = mem.dwords(cb_ptr, 3);
+                            let mut cbs = Vec::new();
+                            if let Some(cd) = &cb_desc {
+                                let cb_va = u64::from(cd[0]) | (u64::from(cd[1] & 0xffff) << 32);
+                                if let Some(cw) = mem.dwords(cb_va, 8) {
+                                    cbs = cw.into_iter().map(f32::from_bits).collect();
+                                }
                             }
+                            let ti = LAST_TOPO_INFO.load(Ordering::Relaxed);
+                            let ds = LAST_DRAW_SRC.load(Ordering::Relaxed);
+                            crate::crash::log_line(&format!(
+                                "P0_TONEMAP topo_src={} raw_t={} draw_src={ds} p9={p9:#x} p28={p28:#x} p29={p29:#x} p30={p30:#x} vb_desc={vb_desc:?} vbs={vbs:?} cb_desc={cb_desc:?} cbs={cbs:?} texs={} stg={}",
+                                ti >> 32,
+                                ti as u32,
+                                bindings.textures.len(),
+                                bindings.storage.len(),
+                            ));
                         }
-                        let ti = LAST_TOPO_INFO.load(Ordering::Relaxed);
-                        let ds = LAST_DRAW_SRC.load(Ordering::Relaxed);
-                        crate::crash::log_line(&format!(
-                            "P0_TONEMAP topo_src={} raw_t={} draw_src={ds} p9={p9:#x} p28={p28:#x} p29={p29:#x} p30={p30:#x} vb_desc={vb_desc:?} vbs={vbs:?} cb_desc={cb_desc:?} cbs={cbs:?} texs={} stg={}",
-                            ti >> 32,
-                            ti as u32,
-                            bindings.textures.len(),
-                            bindings.storage.len(),
-                        ));
                     }
                 }
                 break;
@@ -11019,10 +11277,20 @@ impl D3D12CommandQueueX {
             want_query
         };
         let ok = {
-            let targets: Vec<_> = colors
-                .iter()
-                .map(|slot| slot.as_ref().and_then(|w| textures.image(w)))
-                .collect();
+            let mut targets_stack = [None; 8];
+            let targets_heap;
+            let targets: &[Option<&strata_gpu::images::GpuImage>] = if colors.len() <= 8 {
+                for (dst, slot) in targets_stack.iter_mut().zip(colors.iter()) {
+                    *dst = slot.as_ref().and_then(|w| textures.image(w));
+                }
+                &targets_stack[..colors.len()]
+            } else {
+                targets_heap = colors
+                    .iter()
+                    .map(|slot| slot.as_ref().and_then(|w| textures.image(w)))
+                    .collect::<Vec<_>>();
+                &targets_heap
+            };
             let depth = if use_depth {
                 match (st.depth, depth_fmt) {
                     (Some(d), Some(f)) => textures.depth_image(&d, f),
@@ -11575,7 +11843,7 @@ impl D3D12CommandQueueX {
         let read = |a: u64, n: usize| mem.read(a, n);
         let read_for_write_back = |a: u64, n: usize| mem.read_for_write_back(a, n);
         let write = |a: u64, b: &[u8]| mem.write(a, b);
-        let colors = st.colors.clone();
+        let colors = &st.colors;
         let depth_fmt = st.depth.map(|d| {
             let raw = crate::d3d12_types::trailer(&d).map_or(0, |t| t.1);
             if raw == 0 {
@@ -11588,12 +11856,13 @@ impl D3D12CommandQueueX {
         if !Self::prepare_shader_memory(runner, &mut textures, entry) {
             return false;
         }
+        let drawn = drawn_to(st);
         let t_bind = strata_gpu::tick::Tick::now();
         let (bindings, writes) = match bind_images_of_draw(
             entry,
             sgprs,
             ms_sgprs,
-            &drawn_to(st),
+            drawn.as_slice(),
             &mut textures,
             runner,
             &mem,
@@ -11622,7 +11891,48 @@ impl D3D12CommandQueueX {
             crate::mesh_stream::left_out(crate::mesh_stream::LeftOut::Targets);
             return false;
         }
-        let mut state = entry.gfx.clone().unwrap_or_default();
+        thread_local! {
+            static TLS_MESH_PSO: std::cell::RefCell<strata_gpu::graphics::GraphicsPsoState> =
+                std::cell::RefCell::new(strata_gpu::graphics::GraphicsPsoState::default());
+        }
+        struct ReusedMeshPso(
+            strata_gpu::graphics::GraphicsPsoState,
+            &'static std::thread::LocalKey<
+                std::cell::RefCell<strata_gpu::graphics::GraphicsPsoState>,
+            >,
+        );
+        impl Drop for ReusedMeshPso {
+            fn drop(&mut self) {
+                let _ = self.1.try_with(|c| {
+                    if let Ok(mut g) = c.try_borrow_mut() {
+                        std::mem::swap(&mut *g, &mut self.0);
+                    }
+                });
+            }
+        }
+        impl std::ops::Deref for ReusedMeshPso {
+            type Target = strata_gpu::graphics::GraphicsPsoState;
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+        impl std::ops::DerefMut for ReusedMeshPso {
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                &mut self.0
+            }
+        }
+        let mut state = ReusedMeshPso(
+            TLS_MESH_PSO.with(|c| {
+                c.try_borrow_mut()
+                    .map(|mut g| std::mem::take(&mut *g))
+                    .unwrap_or_default()
+            }),
+            &TLS_MESH_PSO,
+        );
+        match &entry.gfx {
+            Some(g) => state.clone_from(g),
+            None => *state = Default::default(),
+        }
         state.viewport = st.viewport;
         if st.extra_viewports.is_empty() {
             state.extra_viewports.clear();
@@ -11723,10 +12033,20 @@ impl D3D12CommandQueueX {
             state.stencil_test_enable = false;
         }
         let ok = {
-            let targets: Vec<_> = colors
-                .iter()
-                .map(|slot| slot.as_ref().and_then(|w| textures.image(w)))
-                .collect();
+            let mut targets_stack = [None; 8];
+            let targets_heap;
+            let targets: &[Option<&strata_gpu::images::GpuImage>] = if colors.len() <= 8 {
+                for (dst, slot) in targets_stack.iter_mut().zip(colors.iter()) {
+                    *dst = slot.as_ref().and_then(|w| textures.image(w));
+                }
+                &targets_stack[..colors.len()]
+            } else {
+                targets_heap = colors
+                    .iter()
+                    .map(|slot| slot.as_ref().and_then(|w| textures.image(w)))
+                    .collect::<Vec<_>>();
+                &targets_heap
+            };
             let depth = match (st.depth, depth_fmt) {
                 (Some(d), Some(f)) => textures.depth_image(&d, f),
                 _ => None,
@@ -12351,7 +12671,9 @@ impl D3D12CommandQueueX {
         }
         // A list's first dispatch waits for the lists before it.
         runner.mark_compute_barrier_needed();
-        crate::bind_run::end();
+        if settle_at_end {
+            crate::bind_run::end();
+        }
         for (at, cmd) in list.commands().iter().enumerate() {
             batch_raw_writes::begin_command();
             if !keeps_bindings(cmd) {
@@ -12459,34 +12781,36 @@ impl D3D12CommandQueueX {
                     if gpu_pred.is_none() && self.predicated(&mem, runner, &st) {
                         continue;
                     }
-                    let groups = {
-                        let pipes = self.pipelines.lock().unwrap();
-                        let entry = active_pso.and_then(|k| pipes.get(&k));
-                        dispatch_groups([*x, *y, *z], *is_thread_count, entry)
-                    };
-                    let Some(groups) = groups else {
+                    let pipes = self.pipelines.lock().unwrap();
+                    let entry = active_pso.and_then(|k| pipes.get(&k));
+                    let Some(groups) = dispatch_groups([*x, *y, *z], *is_thread_count, entry)
+                    else {
                         continue;
                     };
                     if !direct_groups_ok(groups, active_pso) {
                         continue;
                     }
+                    let Some(entry) = entry else {
+                        crate::bind_run::end();
+                        continue;
+                    };
+                    if entry.stored_buffers.is_some() {
+                        crate::bind_run::end();
+                    }
                     let Some(sgprs) = self.push_sgprs(runner, &shadow, &st) else {
                         continue;
                     };
-                    let pipes = self.pipelines.lock().unwrap();
-                    if let Some(entry) = active_pso.and_then(|k| pipes.get(&k)) {
-                        let sgprs = remap_sgprs(
-                            sgprs,
-                            &shadow,
-                            &st,
-                            &entry.user_data_remap,
-                            self.uma.as_deref(),
-                        );
-                        if runner.with_predicate(gpu_pred, || {
-                            self.run_dispatch(runner, entry, &sgprs, groups)
-                        }) {
-                            self.executed_gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                        }
+                    let sgprs = remap_sgprs(
+                        sgprs,
+                        &shadow,
+                        &st,
+                        &entry.user_data_remap,
+                        self.uma.as_deref(),
+                    );
+                    if runner.with_predicate(gpu_pred, || {
+                        self.run_dispatch(runner, entry, &sgprs, groups)
+                    }) {
+                        self.executed_gpu_dispatches.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 ThinCommand::SetRenderTargets(r) => {
@@ -12596,6 +12920,9 @@ impl D3D12CommandQueueX {
                         };
                         let pipes = self.pipelines.lock().unwrap();
                         if let Some(entry) = active_pso.and_then(|k| pipes.get(&k)) {
+                            if entry.stored_buffers.is_some() {
+                                crate::bind_run::end();
+                            }
                             if strata_gpu::gpu_times::enabled() {
                                 static SEEN: Mutex<Option<HashMap<u64, u32>>> = Mutex::new(None);
                                 let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -13633,6 +13960,9 @@ impl D3D12CommandQueueX {
     /// Brings title memory up to date with the GPU work replayed so far:
     /// owed render-target write-backs, then batched submissions.
     fn settle_list_work(&self, runner: &ComputeRunner) -> bool {
+        if strata_gpu::texture::has_pending_part_copies() {
+            self.textures.lock().unwrap().flush_part_copies(runner);
+        }
         self.land_mapped_images(runner);
         let write_backs_ok = if !self.defer_image_write_back || Self::strict_write_back() {
             let mut textures = self.textures.lock().unwrap();
@@ -13648,7 +13978,8 @@ impl D3D12CommandQueueX {
         if self.defer_image_write_back && !Self::strict_write_back() {
             // Coalesce tiny consecutive command lists into one Vulkan command
             // buffer; submit asynchronously once enough ops accumulate.
-            if runner.pending_ops() >= 4096 {
+            let flush_threshold = if coalesce_lists_enabled() { 4096 } else { 1 };
+            if runner.pending_ops() >= flush_threshold {
                 if let Err(e) = runner.flush_batch_async() {
                     batch_raw_writes::clear();
                     crate::crash::log_line(&format!("batched async submission: {e}"));
@@ -13947,7 +14278,7 @@ impl D3D12CommandQueueX {
         let [dst, src] = one.spans();
         let (at, len) = (c.dst.va + dst.0, dst.1 - dst.0);
         strata_gpu::watch::note("CopyTextureRegion (tiled)", at, len);
-        self.flush_write_backs_for_ranges(
+        self.flush_write_backs_for_gpu_ranges(
             runner,
             mem,
             &[(c.src.va + src.0, src.1 - src.0), (at, len)],
@@ -14168,7 +14499,7 @@ impl D3D12CommandQueueX {
                                 .max(u64::from(c.extent[1]).saturating_mul(c.dst.row_pitch)),
                         )
                         .max(row_bytes);
-                    self.flush_write_backs_for_ranges(
+                    self.flush_write_backs_for_gpu_ranges(
                         runner,
                         mem,
                         &[(s0, src_span), (d0, dst_span)],
@@ -14200,6 +14531,12 @@ impl D3D12CommandQueueX {
                         .unwrap_or(d0);
                     strata_gpu::dirty_log::note(base, dst_slice_bytes);
                     continue;
+                }
+                // CPU fallback writes `d0` directly on the host, so flush any
+                // remaining owed destination write-backs before `land_gpu_work`.
+                if self.late_wb_len.load(Ordering::Acquire) > 0 {
+                    let mut textures = self.textures.lock().unwrap();
+                    let _ = mem.flush_image_alias(runner, &mut textures, d0, dst_slice_bytes);
                 }
                 self.note_cpu_copy("CopyTextureRegion", d0, Some(s0), dst_slice_bytes);
                 self.land_gpu_work(runner);
@@ -14374,8 +14711,22 @@ impl D3D12CommandQueueX {
         buf: &GeoBuffer,
         sgprs: &[u32; 32],
     ) -> Option<()> {
-        let values: Vec<u32> = buf.from.iter().map(|&f| sgprs[usize::from(f)]).collect();
-        let bda = self.push_buffer(runner, &values)?;
+        let mut stack_vals = [0u32; 32];
+        let heap_vals;
+        let values: &[u32] = if buf.from.len() <= 32 {
+            for (dst, &f) in stack_vals.iter_mut().zip(&buf.from) {
+                *dst = sgprs[usize::from(f)];
+            }
+            &stack_vals[..buf.from.len()]
+        } else {
+            heap_vals = buf
+                .from
+                .iter()
+                .map(|&f| sgprs[usize::from(f)])
+                .collect::<Vec<u32>>();
+            &heap_vals
+        };
+        let bda = self.push_buffer(runner, values)?;
         block.put(buf.ptr[0], bda as u32);
         block.put(buf.ptr[1], (bda >> 32) as u32);
         Some(())
@@ -15021,16 +15372,93 @@ impl D3D12CommandQueueX {
         // wasted `prepare_cpu_read` flushes for hang-guarded or non-mesh PSOs).
         let is_mesh_indirect = layout.args.as_slice() == [IndirectArg::DispatchMesh];
         {
-            let needs_resolve = {
-                let pipes = self.pipelines.lock().unwrap();
-                is_mesh_indirect && active_pso.is_some_and(|k| !pipes.contains_key(&k))
-            };
-            if needs_resolve && let Some(k) = active_pso {
-                resolve_pipeline(k);
+            #[derive(Clone, Copy)]
+            struct MeshMeta {
+                queue_id: usize,
+                key: PipelineKey,
+                epoch: u64,
+                is_mesh: bool,
+                has_mesh: bool,
+                has_emu: bool,
+                emu_is_buffer: bool,
+                per_group_total: u64,
+                max_primitives: u32,
+                max_vertices: u32,
+                stride: u32,
             }
-            let pipes = self.pipelines.lock().unwrap();
-            let usable = match active_pso.and_then(|k| pipes.get(&k)) {
-                Some(entry) if is_mesh_indirect => entry.mesh.is_some() || entry.mesh_emu.is_some(),
+            thread_local! {
+                static MESH_META: std::cell::RefCell<[Option<MeshMeta>; 16]> =
+                    const { std::cell::RefCell::new([None; 16]) };
+            }
+            let queue_id = std::ptr::from_ref(self) as usize;
+            let epoch = pipelines_gen();
+            let cached = active_pso.and_then(|k| {
+                let slot = ((k.0 ^ k.0.rotate_left(17)) as usize) & 15;
+                MESH_META.with_borrow(|c| {
+                    c[slot].filter(|m| m.queue_id == queue_id && m.key == k && m.epoch == epoch)
+                })
+            });
+            let meta = match cached {
+                Some(m) => Some(m),
+                None => match active_pso {
+                    Some(k) => {
+                        let exists = {
+                            let pipes = self.pipelines.lock().unwrap();
+                            pipes.contains_key(&k)
+                        };
+                        if is_mesh_indirect && !exists {
+                            resolve_pipeline(k);
+                        }
+                        let pipes = self.pipelines.lock().unwrap();
+                        let loaded = pipes.get(&k).map(|e| {
+                            let (
+                                emu_is_buffer,
+                                per_group_total,
+                                max_primitives,
+                                max_vertices,
+                                stride,
+                            ) = match e.mesh_emu.as_ref() {
+                                Some(emu) => {
+                                    let stride = (1 + emu.param_locations.len() as u32) * 16;
+                                    let total =
+                                        crate::virtual_geometry::index_bytes(emu.max_primitives)
+                                            + u64::from(emu.max_vertices) * u64::from(stride);
+                                    (
+                                        matches!(emu.compute_words, EmuWords::Buffer(_)),
+                                        total,
+                                        emu.max_primitives,
+                                        emu.max_vertices,
+                                        stride,
+                                    )
+                                }
+                                None => (false, 0, 0, 0, 0),
+                            };
+                            MeshMeta {
+                                queue_id,
+                                key: k,
+                                epoch: pipelines_gen(),
+                                is_mesh: e.mesh.is_some() || e.mesh_emu.is_some(),
+                                has_mesh: e.mesh.is_some(),
+                                has_emu: e.mesh_emu.is_some(),
+                                emu_is_buffer,
+                                per_group_total,
+                                max_primitives,
+                                max_vertices,
+                                stride,
+                            }
+                        });
+                        drop(pipes);
+                        if let Some(m) = loaded {
+                            let slot = ((k.0 ^ k.0.rotate_left(17)) as usize) & 15;
+                            MESH_META.with_borrow_mut(|c| c[slot] = Some(m));
+                        }
+                        loaded
+                    }
+                    None => None,
+                },
+            };
+            let usable = match meta {
+                Some(m) if is_mesh_indirect => m.is_mesh,
                 Some(_) => true,
                 None => false,
             };
@@ -15041,76 +15469,57 @@ impl D3D12CommandQueueX {
                     LOGGED_SKIP.get_or_init(|| {
                         crate::crash::log_line(&format!(
                             "ExecuteIndirect([DispatchMesh]): skipped CPU readback (active_pso={active_pso:?}, has_entry={})",
-                            active_pso.is_some_and(|k| pipes.contains_key(&k))
+                            meta.is_some()
                         ));
                     });
                 }
                 return;
             }
             if is_mesh_indirect && max_count <= 65536 {
-                let mesh_mode = active_pso.and_then(|k| {
-                    pipes.get(&k).and_then(|e| {
-                        if runner.mesh_shader && e.mesh.is_some() {
-                            Some(None)
-                        } else if e.mesh_emu.is_some() && max_count == 1 {
-                            e.mesh_emu.as_ref().map(|emu| {
-                                let vert_stride =
-                                    u64::from(1 + emu.param_locations.len() as u32) * 16;
-                                let per_group_total =
-                                    crate::virtual_geometry::index_bytes(emu.max_primitives)
-                                        + u64::from(emu.max_vertices) * vert_stride;
-                                let cap = if per_group_total == 0 {
-                                    0
-                                } else {
-                                    most_mesh_groups(runner, per_group_total, false)
-                                };
-                                // Scratch is reserved on the CPU before the
-                                // GPU writes the record, so every draw used
-                                // to take the whole 32 MiB cap (most get 0
-                                // groups from the title's culling: run G82),
-                                // filling an arena every 4 draws and waiting
-                                // on the ring (~11% of the replay, G85).
-                                // Reserve twice what the record held last
-                                // (its memory still has the previous frame's
-                                // count), at least 512 groups so a draw whose
-                                // CPU-visible hint was 0 isn't clipped to 64
-                                // (G228: [1152,1,1] clamped down to 64).
-                                let hint = mem.dwords(args_va, 1).map_or(u32::MAX, |d| d[0]);
-                                let want = if hint > 65535 {
-                                    cap.min(2048)
-                                } else {
-                                    hint.saturating_mul(2).max(512)
-                                };
-                                // With room taken on the GPU nothing is
-                                // cut: the hint only guesses when an arena
-                                // is full (4 groups for a draw last seen
-                                // empty).
-                                let room = (crate::mesh_stream::enabled()
-                                    && matches!(emu.compute_words, EmuWords::Buffer(_)))
-                                .then(|| {
-                                    let likely = if hint > 65535 { 64 } else { hint.max(4) };
-                                    let stride = (1 + emu.param_locations.len() as u32) * 16;
-                                    let cap = most_mesh_groups(runner, per_group_total, true);
-                                    (
-                                        cap,
-                                        u64::from(likely.min(cap)) * per_group_total,
-                                        [
-                                            crate::virtual_geometry::index_bytes(emu.max_primitives)
-                                                as u32,
-                                            emu.max_vertices * stride,
-                                            stride,
-                                        ],
-                                    )
-                                });
-                                let cap = cap.min(want).max(1);
-                                Some((cap, emu.max_primitives * 3, room))
-                            })
+                let mesh_mode = meta.and_then(|m| {
+                    if runner.mesh_shader && m.has_mesh {
+                        Some(None)
+                    } else if m.has_emu && max_count == 1 {
+                        let per_group_total = m.per_group_total;
+                        let cap = if per_group_total == 0 {
+                            0
                         } else {
-                            None
-                        }
-                    })
+                            most_mesh_groups(runner, per_group_total, false)
+                        };
+                        let hint = mem.dwords(args_va, 1).map_or(u32::MAX, |d| d[0]);
+                        let want = if hint > 65535 {
+                            cap.min(2048)
+                        } else {
+                            hint.saturating_mul(2).max(512)
+                        };
+                        // With GPU-side stream allocation nothing is clipped:
+                        // reserve 1 group speculatively when the prior frame
+                        // was culled to 0.
+                        let room = (crate::mesh_stream::enabled() && m.emu_is_buffer).then(|| {
+                            let likely = if hint > 65535 {
+                                64
+                            } else if hint == 0 {
+                                1
+                            } else {
+                                hint.max(1)
+                            };
+                            let cap = most_mesh_groups(runner, per_group_total, true);
+                            (
+                                cap,
+                                u64::from(likely.min(cap)) * per_group_total,
+                                [
+                                    crate::virtual_geometry::index_bytes(m.max_primitives) as u32,
+                                    m.max_vertices * m.stride,
+                                    m.stride,
+                                ],
+                            )
+                        });
+                        let cap = cap.min(want).max(1);
+                        Some(Some((cap, m.max_primitives * 3, room)))
+                    } else {
+                        None
+                    }
                 });
-                drop(pipes);
                 match mesh_mode {
                     Some(None) => {
                         let count_ok = if count_va == 0 {
@@ -16719,7 +17128,10 @@ fn keeps_bindings(cmd: &ThinCommand) -> bool {
         | ThinCommand::SetVertexBuffers { .. }
         | ThinCommand::SetRootLayout { .. }
         | ThinCommand::SetDepthBounds { .. }
-        | ThinCommand::ResourceBarrier { .. } => true,
+        | ThinCommand::ResourceBarrier { .. }
+        | ThinCommand::ClearImage { .. }
+        | ThinCommand::Dispatch { .. }
+        | ThinCommand::DispatchIndirect { .. } => true,
         _ => false,
     }
 }

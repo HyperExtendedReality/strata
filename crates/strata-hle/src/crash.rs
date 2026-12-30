@@ -251,7 +251,7 @@ pub fn install_panic_hook() {
                 code: None,
                 message: msg.clone(),
                 location: location.clone(),
-                backtrace: frames,
+                backtrace: frames.clone(),
                 timestamp_secs: unix_timestamp_secs(),
             };
             log_line(&format!(
@@ -261,7 +261,11 @@ pub fn install_panic_hook() {
                     .map(|l| format!(" at {l}"))
                     .unwrap_or_default()
             ));
+            for frame in frames.iter().take(16) {
+                log_line(&format!("  {frame}"));
+            }
             let _ = emit_ipc_crash_report(&report);
+            flush_log(std::time::Duration::from_secs(3));
         }));
     });
 }
@@ -496,16 +500,6 @@ mod log_queue {
                 (batch, std::mem::take(&mut q.dropped))
             };
             BUSY_SINCE.store(now_ms(), SeqCst);
-            let mut out = String::new();
-            if dropped > 0 {
-                out.push_str(&format!(
-                    "[strata] {dropped} log lines dropped (the log queue was full)\n"
-                ));
-            }
-            for (line, _) in &batch {
-                out.push_str(line);
-            }
-            let _ = std::io::stderr().lock().write_all(out.as_bytes());
             let path = super::log_path()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -516,12 +510,30 @@ mod log_queue {
                 .open(path)
             {
                 let mut text = String::new();
+                if dropped > 0 {
+                    text.push_str(&format!(
+                        "{dropped} log lines dropped (the log queue was full)\n"
+                    ));
+                }
                 for (_, clean) in &batch {
                     text.push_str(clean);
                     text.push('\n');
                 }
                 let _ = f.write_all(text.as_bytes());
+                let _ = f.flush();
             }
+            let mut out = String::new();
+            if dropped > 0 {
+                out.push_str(&format!(
+                    "[strata] {dropped} log lines dropped (the log queue was full)\n"
+                ));
+            }
+            for (line, _) in &batch {
+                out.push_str(line);
+            }
+            let mut err = std::io::stderr().lock();
+            let _ = err.write_all(out.as_bytes());
+            let _ = err.flush();
             BUSY_SINCE.store(0, SeqCst);
             let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             q.writing = 0;
@@ -538,7 +550,18 @@ mod log_queue {
             std::thread::sleep(Duration::from_secs(1));
             let since = BUSY_SINCE.load(SeqCst);
             if since != 0 && now_ms().saturating_sub(since) > stall_s * 1000 {
-                // No logging here: the log is what is stuck.
+                if let Ok(path) = super::log_path().try_lock()
+                    && let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&*path)
+                {
+                    let _ = writeln!(
+                        f,
+                        "log watchdog: stderr write stalled for {stall_s}s; terminating process (code 1460)"
+                    );
+                    let _ = f.flush();
+                }
                 // SAFETY: the pseudo-handle -1 is this process.
                 unsafe { TerminateProcess(-1, 1460) };
             }
@@ -599,14 +622,50 @@ fn install_abort_reporter() {
     const SIGABRT: i32 = 22;
     extern "C" fn on_sigabrt(_sig: i32) {
         log_current_stack("abort() raised SIGABRT (the process ends with code 3); stack:");
+        flush_log(std::time::Duration::from_secs(3));
     }
     let signal = crate::loader::host_export("ucrtbase.dll", "signal");
-    if signal == 0 {
-        return;
+    if signal != 0 {
+        type Signal = unsafe extern "C" fn(i32, extern "C" fn(i32)) -> usize;
+        // SAFETY: ucrtbase's `signal` has this signature.
+        unsafe { std::mem::transmute::<usize, Signal>(signal)(SIGABRT, on_sigabrt) };
     }
-    type Signal = unsafe extern "C" fn(i32, extern "C" fn(i32)) -> usize;
-    // SAFETY: ucrtbase's `signal` has this signature.
-    unsafe { std::mem::transmute::<usize, Signal>(signal)(SIGABRT, on_sigabrt) };
+    extern "C" fn on_purecall() {
+        log_current_stack("pure virtual function call (_purecall); stack:");
+        flush_log(std::time::Duration::from_secs(3));
+    }
+    let set_purecall = crate::loader::host_export("ucrtbase.dll", "_set_purecall_handler");
+    if set_purecall != 0 {
+        type SetPurecall = unsafe extern "C" fn(extern "C" fn()) -> usize;
+        // SAFETY: ucrtbase's `_set_purecall_handler` has this signature.
+        unsafe { std::mem::transmute::<usize, SetPurecall>(set_purecall)(on_purecall) };
+    }
+    extern "C" fn on_invalid_param(
+        _expr: *const u16,
+        _func: *const u16,
+        _file: *const u16,
+        _line: u32,
+        _reserved: usize,
+    ) {
+        log_current_stack("CRT invalid parameter handler invoked; stack:");
+        flush_log(std::time::Duration::from_secs(3));
+    }
+    let set_inv = crate::loader::host_export("ucrtbase.dll", "_set_invalid_parameter_handler");
+    if set_inv != 0 {
+        type InvFn = extern "C" fn(*const u16, *const u16, *const u16, u32, usize);
+        type SetInv = unsafe extern "C" fn(InvFn) -> usize;
+        // SAFETY: ucrtbase's `_set_invalid_parameter_handler` has this signature.
+        unsafe { std::mem::transmute::<usize, SetInv>(set_inv)(on_invalid_param) };
+    }
+    extern "C" fn on_atexit() {
+        flush_log(std::time::Duration::from_secs(2));
+    }
+    let atexit = crate::loader::host_export("ucrtbase.dll", "atexit");
+    if atexit != 0 {
+        type AtExit = unsafe extern "C" fn(extern "C" fn()) -> i32;
+        // SAFETY: ucrtbase's `atexit` has this signature.
+        unsafe { std::mem::transmute::<usize, AtExit>(atexit)(on_atexit) };
+    }
 }
 
 /// Installs the Rust panic hook on non-Windows hosts.
@@ -1047,13 +1106,27 @@ mod report_watchdog {
                         let since = SINCE_MS.load(SeqCst);
                         if ACTIVE.load(SeqCst) > 0 && now_ms().saturating_sub(since) > limit * 1000
                         {
-                            // No stderr, no locks: they may be what hangs.
+                            let code = CODE.load(SeqCst);
+                            if let Ok(path) = super::log_path().try_lock()
+                                && let Ok(mut f) = std::fs::OpenOptions::new()
+                                    .create(true)
+                                    .append(true)
+                                    .open(&*path)
+                            {
+                                let _ = std::io::Write::write_fmt(
+                                    &mut f,
+                                    format_args!(
+                                        "crash report watchdog: report stalled for {limit}s; terminating process (code {code:#010X})\n"
+                                    ),
+                                );
+                                let _ = std::io::Write::flush(&mut f);
+                            }
                             #[cfg(not(windows))]
                             std::process::abort();
                             // SAFETY: the pseudo-handle -1 is this process.
                             #[cfg(windows)]
                             unsafe {
-                                TerminateProcess(-1, CODE.load(SeqCst))
+                                TerminateProcess(-1, code)
                             };
                         }
                     }
@@ -1516,6 +1589,25 @@ mod tests {
         }
         assert!(json.contains("<USER>"));
         assert!(json.contains("\"code\":\"0xC0000005\""));
+    }
+
+    #[test]
+    fn log_line_and_flush_write_complete_lines_to_log_file() {
+        let _serial = IPC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp =
+            std::env::temp_dir().join(format!("strata-crash-flush-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let prev = {
+            let mut p = log_path().lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *p, tmp.clone())
+        };
+        let marker = "crash-flush-test-line-complete";
+        log_line(marker);
+        flush_log(std::time::Duration::from_secs(3));
+        *log_path().lock().unwrap_or_else(|e| e.into_inner()) = prev;
+        let written = std::fs::read_to_string(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(written.contains(&format!("{marker}\n")), "{written:?}");
     }
 }
 

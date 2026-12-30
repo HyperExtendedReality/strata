@@ -944,6 +944,7 @@ impl Title {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
         let _veh = crate::veh::VehGuard::install();
+        crate::threads::boost_process_priority_on_launch();
         crate::stacks::schedule_from_env();
         struct WatchdogStopGuard;
         impl Drop for WatchdogStopGuard {
@@ -1127,6 +1128,7 @@ unsafe extern "C" fn hook_crt_exit(code: i32) -> ! {
 /// the title's own `SIGABRT` / `set_terminate` handlers still see the call.
 fn title_abort(what: &str, real: &'static str) -> ! {
     crate::crash::log_current_stack(&format!("title called {what}; caller stack:"));
+    crate::crash::flush_log(std::time::Duration::from_secs(3));
     let addr = crate::loader::host_export("ucrtbase.dll", real);
     if addr == 0 {
         // The CRT's own exit code for `abort`.
@@ -1174,6 +1176,7 @@ unsafe extern "win64" fn hook_terminate_process(process: Handle, code: u32) -> i
         crate::crash::log_current_stack(&format!(
             "title terminated its own process with code {code} (0x{code:08X}); caller stack:"
         ));
+        crate::crash::flush_log(std::time::Duration::from_secs(3));
     }
     type F = unsafe extern "win64" fn(Handle, u32) -> i32;
     // SAFETY: the host export has this signature.
@@ -1749,6 +1752,14 @@ pub fn import_override(dll: &str, func: &str) -> Option<usize> {
             "CreateThread" => hook_create_thread as *const () as usize,
             #[cfg(windows)]
             "SetThreadPriority" => crate::threads::hook_set_thread_priority as *const () as usize,
+            #[cfg(windows)]
+            "SetProcessPriorityBoost" => {
+                crate::threads::hook_set_process_priority_boost as *const () as usize
+            }
+            #[cfg(windows)]
+            "SetThreadPriorityBoost" => {
+                crate::threads::hook_set_thread_priority_boost as *const () as usize
+            }
             "SetUnhandledExceptionFilter" => {
                 crate::crash::hook_set_unhandled_exception_filter as *const () as usize
             }

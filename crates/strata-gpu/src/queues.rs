@@ -1102,7 +1102,7 @@ mod tests {
                 .create_fence(&vk::FenceCreateInfo::default(), None)
                 .unwrap();
             {
-                let _guard = runner.queue_lock.lock().unwrap();
+                let _guard = runner.lock_queue();
                 for (i, queue) in queues.into_iter().enumerate() {
                     let waits = if i == 0 {
                         &[][..]

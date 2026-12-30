@@ -70,6 +70,7 @@ const SHADERS: &[(&str, &str, &str, &str)] = &[
         "main",
         "compute",
     ),
+    ("scatter_copy.slang", "scatter_copy.spv", "main", "compute"),
     ("rect_expand.slang", "rect_expand.spv", "main", "compute"),
     (
         "ambient_clamp.slang",

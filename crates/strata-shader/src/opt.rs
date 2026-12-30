@@ -35,7 +35,7 @@ fn minmax_nonzero_enabled() -> bool {
     crate::envx::var_os("STRATA_MINMAX_NONZERO").is_none_or(|v| v != "0")
 }
 
-fn legacy_mul_plain_enabled() -> bool {
+pub(crate) fn legacy_mul_plain_enabled() -> bool {
     crate::envx::var_os("STRATA_LEGACY_MUL_PLAIN").is_some_and(|v| v != "0")
 }
 
@@ -104,7 +104,6 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
     let mut licm_hoisted = 0usize;
     let do_minmax_nonzero = minmax_nonzero_enabled();
     let legacy_mul_plain = legacy_mul_plain_enabled();
-    let _ = legacy_mul_plain;
 
     // Precompute single-predecessor branch facts (FACTS) and entry-block GVN table (REUSE).
     let mut pred_count = vec![0usize; module.blocks.len()];
@@ -154,10 +153,12 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
             }
         }
         let mut bda_stores: HashMap<(ValueId, u32), ValueId> = HashMap::default();
+        let mut last_bda_store: HashMap<(ValueId, u32), usize> = HashMap::default();
+        let mut dead_stores: Vec<usize> = Vec::new();
         let mut prev_was_barrier = false;
         let mut cse: HashMap<(SsaOp, bool), ValueId> = HashMap::default();
 
-        for inst in &mut block.insts {
+        for (inst_idx, inst) in block.insts.iter_mut().enumerate() {
             if inst.dead {
                 continue;
             }
@@ -172,6 +173,7 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
                 }
                 prev_was_barrier = true;
                 bda_stores.clear();
+                last_bda_store.clear();
             } else {
                 prev_was_barrier = false;
             }
@@ -183,21 +185,36 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
                 } = inst.op
                 {
                     if values.len() == 1 {
+                        // DSE: if an earlier store wrote the exact same `(addr, byte_offset)`
+                        // with no intervening read, barrier, or aliasing op, eliminate it.
+                        if let Some(prev_idx) = last_bda_store.get(&(addr, byte_offset)).copied() {
+                            dead_stores.push(prev_idx);
+                        }
                         // Distinct SSA address expressions can alias at runtime.
                         // Preserve only disjoint offsets from the exact same base.
                         bda_stores.retain(|(base, offset), _| {
                             *base == addr && offset.abs_diff(byte_offset) >= 4
                         });
                         bda_stores.insert((addr, byte_offset), values[0]);
+                        last_bda_store.retain(|(base, offset), _| {
+                            *base == addr && offset.abs_diff(byte_offset) >= 4
+                        });
+                        last_bda_store.insert((addr, byte_offset), inst_idx);
                     } else {
                         bda_stores.clear();
+                        last_bda_store.clear();
                     }
                 } else {
                     bda_stores.clear();
+                    last_bda_store.clear();
                 }
             }
 
-            // LOADS: intra-block store-to-load forwarding for single-dword BDA.
+            // LOADS: any BDA load prevents eliminating prior stores (conservative alias safety).
+            if matches!(inst.op, SsaOp::BdaLoad { .. }) {
+                last_bda_store.clear();
+            }
+            // Intra-block store-to-load forwarding and load CSE for single-dword BDA.
             if let SsaOp::BdaLoad {
                 addr,
                 byte_offset,
@@ -210,6 +227,7 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
                     forwarded_loads += 1;
                     continue;
                 }
+                bda_stores.insert((addr, byte_offset), inst.id);
             }
 
             // FOLD: integer constant folding.
@@ -247,6 +265,56 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
             if let Some(val) = folded {
                 inst.op = SsaOp::ConstU32(val);
                 folded_consts += 1;
+            } else {
+                // Integer algebraic identities (preserving exact 32-bit wrapping semantics).
+                enum Alg {
+                    Keep(ValueId),
+                    Const(u32),
+                }
+                let cu = |id: ValueId| const_u32.get(&id).copied();
+                let alg = match inst.op {
+                    SsaOp::AddU32(a, b) if cu(b) == Some(0) => Some(Alg::Keep(a)),
+                    SsaOp::AddU32(a, b) if cu(a) == Some(0) => Some(Alg::Keep(b)),
+                    SsaOp::SubU32(a, b) if cu(b) == Some(0) => Some(Alg::Keep(a)),
+                    SsaOp::SubU32(a, b) if a == b => Some(Alg::Const(0)),
+                    SsaOp::MulU32(a, b) if cu(b) == Some(1) => Some(Alg::Keep(a)),
+                    SsaOp::MulU32(a, b) if cu(a) == Some(1) => Some(Alg::Keep(b)),
+                    SsaOp::MulU32(a, b) if cu(b) == Some(0) || cu(a) == Some(0) => {
+                        Some(Alg::Const(0))
+                    }
+                    SsaOp::AndU32(a, b) if cu(b) == Some(0) || cu(a) == Some(0) => {
+                        Some(Alg::Const(0))
+                    }
+                    SsaOp::AndU32(a, b) if cu(b) == Some(u32::MAX) => Some(Alg::Keep(a)),
+                    SsaOp::AndU32(a, b) if cu(a) == Some(u32::MAX) => Some(Alg::Keep(b)),
+                    SsaOp::AndU32(a, b) if a == b => Some(Alg::Keep(a)),
+                    SsaOp::OrU32(a, b) if cu(b) == Some(0) => Some(Alg::Keep(a)),
+                    SsaOp::OrU32(a, b) if cu(a) == Some(0) => Some(Alg::Keep(b)),
+                    SsaOp::OrU32(a, b) if cu(b) == Some(u32::MAX) || cu(a) == Some(u32::MAX) => {
+                        Some(Alg::Const(u32::MAX))
+                    }
+                    SsaOp::OrU32(a, b) if a == b => Some(Alg::Keep(a)),
+                    SsaOp::XorU32(a, b) if cu(b) == Some(0) => Some(Alg::Keep(a)),
+                    SsaOp::XorU32(a, b) if cu(a) == Some(0) => Some(Alg::Keep(b)),
+                    SsaOp::XorU32(a, b) if a == b => Some(Alg::Const(0)),
+                    SsaOp::ShlU32(a, b) | SsaOp::LshrU32(a, b) if cu(b) == Some(0) => {
+                        Some(Alg::Keep(a))
+                    }
+                    _ => None,
+                };
+                match alg {
+                    Some(Alg::Keep(keep)) => {
+                        repl.insert(inst.id, keep);
+                        inst.dead = true;
+                        folded_consts += 1;
+                        continue;
+                    }
+                    Some(Alg::Const(c)) => {
+                        inst.op = SsaOp::ConstU32(c);
+                        folded_consts += 1;
+                    }
+                    None => {}
+                }
             }
 
             // Identity + constant folding for MinF32 / MaxF32 (`MINMAX_NONZERO`).
@@ -400,6 +468,9 @@ fn optimize_impl(module: &mut SsaModule, vector_alignment: bool) -> OptStats {
             }
         }
 
+        for idx in dead_stores {
+            block.insts[idx].dead = true;
+        }
         if let Some(cond) = block.term.cond_mut() {
             *cond = resolve(&repl, *cond);
         }
@@ -2891,5 +2962,82 @@ mod sibling_opt_tests {
             },
         }];
         assert_eq!(classify_shader_writes(&raw), ShaderWrites::RawAddress);
+    }
+
+    #[test]
+    fn algebraic_identities_bda_load_cse_and_dse_respect_aliasing_and_barriers() {
+        let mut m = SsaModule::new([64, 1, 1]);
+        let s0 = m.emit(0, Ty::U32, SsaOp::PushConstSgpr(0));
+        let zero = m.emit(0, Ty::U32, SsaOp::ConstU32(0));
+        let one = m.emit(0, Ty::U32, SsaOp::ConstU32(1));
+        let add0 = m.emit(0, Ty::U32, SsaOp::AddU32(s0, zero));
+        let mul1 = m.emit(0, Ty::U32, SsaOp::MulU32(add0, one));
+        let xor_self = m.emit(0, Ty::U32, SsaOp::XorU32(mul1, mul1));
+        let addr = m.emit(0, Ty::U64, SsaOp::PackU64 { lo: s0, hi: zero });
+        // Two identical BdaLoads -> second reused via CSE.
+        let l1 = m.emit(
+            0,
+            Ty::U32,
+            SsaOp::BdaLoad {
+                addr,
+                byte_offset: 0,
+                count: 1,
+            },
+        );
+        let l2 = m.emit(
+            0,
+            Ty::U32,
+            SsaOp::BdaLoad {
+                addr,
+                byte_offset: 0,
+                count: 1,
+            },
+        );
+        // Store #1 overwritten by Store #2 with no read/barrier -> Store #1 dead.
+        let st1 = m.emit(
+            0,
+            Ty::U32,
+            SsaOp::BdaStore {
+                addr,
+                byte_offset: 4,
+                values: vec![l1],
+            },
+        );
+        let st2 = m.emit(
+            0,
+            Ty::U32,
+            SsaOp::BdaStore {
+                addr,
+                byte_offset: 4,
+                values: vec![l2],
+            },
+        );
+        // Barrier prevents eliminating Store #2 when Store #3 writes same address.
+        m.emit(0, Ty::U32, SsaOp::WorkgroupBarrier);
+        let st3 = m.emit(
+            0,
+            Ty::U32,
+            SsaOp::BdaStore {
+                addr,
+                byte_offset: 4,
+                values: vec![xor_self],
+            },
+        );
+        let _stats = optimize(&mut m);
+        let live: HashSet<ValueId> = m.blocks[0]
+            .insts
+            .iter()
+            .filter(|i| !i.dead)
+            .map(|i| i.id)
+            .collect();
+        assert!(!live.contains(&add0), "Add x+0 should fold");
+        assert!(!live.contains(&mul1), "Mul x*1 should fold");
+        assert!(!live.contains(&l2), "duplicate BdaLoad should CSE");
+        assert!(
+            !live.contains(&st1),
+            "overwritten BdaStore before barrier should DSE"
+        );
+        assert!(live.contains(&st2), "BdaStore before barrier must survive");
+        assert!(live.contains(&st3), "BdaStore after barrier must survive");
     }
 }

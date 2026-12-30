@@ -22,6 +22,7 @@ static QUEUE: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
 static WAITING: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
 static WAITING_COUNT: AtomicU64 = AtomicU64::new(0);
 static CPU_ONLY: AtomicU64 = AtomicU64::new(0);
+static LOGGED_CPU_ONLY_GIB: AtomicU64 = AtomicU64::new(0);
 static PINNED_LATE: AtomicU64 = AtomicU64::new(0);
 static SKIPPED_EMPTY: AtomicU64 = AtomicU64::new(0);
 
@@ -108,18 +109,34 @@ pub fn cpu_only_bytes() -> u64 {
     CPU_ONLY.load(Relaxed)
 }
 
-/// A chunk was committed for the CPU only.
-pub fn note_cpu_only(len: u64) {
-    install();
-    let total = CPU_ONLY.fetch_add(len, Relaxed) + len;
-    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
-    if (total >> 30) != ((total - len) >> 30) {
+/// Records a CPU-only demand-commit from inside a fault handler (VEH):
+/// lock-free and allocation-free. Deferred logging runs in
+/// [`flush_cpu_only_log`].
+pub fn note_cpu_only_from_fault(len: u64) {
+    CPU_ONLY.fetch_add(len, Relaxed);
+}
+
+/// Logs CPU-only committed GiB progress when the total crosses a new GiB
+/// boundary. Safe outside fault handlers.
+pub fn flush_cpu_only_log() {
+    let total = CPU_ONLY.load(Relaxed);
+    let gib_count = total >> 30;
+    let prev = LOGGED_CPU_ONLY_GIB.fetch_max(gib_count, Relaxed);
+    if gib_count > prev {
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
         crate::crash::log_line(&format!(
             "UMA: {:.1} GiB of title memory committed for the CPU only, {:.2} GiB pinned later for the GPU",
             gib(total),
             gib(PINNED_LATE.load(Relaxed))
         ));
     }
+}
+
+/// A chunk was committed for the CPU only.
+pub fn note_cpu_only(len: u64) {
+    install();
+    CPU_ONLY.fetch_add(len, Relaxed);
+    flush_cpu_only_log();
 }
 
 fn on_miss(addr: u64) {
@@ -191,6 +208,7 @@ fn skip_empty_managed_chunk(managed: bool, has_real_slot: bool) -> bool {
 /// Imports every chunk the GPU missed since the last call. Call with no
 /// layer lock held (it takes the UMA lock).
 pub fn drain() {
+    flush_cpu_only_log();
     let chunks = {
         let Ok(mut q) = QUEUE.try_lock() else { return };
         if q.is_empty() {
@@ -286,5 +304,26 @@ mod tests {
                 .get(&0x7_0000_1234_0000)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn note_cpu_only_from_fault_updates_total_and_advances_watermark_once() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let before = super::cpu_only_bytes();
+        let before_gib = super::LOGGED_CPU_ONLY_GIB.load(Relaxed);
+        let one_gib = 1u64 << 30;
+        super::note_cpu_only_from_fault(one_gib);
+        assert_eq!(super::cpu_only_bytes(), before + one_gib);
+        // Watermark has not advanced until `flush_cpu_only_log` runs outside VEH.
+        assert_eq!(super::LOGGED_CPU_ONLY_GIB.load(Relaxed), before_gib);
+        super::flush_cpu_only_log();
+        let after_first = super::LOGGED_CPU_ONLY_GIB.load(Relaxed);
+        assert!(after_first > before_gib);
+        // Calling again with no new GiB crossed does not advance further.
+        super::flush_cpu_only_log();
+        assert_eq!(super::LOGGED_CPU_ONLY_GIB.load(Relaxed), after_first);
+        // Restore counters so other tests observe clean state.
+        super::CPU_ONLY.store(before, Relaxed);
+        super::LOGGED_CPU_ONLY_GIB.store(before_gib, Relaxed);
     }
 }

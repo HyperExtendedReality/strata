@@ -800,11 +800,44 @@ wrap_overlay_delete!(
     "RemoveDirectoryA"
 );
 
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+const OPEN_EXISTING_DISP: u32 = 3;
+
+/// Whether read-only synchronous title opens strip `FILE_FLAG_NO_BUFFERING` and
+/// `FILE_FLAG_RANDOM_ACCESS` (`STRATA_FILE_BUFFERED`, default on; `0`/`off`/`false` disables).
+pub fn buffered_sync_reads_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !crate::envx::var("STRATA_FILE_BUFFERED").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false"
+            )
+        })
+    })
+}
+
+/// Adjusts `CreateFile*` flags for read-only synchronous `OPEN_EXISTING` opens
+/// when buffered reads are enabled.
+pub fn adjust_create_flags(intent: Intent, disp: u32, flags: u32, buffered: bool) -> u32 {
+    if buffered
+        && intent == Intent::Read
+        && disp == OPEN_EXISTING_DISP
+        && (flags & FILE_FLAG_OVERLAPPED) == 0
+    {
+        flags & !(FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS)
+    } else {
+        flags
+    }
+}
+
 // CreateFile mutations must not clear a deletion marker before the host open
 // succeeds. Capture the host last-error before committing, since CREATE_ALWAYS
 // and OPEN_ALWAYS communicate preexistence through that value on success.
 macro_rules! wrap_create {
-    ($name:ident, $char:ty, $text:ident, $encode:ident, $sym:literal, $access:ident, $disp:ident, ($($a:ident: $t:ty),*)) => {
+    ($name:ident, $char:ty, $text:ident, $encode:ident, $sym:literal, $access:ident, $disp:ident, $flags_adj:expr, ($($a:ident: $t:ty),*)) => {
         unsafe extern "win64" fn $name(path: *const $char, $($a: $t),*) -> Ptr {
             type F = unsafe extern "win64" fn(*const $char, $($t),*) -> Ptr;
             let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", $sym)) };
@@ -827,6 +860,9 @@ macro_rules! wrap_create {
                 unsafe { set_last_error(80) }; // ERROR_FILE_EXISTS
                 return INVALID_HANDLE_VALUE;
             }
+            #[allow(unused_mut)]
+            let ($(mut $a),*) = ($($a),*);
+            $flags_adj(intent, $disp, $(&mut $a),*);
             let handle = unsafe { real(translated.as_ref().map_or(path, |p| p.as_ptr()), $($a),*) };
             let saved = last_error();
             if handle != INVALID_HANDLE_VALUE {
@@ -857,9 +893,132 @@ macro_rules! wrap_create {
         }
     }
 }
-wrap_create!(create_file_w, u16, wide_text, encode_w, "CreateFileW", access, disp, (access: u32, share: u32, sa: Ptr, disp: u32, flags: u32, template: Ptr));
-wrap_create!(create_file_a, i8, narrow_text, encode_a, "CreateFileA", access, disp, (access: u32, share: u32, sa: Ptr, disp: u32, flags: u32, template: Ptr));
-wrap_create!(create_file_2, u16, wide_text, encode_w, "CreateFile2", access, disp, (access: u32, share: u32, disp: u32, params: Ptr));
+#[inline]
+fn adj_cf_flags(
+    intent: Intent,
+    disp: u32,
+    _access: &mut u32,
+    _share: &mut u32,
+    _sa: &mut Ptr,
+    _disp_ref: &mut u32,
+    flags: &mut u32,
+    _template: &mut Ptr,
+) {
+    *flags = adjust_create_flags(intent, disp, *flags, buffered_sync_reads_enabled());
+}
+wrap_create!(create_file_w, u16, wide_text, encode_w, "CreateFileW", access, disp, adj_cf_flags, (access: u32, share: u32, sa: Ptr, disp: u32, flags: u32, template: Ptr));
+wrap_create!(create_file_a, i8, narrow_text, encode_a, "CreateFileA", access, disp, adj_cf_flags, (access: u32, share: u32, sa: Ptr, disp: u32, flags: u32, template: Ptr));
+
+unsafe extern "win64" fn create_file_2(
+    path: *const u16,
+    access: u32,
+    share: u32,
+    disp: u32,
+    params: Ptr,
+) -> Ptr {
+    type F = unsafe extern "win64" fn(*const u16, u32, u32, u32, Ptr) -> Ptr;
+    let real: F = unsafe { std::mem::transmute(host_fn!("kernel32.dll", "CreateFile2")) };
+    let intent = create_intent(access, disp);
+    if path.is_null() {
+        return unsafe { real(path, access, share, disp, params) };
+    }
+    let text = unsafe { wide_text(path) };
+    let (translated, txn) = match translate(&text, intent, encode_w) {
+        Translated::Passthrough => (None, None),
+        Translated::Host(p, txn) => (Some(p), txn),
+        Translated::Fail(code) => {
+            unsafe { set_last_error(code) };
+            return INVALID_HANDLE_VALUE;
+        }
+    };
+    let existed = txn.as_ref().is_some_and(|t| t.visible_exists());
+    if disp == 1 && existed {
+        drop(txn);
+        unsafe { set_last_error(80) }; // ERROR_FILE_EXISTS
+        return INVALID_HANDLE_VALUE;
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CreateFile2ExtParams {
+        dw_size: u32,
+        dw_file_attributes: u32,
+        dw_file_flags: u32,
+        dw_security_qos_flags: u32,
+        lp_security_attributes: Ptr,
+        h_template_file: Ptr,
+    }
+    let mut local_params: CreateFile2ExtParams;
+    let passed_params = if !params.is_null() && buffered_sync_reads_enabled() {
+        let size = unsafe { *(params as *const u32) };
+        if size >= 16 {
+            let mut copy = CreateFile2ExtParams {
+                dw_size: 0,
+                dw_file_attributes: 0,
+                dw_file_flags: 0,
+                dw_security_qos_flags: 0,
+                lp_security_attributes: std::ptr::null_mut(),
+                h_template_file: std::ptr::null_mut(),
+            };
+            let n = (size as usize).min(std::mem::size_of::<CreateFile2ExtParams>());
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    params as *const u8,
+                    (&mut copy as *mut CreateFile2ExtParams).cast::<u8>(),
+                    n,
+                );
+            }
+            let adjusted = adjust_create_flags(intent, disp, copy.dw_file_flags, true);
+            if adjusted != copy.dw_file_flags {
+                copy.dw_file_flags = adjusted;
+                local_params = copy;
+                (&mut local_params as *mut CreateFile2ExtParams).cast()
+            } else {
+                params
+            }
+        } else {
+            params
+        }
+    } else {
+        params
+    };
+    let handle = unsafe {
+        real(
+            translated.as_ref().map_or(path, |p| p.as_ptr()),
+            access,
+            share,
+            disp,
+            passed_params,
+        )
+    };
+    let saved = last_error();
+    if handle != INVALID_HANDLE_VALUE {
+        if let Some(t) = txn {
+            if let Err(e) = t.commit() {
+                type Close = unsafe extern "win64" fn(Ptr) -> i32;
+                let close: Close =
+                    unsafe { std::mem::transmute(host_fn!("kernel32.dll", "CloseHandle")) };
+                unsafe {
+                    close(handle);
+                    set_last_error(e.raw_os_error().unwrap_or(5) as u32);
+                }
+                return INVALID_HANDLE_VALUE;
+            }
+        }
+        let code = match disp {
+            2 | 4 if existed => 183,
+            2 | 4 if intent != Intent::Read => 0,
+            _ => saved,
+        };
+        unsafe { set_last_error(code) };
+    } else {
+        drop(txn);
+        unsafe { set_last_error(saved) };
+        if translated.is_some() {
+            note_missing(&text);
+        }
+    }
+    handle
+}
 wrap1!(get_file_attributes_w, W, Intent::Read, "kernel32.dll", "GetFileAttributesW", () -> u32, fail = u32::MAX, ok = |r: &u32| *r != u32::MAX);
 wrap1!(get_file_attributes_a, A, Intent::Read, "kernel32.dll", "GetFileAttributesA", () -> u32, fail = u32::MAX, ok = |r: &u32| *r != u32::MAX);
 wrap1!(get_file_attributes_ex_w, W, Intent::Read, "kernel32.dll", "GetFileAttributesExW", (level: u32, info: Ptr) -> i32, fail = 0, ok = |r: &i32| *r != 0);
@@ -1342,6 +1501,36 @@ pub(crate) fn file_override(dll: &str, func: &str) -> Option<usize> {
 #[cfg(all(test, windows, target_arch = "x86_64"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjust_create_flags_strips_unbuffered_only_on_sync_reads() {
+        let both = FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS;
+        assert_eq!(
+            adjust_create_flags(Intent::Read, OPEN_EXISTING_DISP, both | 0x80, true),
+            0x80
+        );
+        // Overlapped reads preserve caller flags.
+        assert_eq!(
+            adjust_create_flags(
+                Intent::Read,
+                OPEN_EXISTING_DISP,
+                both | FILE_FLAG_OVERLAPPED,
+                true
+            ),
+            both | FILE_FLAG_OVERLAPPED
+        );
+        // Non-read intents and non-OPEN_EXISTING dispositions preserve flags.
+        assert_eq!(
+            adjust_create_flags(Intent::Modify, OPEN_EXISTING_DISP, both, true),
+            both
+        );
+        assert_eq!(adjust_create_flags(Intent::Read, 2, both, true), both);
+        // Explicit opt-out preserves flags.
+        assert_eq!(
+            adjust_create_flags(Intent::Read, OPEN_EXISTING_DISP, both, false),
+            both
+        );
+    }
 
     #[test]
     fn missing_paths_are_logged_once_and_capped() {

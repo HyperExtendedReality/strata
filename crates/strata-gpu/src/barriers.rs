@@ -87,6 +87,8 @@ pub struct BarrierCoalescer {
     memory_barriers: Vec<vk::MemoryBarrier2<'static>>,
     buffer_barriers: Vec<vk::BufferMemoryBarrier2<'static>>,
     image_barriers: Vec<vk::ImageMemoryBarrier2<'static>>,
+    /// Resources written since the last UAV or full memory barrier.
+    written_resources: SmallResourceSet,
     stats: BarrierStats,
 }
 
@@ -133,6 +135,7 @@ impl BarrierCoalescer {
         }) {
             self.stats.coalesced_uav += 1;
         } else {
+            self.written_resources.clear();
             self.memory_barriers.push(
                 vk::MemoryBarrier2::default()
                     .src_stage_mask(src_stage)
@@ -149,6 +152,36 @@ impl BarrierCoalescer {
             vk::PipelineStageFlags2::ALL_COMMANDS,
             vk::AccessFlags2::SHADER_WRITE,
             vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::SHADER_READ
+                | vk::AccessFlags2::UNIFORM_READ
+                | vk::AccessFlags2::SHADER_WRITE,
+        );
+    }
+
+    /// Marks `resource_id` as having received a GPU write since the last barrier.
+    pub fn mark_written(&mut self, resource_id: u64) {
+        self.written_resources.insert(resource_id);
+    }
+
+    /// Emits a UAV barrier only if `resource_id` was marked written since the
+    /// last memory/UAV barrier; otherwise elides it and increments `redundant_uav`.
+    pub fn push_uav_for_resource(&mut self, resource_id: u64) -> bool {
+        if !self.written_resources.contains(resource_id) {
+            self.stats.requests += 1;
+            self.stats.dropped_noop += 1;
+            self.stats.redundant_uav += 1;
+            return false;
+        }
+        self.push_uav();
+        true
+    }
+
+    /// Narrowed compute-to-compute UAV barrier (`COMPUTE_SHADER -> COMPUTE_SHADER`).
+    pub fn push_compute_uav(&mut self) {
+        self.push_memory(
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_WRITE,
+            vk::PipelineStageFlags2::COMPUTE_SHADER,
             vk::AccessFlags2::SHADER_READ
                 | vk::AccessFlags2::UNIFORM_READ
                 | vk::AccessFlags2::SHADER_WRITE,
@@ -327,6 +360,7 @@ impl BarrierCoalescer {
         self.memory_barriers.clear();
         self.buffer_barriers.clear();
         self.image_barriers.clear();
+        self.written_resources.clear();
         self.stats.flushes += 1;
     }
 
@@ -684,6 +718,40 @@ pub const fn preferred_readonly_copy_layout(has_copy_src_consumers: bool) -> vk:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_compute_uav_is_narrow_and_distinct_from_all_commands() {
+        let mut c = BarrierCoalescer::new();
+        c.push_compute_uav();
+        c.push_compute_uav();
+        let (mem, _, _) = c.take_counts();
+        assert_eq!(mem, 1);
+        assert_eq!(c.stats().coalesced_uav, 1);
+        c.push_compute_uav();
+        assert_eq!(
+            c.memory_barriers[0].src_stage_mask,
+            vk::PipelineStageFlags2::COMPUTE_SHADER
+        );
+        assert_eq!(
+            c.memory_barriers[0].dst_stage_mask,
+            vk::PipelineStageFlags2::COMPUTE_SHADER
+        );
+        c.push_uav();
+        assert_eq!(c.memory_barriers.len(), 2);
+    }
+
+    #[test]
+    fn push_uav_for_resource_elides_clean_and_clears_on_barrier() {
+        let mut c = BarrierCoalescer::new();
+        assert!(!c.push_uav_for_resource(0x1000));
+        assert_eq!(c.stats().redundant_uav, 1);
+        assert_eq!(c.stats().dropped_noop, 1);
+        c.mark_written(0x1000);
+        assert!(c.push_uav_for_resource(0x1000));
+        // The UAV barrier cleared `written_resources`, so repeating elides.
+        assert!(!c.push_uav_for_resource(0x1000));
+        assert_eq!(c.stats().redundant_uav, 2);
+    }
 
     #[test]
     fn preserves_distinct_memory_scopes() {

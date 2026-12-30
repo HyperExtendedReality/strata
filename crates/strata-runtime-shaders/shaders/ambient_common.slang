@@ -90,6 +90,10 @@ static const uint FLAG_NEAR = 64u;
 static const uint FLAG_GLOSSY = 128u;
 // RAISE: `store_addr` holds how open each pixel is (`cortao.slang`).
 static const uint FLAG_OPEN = 256u;
+// CASCADE: 4 raymarch steps per ray instead of 6 (Balanced/Low/UltraLow presets).
+static const uint FLAG_FAST_STEPS = 512u;
+// RAISE: 6-tap crease AO spiral instead of 12-tap (Balanced/Low/UltraLow presets).
+static const uint FLAG_HALF_CREASE = 1024u;
 // The GGX lobe such a surface sees by, of the roughness 0.6 in the middle of those the title sends
 // that way (it does not say which image holds it): how far its strongest direction is from the facing
 // to the mirror's (Lagarde and de Rousiers 2014), and how much narrower than a cosine's it is.

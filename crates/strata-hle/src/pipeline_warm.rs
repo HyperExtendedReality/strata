@@ -401,7 +401,7 @@ pub(crate) struct Precompiler {
 impl Precompiler {
     pub(crate) fn spawn(runner: &Arc<ComputeRunner>) -> Option<Self> {
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
-        let is_amd_windows = cfg!(windows) && runner.vendor_id == 0x1002;
+        let is_amd_windows = strata_gpu::pso_async::cap_windows_pipeline_workers(runner.vendor_id);
         let count = pso_worker_count(is_amd_windows);
         let mut workers = Vec::with_capacity(count);
         for idx in 0..count {

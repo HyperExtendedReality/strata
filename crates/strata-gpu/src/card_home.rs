@@ -55,6 +55,9 @@ const STEP: usize = 256;
 /// A block changed this many times, each within a second of the last, goes
 /// back.
 const RESTLESS: u32 = 8;
+/// A shader-written block that keeps faulting this many times within a second
+/// goes back unless exclusively card-only, stopping page-fault/re-arm storms.
+const RESTLESS_WRITTEN: u32 = 32;
 /// A block shaders write goes back once it could not be watched this many
 /// times running.
 const REFUSED: u32 = 64;
@@ -542,9 +545,21 @@ impl CardHome {
                         let soon = now.duration_since(b.changed_at) < Duration::from_secs(1);
                         b.changes = if soon { b.changes + 1 } else { 1 };
                         b.changed_at = now;
-                        // (One shaders write as well stays: going back waits
-                        // for the GPU, sending it again does not.)
-                        if b.changes >= RESTLESS && b.reference.is_none() {
+                        // (One shaders write as well stays briefly: going back
+                        // waits for the GPU, sending it again does not. Past
+                        // `RESTLESS_WRITTEN` consecutive changes, demote it
+                        // unless it is exclusively card-only.)
+                        let demote_written = b.changes >= RESTLESS_WRITTEN && {
+                            if b.twins.is_empty() {
+                                !crate::card_only::block(&[block])
+                            } else {
+                                let mut at = Vec::with_capacity(1 + b.twins.len());
+                                at.push(block);
+                                at.extend_from_slice(&b.twins);
+                                !crate::card_only::block(&at)
+                            }
+                        };
+                        if (b.changes >= RESTLESS && b.reference.is_none()) || demote_written {
                             back.push(block);
                         } else {
                             watch.push(Watch { block, again: true });
@@ -1219,11 +1234,23 @@ impl CardHome {
         if self.binds.is_empty() {
             return;
         }
-        // SAFETY: fences of binds this made, each destroyed once.
+        // SAFETY: fences of binds this made, each returned to the pool or destroyed once.
         unsafe {
-            let _ = runner.device.wait_for_fences(&self.binds, true, u64::MAX);
             for f in self.binds.drain(..) {
-                runner.device.destroy_fence(f, None);
+                let waited = if runner.is_device_lost() {
+                    Err(vk::Result::ERROR_DEVICE_LOST)
+                } else {
+                    runner.wait_fence_sliced(f)
+                };
+                if waited == Err(vk::Result::ERROR_DEVICE_LOST) {
+                    runner.log_device_fault();
+                }
+                let mut idle = runner.idle_fences.lock().unwrap_or_else(|e| e.into_inner());
+                if waited.is_ok() && idle.len() < 8 && runner.device.reset_fences(&[f]).is_ok() {
+                    idle.push(f);
+                } else {
+                    runner.device.destroy_fence(f, None);
+                }
             }
         }
     }
@@ -1491,6 +1518,33 @@ impl CardHome {
     }
 }
 
+/// Coalesces contiguous sparse binds with the same backing memory and flags
+/// into fewer `VkSparseMemoryBind` entries.
+pub(crate) fn coalesce_sparse_binds(
+    binds: &mut [vk::SparseMemoryBind],
+) -> Vec<vk::SparseMemoryBind> {
+    if binds.is_empty() {
+        return Vec::new();
+    }
+    binds.sort_by_key(|b| b.resource_offset);
+    let mut out: Vec<vk::SparseMemoryBind> = Vec::with_capacity(binds.len());
+    for &b in binds.iter() {
+        if let Some(last) = out.last_mut() {
+            let contiguous_res =
+                last.resource_offset.checked_add(last.size) == Some(b.resource_offset);
+            let same_mem = last.memory == b.memory && last.flags == b.flags;
+            let contiguous_mem = b.memory == vk::DeviceMemory::null()
+                || last.memory_offset.checked_add(last.size) == Some(b.memory_offset);
+            if contiguous_res && same_mem && contiguous_mem {
+                last.size = last.size.saturating_add(b.size);
+                continue;
+            }
+        }
+        out.push(b);
+    }
+    out
+}
+
 impl ComputeRunner {
     /// Binds places of sparse buffers in one call; the fence says when they
     /// hold.
@@ -1501,29 +1555,59 @@ impl ComputeRunner {
         if self.is_device_lost() {
             return Err(vk::Result::ERROR_DEVICE_LOST.into());
         }
-        let binds: Vec<_> = by
+        let coalesced: Vec<(vk::Buffer, Vec<vk::SparseMemoryBind>)> = by
             .iter()
-            .map(|(&b, l)| vk::SparseBufferMemoryBindInfo::default().buffer(b).binds(l))
+            .map(|(&b, l)| {
+                let mut copy = l.clone();
+                (b, coalesce_sparse_binds(&mut copy))
+            })
+            .collect();
+        let binds: Vec<_> = coalesced
+            .iter()
+            .map(|(b, l)| {
+                vk::SparseBufferMemoryBindInfo::default()
+                    .buffer(*b)
+                    .binds(l)
+            })
             .collect();
         let info = [vk::BindSparseInfo::default().buffer_binds(&binds)];
         // SAFETY: live sparse buffers and memory, whole 64 KiB blocks inside
         // both; the queue is locked for the call.
         unsafe {
-            let fence = self
-                .device
-                .create_fence(&vk::FenceCreateInfo::default(), None)?;
+            let cached = self
+                .idle_fences
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop();
+            let fence = match cached {
+                Some(f) => f,
+                None => self
+                    .device
+                    .create_fence(&vk::FenceCreateInfo::default(), None)?,
+            };
             let bound = match self.transfer.as_ref().filter(|t| t.binds_sparse) {
                 Some(t) => {
                     let queue = t.queue.lock().unwrap_or_else(|e| e.into_inner());
                     self.device.queue_bind_sparse(*queue, &info, fence)
                 }
                 None => {
-                    let _queue = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let _queue = self.lock_queue();
                     self.device.queue_bind_sparse(self.queue, &info, fence)
                 }
             };
             if let Err(e) = bound {
-                self.device.destroy_fence(fence, None);
+                if e == vk::Result::ERROR_DEVICE_LOST {
+                    self.log_device_fault();
+                }
+                let mut idle = self.idle_fences.lock().unwrap_or_else(|e| e.into_inner());
+                if e != vk::Result::ERROR_DEVICE_LOST
+                    && idle.len() < 8
+                    && self.device.reset_fences(&[fence]).is_ok()
+                {
+                    idle.push(fence);
+                } else {
+                    self.device.destroy_fence(fence, None);
+                }
                 return Err(e.into());
             }
             Ok(fence)
@@ -1534,6 +1618,46 @@ impl ComputeRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coalesce_sparse_binds_merges_contiguous_runs_only() {
+        use ash::vk::Handle;
+        let mem_a = vk::DeviceMemory::from_raw(1);
+        let mem_b = vk::DeviceMemory::from_raw(2);
+        let mut binds = [
+            vk::SparseMemoryBind::default()
+                .resource_offset(BLOCK)
+                .size(BLOCK)
+                .memory(mem_a)
+                .memory_offset(BLOCK),
+            vk::SparseMemoryBind::default()
+                .resource_offset(0)
+                .size(BLOCK)
+                .memory(mem_a)
+                .memory_offset(0),
+            vk::SparseMemoryBind::default()
+                .resource_offset(2 * BLOCK)
+                .size(BLOCK)
+                .memory(mem_b)
+                .memory_offset(0),
+            vk::SparseMemoryBind::default()
+                .resource_offset(4 * BLOCK)
+                .size(BLOCK)
+                .memory(vk::DeviceMemory::null()),
+            vk::SparseMemoryBind::default()
+                .resource_offset(5 * BLOCK)
+                .size(BLOCK)
+                .memory(vk::DeviceMemory::null()),
+        ];
+        let out = coalesce_sparse_binds(&mut binds);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].resource_offset, 0);
+        assert_eq!(out[0].size, 2 * BLOCK);
+        assert_eq!(out[1].resource_offset, 2 * BLOCK);
+        assert_eq!(out[1].size, BLOCK);
+        assert_eq!(out[2].resource_offset, 4 * BLOCK);
+        assert_eq!(out[2].size, 2 * BLOCK);
+    }
 
     /// A live `card_only` owed block must keep its reference and owed state
     /// when `make_room` runs after `WRITTEN` expires; once `card_only::give_back`
@@ -1577,11 +1701,21 @@ mod tests {
             },
         );
         runner.own_block(va, [card_bda, ref_bda, title_bda]);
-        // Simulate a batch recording a write to `va` so `card_back` defers it into `owed`.
+        // Simulate a batch recording a real GPU op and a write to `va` so
+        // `card_back` defers it into `owed`.
+        let scratch = runner.alloc_bda_buffer(64).unwrap();
+        let slab_buf = home.slabs[slot.0 as usize].as_ref().unwrap().buffer;
+        let dst_off = u64::from(slot.1) * BLOCK;
         let batch = runner.open_batch_always();
+        runner
+            .deferrable(|| {
+                runner.copy_buffer_regions(scratch.buffer, slab_buf, &[(0, dst_off, 64)])
+            })
+            .unwrap();
         runner.blocks_written(va..va + BLOCK);
         drop(batch);
         runner.flush_batch().unwrap();
+        runner.free_bda_buffer(scratch);
         assert_eq!(
             runner.owe_state(card_bda),
             crate::card_back::OweState::Live,

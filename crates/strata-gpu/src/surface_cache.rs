@@ -2,7 +2,6 @@
 //! SHaRC `EY-tGZn-uIQ` + Enshrouded `FPPfbkN2W6I` parent-cascade retention).
 
 use crate::context::GpuError;
-use crate::passes::PassBackend;
 use crate::runner::{BdaBuffer, ComputeRunner};
 
 /// Default power-of-two patch table capacity (65,536 patches × 16 B = 1 MiB VRAM).
@@ -25,11 +24,16 @@ struct SurfaceCachePush {
     cascades: u32,
 }
 
-fn spv_words(bytes: &[u8]) -> Vec<u32> {
-    bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
+fn cached_surface_cache_spv() -> (u64, &'static [u32]) {
+    static CACHED: std::sync::OnceLock<(u64, Vec<u32>)> = std::sync::OnceLock::new();
+    let (hash, words) = CACHED.get_or_init(|| {
+        let w: Vec<u32> = strata_runtime_shaders::SURFACE_CACHE_SPV
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        (crate::runner::spirv_hash(&w), w)
+    });
+    (*hash, words.as_slice())
 }
 
 fn as_bytes<T>(val: &T) -> &[u8] {
@@ -66,7 +70,7 @@ impl SurfaceCache {
     }
 
     pub fn clear(&mut self, runner: &ComputeRunner) -> Result<(), GpuError> {
-        let spv = spv_words(strata_runtime_shaders::SURFACE_CACHE_SPV);
+        let (hash, spv) = cached_surface_cache_spv();
         let push = SurfaceCachePush {
             table_addr: self.table.bda,
             input_addr: 0,
@@ -81,7 +85,12 @@ impl SurfaceCache {
             base_cell: self.base_cell,
             cascades: self.cascades,
         };
-        runner.dispatch(&spv, as_bytes(&push), [self.capacity.div_ceil(8), 1, 1])
+        runner.dispatch_internal_spirv_hashed(
+            hash,
+            spv,
+            as_bytes(&push),
+            [self.capacity.div_ceil(8), 1, 1],
+        )
     }
 
     pub fn insert_samples(
@@ -94,7 +103,7 @@ impl SurfaceCache {
         scrambled: bool,
     ) -> Result<(), GpuError> {
         self.frame = self.frame.wrapping_add(1);
-        let spv = spv_words(strata_runtime_shaders::SURFACE_CACHE_SPV);
+        let (hash, spv) = cached_surface_cache_spv();
         let push = SurfaceCachePush {
             table_addr: self.table.bda,
             input_addr: pos_bda,
@@ -109,8 +118,9 @@ impl SurfaceCache {
             base_cell: self.base_cell,
             cascades: self.cascades,
         };
-        runner.dispatch(
-            &spv,
+        runner.dispatch_internal_spirv_hashed(
+            hash,
+            spv,
             as_bytes(&push),
             [size[0].div_ceil(8), size[1].div_ceil(8), 1],
         )
@@ -124,7 +134,7 @@ impl SurfaceCache {
         out_bda: u64,
         size: [u32; 2],
     ) -> Result<(), GpuError> {
-        let spv = spv_words(strata_runtime_shaders::SURFACE_CACHE_SPV);
+        let (hash, spv) = cached_surface_cache_spv();
         let push = SurfaceCachePush {
             table_addr: self.table.bda,
             input_addr: pos_bda,
@@ -139,15 +149,16 @@ impl SurfaceCache {
             base_cell: self.base_cell,
             cascades: self.cascades,
         };
-        runner.dispatch(
-            &spv,
+        runner.dispatch_internal_spirv_hashed(
+            hash,
+            spv,
             as_bytes(&push),
             [size[0].div_ceil(8), size[1].div_ceil(8), 1],
         )
     }
 
     pub fn defrag(&self, runner: &ComputeRunner, max_age: u32) -> Result<(), GpuError> {
-        let spv = spv_words(strata_runtime_shaders::SURFACE_CACHE_SPV);
+        let (hash, spv) = cached_surface_cache_spv();
         let push = SurfaceCachePush {
             table_addr: self.table.bda,
             input_addr: 0,
@@ -162,7 +173,12 @@ impl SurfaceCache {
             base_cell: self.base_cell,
             cascades: self.cascades,
         };
-        runner.dispatch(&spv, as_bytes(&push), [self.capacity.div_ceil(8), 1, 1])
+        runner.dispatch_internal_spirv_hashed(
+            hash,
+            spv,
+            as_bytes(&push),
+            [self.capacity.div_ceil(8), 1, 1],
+        )
     }
 
     pub fn destroy(self, runner: &ComputeRunner) {

@@ -6532,21 +6532,69 @@ impl FloatFacts {
             constants: HashMap::default(),
             finite: crate::fast_hash::HashSet::default(),
         };
+        let mut const_u32: HashMap<ValueId, u32> = HashMap::default();
         for inst in module.blocks.iter().flat_map(|b| &b.insts) {
             if inst.dead {
                 continue;
             }
-            let finite = match &inst.op {
+            match &inst.op {
                 SsaOp::ConstF32(bits) => {
                     let x = f32::from_bits(*bits);
                     facts.constants.insert(inst.id, x);
-                    x.is_finite()
+                    if x.is_finite() {
+                        facts.finite.insert(inst.id);
+                    }
                 }
-                SsaOp::CvtF32U32(_) | SsaOp::CvtF32I32(_) => true,
-                _ => false,
-            };
-            if finite {
-                facts.finite.insert(inst.id);
+                SsaOp::ConstU32(v) => {
+                    const_u32.insert(inst.id, *v);
+                }
+                SsaOp::CvtF32U32(_) | SsaOp::CvtF32I32(_) => {
+                    facts.finite.insert(inst.id);
+                }
+                _ => {}
+            }
+        }
+        // Propagate finiteness across safe operations (two-pass fixed point).
+        for _ in 0..2 {
+            let mut changed = false;
+            for inst in module.blocks.iter().flat_map(|b| &b.insts) {
+                if inst.dead || facts.finite.contains(&inst.id) {
+                    continue;
+                }
+                let is_finite = match &inst.op {
+                    SsaOp::FloorF32(x)
+                    | SsaOp::FractF32(x)
+                    | SsaOp::RoundEvenF32(x)
+                    | SsaOp::BitcastF32ToU32(x)
+                    | SsaOp::BitcastU32ToF32(x)
+                    | SsaOp::WaveReadFirstLane(x) => facts.finite.contains(x),
+                    SsaOp::MinF32(a, b) | SsaOp::MaxF32(a, b) => {
+                        facts.finite.contains(a) && facts.finite.contains(b)
+                    }
+                    SsaOp::XorU32(a, b) => {
+                        (const_u32.get(b) == Some(&0x8000_0000) && facts.finite.contains(a))
+                            || (const_u32.get(a) == Some(&0x8000_0000) && facts.finite.contains(b))
+                    }
+                    SsaOp::AndU32(a, b) => {
+                        (const_u32.get(b) == Some(&0x7fff_ffff) && facts.finite.contains(a))
+                            || (const_u32.get(a) == Some(&0x7fff_ffff) && facts.finite.contains(b))
+                    }
+                    SsaOp::SelectU32 { t, f, .. } => {
+                        facts.finite.contains(t) && facts.finite.contains(f)
+                    }
+                    SsaOp::Phi { incoming } => {
+                        !incoming.is_empty()
+                            && incoming.iter().all(|(_, v)| facts.finite.contains(v))
+                    }
+                    _ => false,
+                };
+                if is_finite {
+                    facts.finite.insert(inst.id);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
             }
         }
         facts
@@ -6558,13 +6606,105 @@ impl FloatFacts {
 /// same value twice has no such pair, a finite factor can only be the zero of
 /// one, and a constant is known.
 fn legacy_mul_tests(facts: &FloatFacts, a: ValueId, b: ValueId) -> (bool, bool) {
-    if a == b {
+    if a == b || crate::opt::legacy_mul_plain_enabled() {
         return (false, false);
     }
     let not_zero = |x: &ValueId| facts.constants.get(x).is_some_and(|k| k.is_normal());
     let finite = |x: &ValueId| facts.finite.contains(x);
     // A factor matters as the zero when the other may be infinite or NaN.
     (!not_zero(&a) && !finite(&b), !not_zero(&b) && !finite(&a))
+}
+
+#[cfg(test)]
+mod float_facts_tests {
+    use super::*;
+    use crate::ssa::{SsaBlock, SsaInst, Terminator, Ty};
+
+    #[test]
+    fn float_facts_propagates_finite_values_and_elides_legacy_mul_tests() {
+        let mut m = SsaModule::new([64, 1, 1]);
+        m.blocks.push(SsaBlock {
+            id: 0,
+            insts: vec![
+                SsaInst {
+                    id: ValueId(0),
+                    ty: Ty::U32,
+                    op: SsaOp::ConstU32(3),
+                    dead: false,
+                },
+                SsaInst {
+                    id: ValueId(1),
+                    ty: Ty::F32,
+                    op: SsaOp::CvtF32U32(ValueId(0)),
+                    dead: false,
+                },
+                SsaInst {
+                    id: ValueId(2),
+                    ty: Ty::F32,
+                    op: SsaOp::FloorF32(ValueId(1)),
+                    dead: false,
+                },
+                SsaInst {
+                    id: ValueId(3),
+                    ty: Ty::U32,
+                    op: SsaOp::ConstU32(0x8000_0000),
+                    dead: false,
+                },
+                SsaInst {
+                    id: ValueId(4),
+                    ty: Ty::U32,
+                    op: SsaOp::BitcastF32ToU32(ValueId(2)),
+                    dead: false,
+                },
+                SsaInst {
+                    id: ValueId(5),
+                    ty: Ty::U32,
+                    op: SsaOp::XorU32(ValueId(4), ValueId(3)),
+                    dead: false,
+                },
+                SsaInst {
+                    id: ValueId(6),
+                    ty: Ty::F32,
+                    op: SsaOp::BitcastU32ToF32(ValueId(5)),
+                    dead: false,
+                },
+                SsaInst {
+                    id: ValueId(7),
+                    ty: Ty::F32,
+                    op: SsaOp::MinF32(ValueId(1), ValueId(6)),
+                    dead: false,
+                },
+                SsaInst {
+                    id: ValueId(8),
+                    ty: Ty::Bool,
+                    op: SsaOp::ConstBool(true),
+                    dead: false,
+                },
+                SsaInst {
+                    id: ValueId(9),
+                    ty: Ty::F32,
+                    op: SsaOp::SelectU32 {
+                        cond: ValueId(8),
+                        t: ValueId(6),
+                        f: ValueId(7),
+                    },
+                    dead: false,
+                },
+            ],
+            term: Terminator::Return,
+        });
+        let facts = FloatFacts::of(&m);
+        for v in [1u32, 2, 4, 5, 6, 7, 9] {
+            assert!(
+                facts.finite.contains(&ValueId(v)),
+                "ValueId({v}) should be proven finite"
+            );
+        }
+        assert_eq!(
+            legacy_mul_tests(&facts, ValueId(6), ValueId(9)),
+            (false, false)
+        );
+    }
 }
 
 /// The ids of a module that can run two of its groups side by side.

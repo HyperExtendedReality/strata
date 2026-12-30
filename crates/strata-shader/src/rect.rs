@@ -87,8 +87,25 @@ pub fn vs_param_locations(spirv: &[u32]) -> Vec<u32> {
 /// vertices as the right-angle corner) into a 4-vertex triangle strip with
 /// the opposite corner `v3 = a + b - corner` for the position and every
 /// `vec4` parameter at `locations` — the fourth corner the console
-/// rasterizer synthesizes.
+/// Whether NaN-marked `RECTLIST` primitives emit zero vertices
+/// (`STRATA_RECT_SKIP`, default on; `0` disables).
+pub fn rect_skip_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envx::var("STRATA_RECT_SKIP")
+            .ok()
+            .is_none_or(|v| v.trim() != "0")
+    })
+}
+
+/// Emits a `RECTLIST` geometry shader using [`rect_skip_enabled()`] for NaN culling.
 pub fn emit_rectlist_gs_spirv(locations: &[u32]) -> Vec<u32> {
+    emit_rectlist_gs_spirv_with_skip(locations, rect_skip_enabled())
+}
+
+/// Emits a `RECTLIST` geometry shader; when `skip_nan` is true, primitives
+/// whose corner XY positions contain NaN emit 0 vertices and return.
+pub fn emit_rectlist_gs_spirv_with_skip(locations: &[u32], skip_nan: bool) -> Vec<u32> {
     let mut next = 1u32;
     let mut id = || {
         let v = next;
@@ -136,6 +153,27 @@ pub fn emit_rectlist_gs_spirv(locations: &[u32]) -> Vec<u32> {
     let (x0, y0) = extract_xy(&mut body, p0);
     let (x1, y1) = extract_xy(&mut body, p1);
     let (x2, y2) = extract_xy(&mut body, p2);
+    let nan_blocks = if skip_nan {
+        let mut nan_flags = Vec::with_capacity(6);
+        for coord in [x0, y0, x1, y1, x2, y2] {
+            let flag = id();
+            inst(&mut body, 156, &[bool_ty, flag, coord]); // OpIsNan
+            nan_flags.push(flag);
+        }
+        let mut any_nan = nan_flags[0];
+        for &flag in &nan_flags[1..] {
+            let next_or = id();
+            inst(&mut body, 166, &[bool_ty, next_or, any_nan, flag]); // OpLogicalOr
+            any_nan = next_or;
+        }
+        let (emit_lbl, merge_lbl) = (id(), id());
+        inst(&mut body, 247, &[merge_lbl, 0]); // OpSelectionMerge None
+        inst(&mut body, 250, &[any_nan, merge_lbl, emit_lbl]); // OpBranchConditional
+        inst(&mut body, 248, &[emit_lbl]); // OpLabel emit_blk
+        Some(merge_lbl)
+    } else {
+        None
+    };
     let mut dist2 = |body: &mut Vec<u32>, ax: u32, ay: u32, bx: u32, by: u32| -> u32 {
         let (dx, dy, dx2, dy2, d2) = (id(), id(), id(), id(), id());
         inst(body, 131, &[f32_ty, dx, ax, bx]); // OpFSub
@@ -196,6 +234,10 @@ pub fn emit_rectlist_gs_spirv(locations: &[u32]) -> Vec<u32> {
         inst(&mut body, 218, &[]); // OpEmitVertex
     }
     inst(&mut body, 219, &[]); // OpEndPrimitive
+    if let Some(merge_lbl) = nan_blocks {
+        inst(&mut body, 249, &[merge_lbl]); // OpBranch merge_lbl
+        inst(&mut body, 248, &[merge_lbl]); // OpLabel merge_lbl
+    }
 
     let mut w = vec![0x0723_0203, 0x0001_0600, 0x0053_5452, 0, 0];
     inst(&mut w, 17, &[1]); // Capability Shader
@@ -323,6 +365,28 @@ pub fn emit_rectlist_gs_spirv_with_options(locations: &[u32], opts: &RectlistOpt
     let (x0, y0) = extract_xy(&mut body, p0);
     let (x1, y1) = extract_xy(&mut body, p1);
     let (x2, y2) = extract_xy(&mut body, p2);
+    let skip_nan = rect_skip_enabled();
+    let nan_blocks = if skip_nan {
+        let mut nan_flags = Vec::with_capacity(6);
+        for coord in [x0, y0, x1, y1, x2, y2] {
+            let flag = id();
+            inst(&mut body, 156, &[bool_ty, flag, coord]); // OpIsNan
+            nan_flags.push(flag);
+        }
+        let mut any_nan = nan_flags[0];
+        for &flag in &nan_flags[1..] {
+            let next_or = id();
+            inst(&mut body, 166, &[bool_ty, next_or, any_nan, flag]); // OpLogicalOr
+            any_nan = next_or;
+        }
+        let (emit_lbl, merge_lbl) = (id(), id());
+        inst(&mut body, 247, &[merge_lbl, 0]); // OpSelectionMerge None
+        inst(&mut body, 250, &[any_nan, merge_lbl, emit_lbl]); // OpBranchConditional
+        inst(&mut body, 248, &[emit_lbl]); // OpLabel emit_blk
+        Some(merge_lbl)
+    } else {
+        None
+    };
     let mut dist2 = |body: &mut Vec<u32>, ax: u32, ay: u32, bx: u32, by: u32| -> u32 {
         let (dx, dy, dx2, dy2, d2) = (id(), id(), id(), id(), id());
         inst(body, 131, &[f32_ty, dx, ax, bx]);
@@ -402,6 +466,10 @@ pub fn emit_rectlist_gs_spirv_with_options(locations: &[u32], opts: &RectlistOpt
             inst(&mut body, 218, &[]);
         }
         inst(&mut body, 219, &[]);
+    }
+    if let Some(merge_lbl) = nan_blocks {
+        inst(&mut body, 249, &[merge_lbl]); // OpBranch merge_lbl
+        inst(&mut body, 248, &[merge_lbl]); // OpLabel merge_lbl
     }
 
     let mut w = vec![0x0723_0203, 0x0001_0600, 0x0053_5452, 0, 0];
@@ -507,10 +575,29 @@ mod tests {
         }
         let locs = vs_param_locations(&vs);
         assert_eq!(locs, [0, 3]);
-        let spv = emit_rectlist_gs_spirv(&locs);
-        crate::spirv_check::check(&spv).expect("spirv_check failed on rectlist GS");
+        let spv = emit_rectlist_gs_spirv_with_skip(&locs, false);
+        crate::spirv_check::check(&spv).expect("spirv_check failed on rectlist GS (no skip)");
+        let spv_skip = emit_rectlist_gs_spirv_with_skip(&locs, true);
+        crate::spirv_check::check(&spv_skip).expect("spirv_check failed on rectlist GS (skip_nan)");
+        let has_op = |words: &[u32], op: u16| {
+            let mut i = 5;
+            while i < words.len() {
+                let len = (words[i] >> 16) as usize;
+                if (words[i] & 0xffff) as u16 == op {
+                    return true;
+                }
+                i += len.max(1);
+            }
+            false
+        };
+        assert!(!has_op(&spv, 156), "skip_nan=false should not emit OpIsNan");
+        assert!(has_op(&spv_skip, 156), "skip_nan=true must emit OpIsNan");
+        assert!(
+            has_op(&spv_skip, 250),
+            "skip_nan=true must emit OpBranchConditional"
+        );
         let tmp = std::env::temp_dir().join("strata_test_rect_gs.spv");
-        let bytes: Vec<u8> = spv.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let bytes: Vec<u8> = spv_skip.iter().flat_map(|w| w.to_le_bytes()).collect();
         std::fs::write(&tmp, &bytes).unwrap();
         if let Ok(out) = std::process::Command::new("spirv-val")
             .args(["--target-env", "vulkan1.3"])

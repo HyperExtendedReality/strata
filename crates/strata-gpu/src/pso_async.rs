@@ -155,6 +155,12 @@ pub const DEFAULT_PIPELINE_WAIT_MS: u64 = 40;
 /// Maximum parallel pipeline compiler workers on AMD Windows unless overridden.
 pub const AMD_WINDOWS_MAX_PIPELINE_WORKERS: usize = 8;
 
+/// Returns whether default pipeline-compiler worker caps apply on Windows for
+/// `vendor_id` (AMD `0x1002` and NVIDIA `0x10de`).
+pub fn cap_windows_pipeline_workers(vendor_id: u32) -> bool {
+    cfg!(windows) && matches!(vendor_id, 0x1002 | 0x10de)
+}
+
 /// Returns the effective pipeline compiler worker count, capping AMD Windows at
 /// [`AMD_WINDOWS_MAX_PIPELINE_WORKERS`] (8) unless explicitly overridden.
 pub fn effective_pipeline_compiler_workers(
@@ -1362,6 +1368,13 @@ mod tests {
             warm_startup_pipeline_workers(64, 128 * 1024 * 1024 * 1024, false),
             24
         );
+    }
+
+    #[test]
+    fn cap_windows_pipeline_workers_matches_amd_and_nvidia_only() {
+        assert_eq!(cap_windows_pipeline_workers(0x1002), cfg!(windows));
+        assert_eq!(cap_windows_pipeline_workers(0x10de), cfg!(windows));
+        assert!(!cap_windows_pipeline_workers(0x8086));
     }
 
     #[test]

@@ -1961,4 +1961,142 @@ mod driver_cache_trimmer_tests {
             MemoryPressureLevel::Critical
         );
     }
+
+    #[test]
+    fn zero_page_heap_trimmer_filters_non_zero_rebound_and_caps_pass() {
+        let gib = 1024 * 1024 * 1024;
+        assert!(zero_page_trim_enabled_from(Some(4 * gib), |_| None));
+        assert!(!zero_page_trim_enabled_from(Some(8 * gib), |_| None));
+        assert!(zero_page_trim_enabled_from(Some(16 * gib), |_| {
+            Some("1".into())
+        }));
+        assert!(!zero_page_trim_enabled_from(Some(4 * gib), |_| {
+            Some("0".into())
+        }));
+
+        assert!(is_all_zero_block(&[0u8; 64]));
+        let mut nonzero = [0u8; 64];
+        nonzero[63] = 1;
+        assert!(!is_all_zero_block(&nonzero));
+
+        let mut trimmer = ZeroPageHeapTrimmer::new(true);
+        // 3 rebounds pin the block permanently against further trimming.
+        trimmer.note_rebound(0x1000);
+        trimmer.note_rebound(0x1000);
+        assert!(trimmer.can_trim_block(0x1000));
+        trimmer.note_rebound(0x1000);
+        assert!(!trimmer.can_trim_block(0x1000));
+
+        let zero_block = vec![0u8; 64 * 1024];
+        let mut dirty_block = vec![0u8; 64 * 1024];
+        dirty_block[1024] = 0xAA;
+        let blocks = [
+            (0x1000u64, zero_block.as_slice()),  // skipped (rebound >= 3)
+            (0x2000u64, dirty_block.as_slice()), // skipped (non-zero)
+            (0x3000u64, zero_block.as_slice()),  // trimmed
+        ];
+        let chosen = trimmer.select_trimmable(&blocks);
+        assert_eq!(chosen, vec![(0x3000u64, 64 * 1024)]);
+    }
+
+    #[test]
+    fn zero_page_heap_trimmer_caps_single_pass_at_64_mib() {
+        let trimmer = ZeroPageHeapTrimmer::new(true);
+        let zero = vec![0u8; 64 * 1024];
+        let many: Vec<(u64, &[u8])> = (0..1200u64)
+            .map(|i| (i * 65_536, zero.as_slice()))
+            .collect();
+        let chosen = trimmer.select_trimmable(&many);
+        let total: usize = chosen.iter().map(|&(_, len)| len).sum();
+        assert_eq!(total, ZERO_PAGE_MAX_BYTES_PER_PASS);
+    }
+}
+
+/// Maximum bytes trimmed per pass by [`ZeroPageHeapTrimmer`] (64 MiB).
+pub const ZERO_PAGE_MAX_BYTES_PER_PASS: usize = 64 * 1024 * 1024;
+/// Blocks rebound at least this many times are pinned against future trimming.
+pub const ZERO_PAGE_MAX_REBOUNDS: u32 = 3;
+
+/// Auto-enables zero-page heap trimming when available RAM is below `6 GiB`,
+/// unless overridden by `STRATA_ZERO_PAGE_TRIM`.
+pub fn zero_page_trim_enabled(available_ram_bytes: Option<u64>) -> bool {
+    zero_page_trim_enabled_from(available_ram_bytes, |k| crate::envx::var(k).ok())
+}
+
+pub fn zero_page_trim_enabled_from<F: Fn(&str) -> Option<String>>(
+    available_ram_bytes: Option<u64>,
+    get: F,
+) -> bool {
+    const SIX_GIB: u64 = 6 * 1024 * 1024 * 1024;
+    match get("STRATA_ZERO_PAGE_TRIM") {
+        Some(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        None => available_ram_bytes.is_some_and(|avail| avail < SIX_GIB),
+    }
+}
+
+/// Fast word-aligned check for whether a slice contains only zero bytes.
+#[inline]
+pub fn is_all_zero_block(bytes: &[u8]) -> bool {
+    let mut chunks = bytes.chunks_exact(8);
+    if !chunks.all(|c| {
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(c);
+        u64::from_ne_bytes(buf) == 0
+    }) {
+        return false;
+    }
+    chunks.remainder().iter().all(|&b| b == 0)
+}
+
+/// Identifies all-zero 64 KiB heap blocks eligible for advisory trimming under
+/// low RAM pressure, skipping blocks that repeatedly rebound (`>= 3` faults).
+#[derive(Debug, Default)]
+pub struct ZeroPageHeapTrimmer {
+    pub enabled: bool,
+    rebounds: std::collections::HashMap<u64, u32>,
+}
+
+impl ZeroPageHeapTrimmer {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            rebounds: std::collections::HashMap::new(),
+        }
+    }
+
+    pub fn note_rebound(&mut self, block_addr: u64) {
+        let count = self.rebounds.entry(block_addr).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    #[inline]
+    pub fn can_trim_block(&self, block_addr: u64) -> bool {
+        self.rebounds.get(&block_addr).copied().unwrap_or(0) < ZERO_PAGE_MAX_REBOUNDS
+    }
+
+    /// Selects up to [`ZERO_PAGE_MAX_BYTES_PER_PASS`] bytes of all-zero blocks
+    /// that have not exceeded [`ZERO_PAGE_MAX_REBOUNDS`].
+    pub fn select_trimmable(&self, blocks: &[(u64, &[u8])]) -> Vec<(u64, usize)> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut budgeted = 0usize;
+        for &(addr, bytes) in blocks {
+            if bytes.is_empty() || !self.can_trim_block(addr) {
+                continue;
+            }
+            if budgeted.saturating_add(bytes.len()) > ZERO_PAGE_MAX_BYTES_PER_PASS {
+                break;
+            }
+            if is_all_zero_block(bytes) {
+                out.push((addr, bytes.len()));
+                budgeted += bytes.len();
+            }
+        }
+        out
+    }
 }

@@ -90,6 +90,9 @@ pub(crate) fn forget(
     size: [u32; 2],
     hashes: &mut [u32],
 ) -> Option<()> {
+    if hashes.is_empty() || size[0] == 0 || size[1] == 0 {
+        return Some(());
+    }
     let per = usize::try_from(layout.alignment).ok()?;
     let m = layout.mips.get(mip as usize)?;
     if !per.is_power_of_two() || per < CHUNK_BYTES {
@@ -101,12 +104,21 @@ pub(crate) fn forget(
         [layout.block[0], layout.block[1]]
     }
     .map(|n| n.max(1));
+    let x_end = at[0].saturating_add(size[0]).min(m.width);
+    let y_end = at[1].saturating_add(size[1]).min(m.height);
+    if at[0] >= x_end || at[1] >= y_end {
+        return Some(());
+    }
     let from = |v: u32, b: u32| v / b * b;
-    for y in (from(at[1], bh)..at[1] + size[1]).step_by(bh as usize) {
-        for x in (from(at[0], bw)..at[0] + size[0]).step_by(bw as usize) {
+    for y in (from(at[1], bh)..y_end).step_by(bh as usize) {
+        for x in (from(at[0], bw)..x_end).step_by(bw as usize) {
             let at = layout.element_offset(mip, 0, x, y, 0)? as usize & !(per - 1);
+            let start = at / CHUNK_BYTES;
+            if start >= hashes.len() {
+                continue;
+            }
             let end = (at + per).div_ceil(CHUNK_BYTES).min(hashes.len());
-            for h in hashes.get_mut(at / CHUNK_BYTES..end)? {
+            for h in &mut hashes[start..end] {
                 *h = !*h;
             }
         }
@@ -300,6 +312,7 @@ mod tests {
             let span = (base, layout.total_size);
             let src = Some((from.buffer, 0));
             cache.copied_into(&runner, &c, base, span, src, || told = true);
+            cache.flush_part_copies(&runner);
             assert!(told);
             for y in 0..size[1] {
                 for x in 0..size[0] {
@@ -333,5 +346,141 @@ mod tests {
             cache.destroy(&runner);
             runner.free_bda_buffer(from);
         }
+    }
+
+    #[test]
+    fn forget_clamps_edge_clipped_rects_and_keeps_other_hashes() {
+        let layout = SurfaceLayout::compute(&SurfaceDesc {
+            dimension: Dimension::Tex2d,
+            width: 512,
+            height: 512,
+            depth: 1,
+            mips: 4,
+            element_bytes: 8,
+            block_dim: 4,
+            samples: 1,
+            swizzle: Swizzle(5),
+        })
+        .unwrap();
+        let n = (layout.total_size as usize).div_ceil(super::CHUNK_BYTES);
+        let mut hashes: Vec<u32> = (0..n as u32).map(|i| i.wrapping_add(1)).collect();
+        let before = hashes.clone();
+        let m = &layout.mips[0];
+        // Edge-clipped rectangle extending past mip width/height must succeed.
+        assert_eq!(
+            super::forget(
+                &layout,
+                0,
+                [m.width - 1, m.height - 1],
+                [32, 32],
+                &mut hashes
+            ),
+            Some(())
+        );
+        let changed = hashes.iter().zip(&before).filter(|(a, b)| a != b).count();
+        assert!(changed > 0 && changed < hashes.len());
+        // Empty hash slice is a no-op success, never wiping caller state.
+        assert_eq!(super::forget(&layout, 0, [0, 0], [4, 4], &mut []), Some(()));
+        // Completely out-of-bounds rectangle is also a safe no-op.
+        let snap = hashes.clone();
+        assert_eq!(
+            super::forget(&layout, 0, [m.width + 8, m.height + 8], [8, 8], &mut hashes),
+            Some(())
+        );
+        assert_eq!(hashes, snap);
+    }
+
+    #[test]
+    fn batched_copy_buffer_to_parts_matches_individual_copies() {
+        let Ok(runner) = crate::runner::ComputeRunner::new() else {
+            return;
+        };
+        let (w, h) = (64u32, 64u32);
+        let mk_img = || {
+            runner
+                .create_image(&ImageSpec {
+                    format: vk::Format::R8G8B8A8_UNORM,
+                    width: w,
+                    height: h,
+                    shape: ImageShape::D2 { layers: 1 },
+                    mips: 1,
+                    storage: false,
+                    components: vk::ComponentMapping::default(),
+                })
+                .unwrap()
+        };
+        let img_single = mk_img();
+        let img_batch = mk_img();
+        let zero = vec![0u8; (w * h * 4) as usize];
+        runner.upload_image_levels(&img_single, &zero, 1).unwrap();
+        runner.upload_image_levels(&img_batch, &zero, 1).unwrap();
+        let mut src = runner.alloc_bda_buffer(4096).unwrap();
+        unsafe {
+            for (i, v) in src.as_mut_slice::<u32>(1024).iter_mut().enumerate() {
+                *v = 0xFF00_0000u32 | ((i as u32).wrapping_mul(2654435761) & 0x00FF_FFFF);
+            }
+        }
+        let parts = [
+            (
+                super::Part {
+                    level: 0,
+                    at: [0, 0],
+                    size: [16, 16],
+                    offset: 0,
+                },
+                0u64,
+                16u32,
+            ),
+            (
+                super::Part {
+                    level: 0,
+                    at: [32, 16],
+                    size: [16, 16],
+                    offset: 0,
+                },
+                1024u64,
+                16u32,
+            ),
+        ];
+        for (p, off, row) in &parts {
+            runner
+                .copy_buffer_to_part(&img_single, src.buffer, p, *off, *row)
+                .unwrap();
+        }
+        let regions: Vec<vk::BufferImageCopy> = parts
+            .iter()
+            .map(|(p, off, row)| {
+                vk::BufferImageCopy::default()
+                    .buffer_offset(*off)
+                    .buffer_row_length(*row)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .mip_level(p.level)
+                            .layer_count(1),
+                    )
+                    .image_offset(vk::Offset3D {
+                        x: p.at[0] as i32,
+                        y: p.at[1] as i32,
+                        z: 0,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: p.size[0],
+                        height: p.size[1],
+                        depth: 1,
+                    })
+            })
+            .collect();
+        runner
+            .copy_buffer_to_parts(&img_batch, src.buffer, &regions)
+            .unwrap();
+        let a = runner
+            .read_image_levels(&img_single, zero.len(), 1)
+            .unwrap();
+        let b = runner.read_image_levels(&img_batch, zero.len(), 1).unwrap();
+        assert_eq!(a, b);
+        runner.free_bda_buffer(src);
+        runner.destroy_image(img_single);
+        runner.destroy_image(img_batch);
     }
 }
