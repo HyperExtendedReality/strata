@@ -1,0 +1,1039 @@
+# Mistakes of the scripts themselves: new bytes for old in one function each.
+
+[[row]]
+fix = "fix_stunt_jumps"
+script = 0x359b4f78
+code_len = 406401
+function = 0x61165
+function_len = 1751
+blake3 = "8bea3ddb5327f4d4ca6bf651bc141cb22ce8259256c8fced9f85f55ee30afa78"
+edits = [{ at = 0x611f2, from = "93bf1fcdd52c2f99c1b51169e4372500", to = "1a901fcd25b92f99a4d0dd0b1169801e" }]
+
+[[row]]
+fix = "fix_lost_lines"
+script = 0xbafc0738
+code_len = 72489
+function = 0xeefe
+function_len = 2499
+blake3 = "6308fa142f35bec54c507404e5705f3dcb59b63095c4d0e9ab582902588bcb2f"
+edits = [
+    { at = 0xf7f0, from = "668e8564", to = "668e8510" },
+    { at = 0xf7f6, from = "4f898564", to = "4f898510" },
+    { at = 0xf7fa, from = "1d1b855c", to = "1d1b85c8" },
+]
+
+[[row]]
+fix = "fix_lost_lines"
+script = 0x974213cc
+code_len = 669879
+function = 0x40865
+function_len = 2160
+blake3 = "63cd2bc4d5a090a01ebae7b72626896db502f61141a9c24c7b0b9955908b815a"
+edits = [{ at = 0x40c99, from = "fb3c856d", to = "fb3c7100" }]
+
+[[row]]
+fix = "fix_lost_lines"
+script = 0x394f3921
+code_len = 98398
+function = 0x4e18
+function_len = 350
+blake3 = "926f608f64884cb184a7e8b16fd5090672cb67c0ee2928447cb525eb21afdd52"
+edits = [{ at = 0x4e86, from = "7a08dd0b5e40055e", to = "6919db7a086919e0" }]
+
+[[row]]
+fix = "fix_lost_lines"
+script = 0x80b5a349
+code_len = 139013
+function = 0x167c7
+function_len = 903
+blake3 = "76dde763320d3dca25881b0820ec0d1ac23cc2ab7c00d80196ed1559ebc65bcc"
+edits = [
+    { at = 0x168e0, from = "1a90", to = "5714" },
+    { at = 0x169ed, from = "1a90", to = "5714" },
+    { at = 0x16af7, from = "1a90", to = "5714" },
+]
+
+[[row]]
+fix = "fix_lost_lines"
+script = 0x09c642ee
+code_len = 193774
+function = 0x1418c
+function_len = 2836
+blake3 = "c40b642924337b9d5fd90c4ae2cdbba4304b6241101fbef4e86b9e9556d4ff0a"
+edits = [
+    { at = 0x14394, from = "1a90", to = "5714" },
+    { at = 0x148f2, from = "1a90", to = "5714" },
+]
+
+[[row]]
+fix = "fix_lost_lines"
+script = 0x9edaab12
+code_len = 2350285
+function = 0xfc6ed
+function_len = 934
+blake3 = "aac8bd647b58505a848352590dd61d74937246da0bf0e93899d92b251ae985e0"
+edits = [{ at = 0xfc749, from = "1a90", to = "5714" }]
+
+[[row]]
+fix = "fix_lost_lines"
+script = 0x217ef147
+code_len = 18245
+function = 0x2ffe
+function_len = 4330
+blake3 = "b18f01cf2312143be753e771541df99663b0a5b7d03991141ea3ffbb53916965"
+edits = [{ at = 0x38bc, from = "1a90", to = "5714" }]
+
+[[row]]
+fix = "fix_lost_lines"
+script = 0x2ecb03a7
+code_len = 15411
+function = 0x2960
+function_len = 4180
+blake3 = "7a3772f26ee588920acc75659c6b1dca67a84148485d31d99f7cffd1ca742c67"
+edits = [{ at = 0x3070, from = "1a90", to = "5714" }]
+
+[[row]]
+fix = "fix_lost_lines"
+script = 0x83ed64dd
+code_len = 18160
+function = 0x341d
+function_len = 4235
+blake3 = "f84b525381c2285baffd09596547577dd84a65a3aed2936ff66fd60fd51c071d"
+edits = [{ at = 0x3b80, from = "1a90", to = "5714" }]
+
+[[row]]
+fix = "fix_lost_lines"
+script = 0xac68011a
+code_len = 18300
+function = 0x37f3
+function_len = 3977
+blake3 = "f9acf3861dbfff27b32b2a17287e61a5d32270120b856e210031099a2dd47afa"
+edits = [{ at = 0x4011, from = "1a90", to = "5714" }]
+
+[[row]]
+fix = "fix_lost_lines"
+script = 0xf0399f7a
+code_len = 15593
+function = 0x263c
+function_len = 4375
+blake3 = "cca0f4ec9f19d7387fe5167c340fbc53f7598859c82123e9f56861e6dc880a20"
+edits = [{ at = 0x2dcc, from = "1a90", to = "5714" }]
+
+[[row]]
+fix = "fix_lost_lines"
+script = 0xfd270058
+code_len = 10925
+function = 0x1af1
+function_len = 4028
+blake3 = "84a467a1af24a3e512e4f6cb4d80af0247d51e779c9cf6712425b4b77fde8c40"
+edits = [{ at = 0x210a, from = "1a90", to = "5714" }]
+
+[[row]]
+fix = "fix_lost_lines"
+script = 0xe27526d0
+code_len = 194148
+function = 0x75b1
+function_len = 2728
+blake3 = "703013b2240b74243cd863a854b74d092548a5f42f882ddd92fa360376251fde"
+edits = [
+    { at = 0x7885, from = "20a6d2", to = "d732d2" },
+    { at = 0x7954, from = "20a6d2", to = "d732d2" },
+    { at = 0x79ba, from = "20a639", to = "d73239" },
+    { at = 0x7a1f, from = "20a639", to = "d73239" },
+    { at = 0x7ae9, from = "20a66e", to = "d7326e" },
+    { at = 0x7b8e, from = "20a6a4", to = "d732a4" },
+    { at = 0x7c5a, from = "20a6d5", to = "d732d5" },
+    { at = 0x7d00, from = "20a6a4", to = "d732a4" },
+    { at = 0x7dcc, from = "20a6d5", to = "d732d5" },
+    { at = 0x7e72, from = "20a6a4", to = "d732a4" },
+    { at = 0x7f5a, from = "20a6a4", to = "d732a4" },
+    { at = 0x802b, from = "20a6a4", to = "d732a4" },
+]
+
+[[row]]
+fix = "fix_lost_lines"
+script = 0xe27526d0
+code_len = 194148
+function = 0x1ce3f
+function_len = 2974
+blake3 = "f83f4ca45b72d4265946ea95a54955013120b2f3ecf345a0c53a1b99a3658a24"
+edits = [
+    { at = 0x1d387, from = "20a66e", to = "d7326e" },
+    { at = 0x1d3d7, from = "20a66e", to = "d7326e" },
+    { at = 0x1d427, from = "20a639", to = "d73239" },
+    { at = 0x1d7c2, from = "20a639", to = "d73239" },
+]
+
+[[row]]
+fix = "fix_lost_lines"
+script = 0xe27526d0
+code_len = 194148
+function = 0x29240
+function_len = 1602
+blake3 = "f306e7fcc3f8e316ff05e9d701e6bcd3bc4e1a7a92741cd3c637999081abf9d5"
+edits = [
+    { at = 0x29366, from = "20a6a4", to = "d732a4" },
+    { at = 0x293d7, from = "e4372d5e", to = "e437915e" },
+    { at = 0x2942a, from = "e4372d5e", to = "e437915e" },
+    { at = 0x2947d, from = "e4372d5e", to = "e437915e" },
+    { at = 0x294d0, from = "e4372d5e", to = "e437915e" },
+    { at = 0x29523, from = "e4372d5e", to = "e437915e" },
+    { at = 0x29576, from = "e4372d5e", to = "e437915e" },
+    { at = 0x295bd, from = "e4372d5e", to = "e437915e" },
+    { at = 0x29604, from = "e4372d5e", to = "e437915e" },
+    { at = 0x29657, from = "e4372d5e", to = "e437915e" },
+    { at = 0x296aa, from = "e4372d5e", to = "e437915e" },
+    { at = 0x296fd, from = "e4372d5e", to = "e437915e" },
+    { at = 0x29750, from = "e4372d5e", to = "e437915e" },
+    { at = 0x297a3, from = "e4372d5e", to = "e437915e" },
+    { at = 0x297ea, from = "e4372d5e", to = "e437915e" },
+    { at = 0x2982e, from = "e4372d5e", to = "e437915e" },
+    { at = 0x29872, from = "e4372d5e", to = "e437915e" },
+]
+
+[[row]]
+fix = "fix_lost_lines"
+script = 0x541853b2
+code_len = 846322
+function = 0x2861e
+function_len = 5704
+blake3 = "baa5199aed40c28945422721a5e208bfc7e0233c53300a5b2eb41758de9cbf75"
+edits = [
+    { at = 0x28bfb, from = "9498", to = "d11c" },
+    { at = 0x29086, from = "9498", to = "d11c" },
+    { at = 0x29511, from = "9498", to = "d11c" },
+]
+
+[[row]]
+fix = "fix_lost_lines"
+script = 0xa21d5243
+code_len = 502927
+function = 0xfcaa
+function_len = 849
+blake3 = "eadda34f227b0c979e1b731aadc3eba98aa0b56e96a4686fb2a54c319170dcb4"
+edits = [
+    { at = 0xfe6e, from = "9498", to = "0ea1" },
+    { at = 0xfe78, from = "f6c2c43ae885", to = "f6c2908d86e6" },
+    { at = 0xfed4, from = "0ea1", to = "9498" },
+    { at = 0xfede, from = "f6c2908d86e6", to = "f6c2c43ae885" },
+]
+
+[[row]]
+fix = "fix_lost_lines"
+script = 0xcfbacd79
+code_len = 541192
+function = 0x35b8b
+function_len = 823
+blake3 = "fd51713ce2a153c982b16e70bba8df1c96771d12869f7efa2552ab533bf2ce33"
+edits = [{ at = 0x35e6f, from = "7a087d93d9046485dd0bd9e420a6ea7a087d93d9046485dd0bd9e420a6c71fcdd52c2f99c1b57a087d93d904648547fedd0be5d36919aadd0b20a62b", to = "1fcdd52c2f99c1b57a087d93d904648547fedd0be5d320a6f87a088982898982891a9092231acd112c89f6c28594a7b6801eb93e85801eb93e85801e" }]
+
+[[row]]
+fix = "fix_mission_mixups"
+script = 0x9e9018e1
+code_len = 182945
+function = 0xe2f1
+function_len = 1017
+blake3 = "e69e17fe73297325eecd37fff53d15cfb3ca878a89317673f40dc01691dcd5b2"
+edits = [
+    { at = 0xe5bf, from = "fb3c955e", to = "fb3c715e" },
+    { at = 0xe5c3, from = "f6c2af7dfdcf", to = "f6c2805fe1df" },
+]
+
+[[row]]
+fix = "fix_mission_mixups"
+script = 0x9e9018e1
+code_len = 182945
+function = 0x17f45
+function_len = 4369
+blake3 = "16f4c138128fcc7e54d98e7dc4e25689a5c3cb0010b62e1b9386edd04fc3faf4"
+edits = [
+    { at = 0x18259, from = "fb3c955e", to = "fb3c715e" },
+    { at = 0x189d2, from = "fb3c955e", to = "fb3c715e" },
+    { at = 0x18ca0, from = "fb3c955e", to = "fb3c715e" },
+    { at = 0x1825d, from = "f6c2af7dfdcf", to = "f6c2805fe1df" },
+    { at = 0x189d6, from = "f6c2af7dfdcf", to = "f6c2805fe1df" },
+    { at = 0x18ca4, from = "f6c2af7dfdcf", to = "f6c2805fe1df" },
+]
+
+[[row]]
+fix = "fix_mission_mixups"
+script = 0x64bfbb28
+code_len = 14645
+function = 0x21d7
+function_len = 459
+blake3 = "7f48e8b7673f97fa7a9c4e8f2c7a13da0fb4456d9beee223d92610206f443c45"
+edits = [{ at = 0x21da, from = "1fcdd5124699c1b5038b85fb3c3d5e5714922315900194a7b61fcd65124699c1b5038b85fb3cc95e7a45a776b594a7b61fcdd5124699c1b5038b85fb3c3d5e57149223a776d694a7b6", to = "1fcdd5124699c1b5038b85fb3c3d5e8634b93efd9223b93efd6f2f571415901794a7b62c957694a7b67a087a087a087a087a087a087a087a087a087a087a087a087a087a087a087a08" }]
+
+[[row]]
+fix = "fix_mission_mixups"
+script = 0x4a01380e
+code_len = 153144
+function = 0x15784
+function_len = 818
+blake3 = "1f2f4219a0f0e1da4fd0ddadee8edf08d7d8a14592ece63857f791d91a3988a5"
+edits = [{ at = 0x15a3f, from = "f6c2f9312285", to = "f6c2317cb67b" }]
+
+[[row]]
+fix = "fix_mission_mixups"
+script = 0x3401d520
+code_len = 426790
+function = 0x65153
+function_len = 1334
+blake3 = "c9d766272f8ba3228d5decbb533ff13a5931eb6be1fa2adf803332d78ce79059"
+edits = [{ at = 0x6556c, from = "f6c22cc83d44", to = "f6c2302b87c7" }]
+
+[[row]]
+fix = "fix_mission_mixups"
+script = 0x0c5eab74
+code_len = 107161
+function = 0x10d3d
+function_len = 597
+blake3 = "a2d2280d7d4f04cb1966fda2cbe1ebbde46825971cfe7498eac6e53c3ab24bce"
+edits = [{ at = 0x10e99, from = "f6c21b80a332", to = "f6c27c411e2b" }]
+
+[[row]]
+fix = "fix_mission_mixups"
+script = 0x781a4398
+code_len = 359764
+function = 0x1087c
+function_len = 641
+blake3 = "9459dae049ee584e405439fa7d587bce35e4bcb1e4c0662c6db16e22afc8a0d5"
+edits = [{ at = 0x10a7f, from = "f6c2de09c0ee", to = "f6c28cf8143f" }]
+
+[[row]]
+fix = "fix_mission_mixups"
+script = 0xe0fa7f78
+code_len = 210139
+function = 0x1b0be
+function_len = 3039
+blake3 = "5ea2b1c9ae84843fa6e24da43b2e62b0f7fe8a7ff47f29d8f8aa54d937236cfc"
+edits = [
+    { at = 0x1bb8c, from = "f6c25be9693a", to = "f6c20f226c88" },
+    { at = 0x1bc4a, from = "f6c25be9693a", to = "f6c22fc2d515" },
+]
+
+[[row]]
+fix = "fix_mission_mixups"
+script = 0x21e8b892
+code_len = 104946
+function = 0x10ede
+function_len = 1814
+blake3 = "c4ad4c6cd2d438a493d32edd7d8ec90138a184591c6404dcf3399c63f7487e0a"
+edits = [{ at = 0x11578, from = "f6c265a99a66", to = "f6c290aabbf5" }]
+
+[[row]]
+fix = "fix_mission_mixups"
+script = 0xc9bd000b
+code_len = 294610
+function = 0x23dad
+function_len = 668
+blake3 = "69d3b6414ae49267732b8394baf4b8ebab571dddf2c7ab588022c1fb4a8a00c6"
+edits = [{ at = 0x23fce, from = "f6c2bd81ec7e", to = "f6c2f4f02154" }]
+
+[[row]]
+fix = "fix_mission_mixups"
+script = 0xc9bd000b
+code_len = 294610
+function = 0x240ee
+function_len = 536
+blake3 = "48cccb2acd8330530d215a3cd86ca803194b042816049df4947cd801f1d851ba"
+edits = [{ at = 0x24263, from = "f6c2e33dfd22", to = "f6c23909a2b8" }]
+
+[[row]]
+fix = "fix_mission_mixups"
+script = 0x73e0c081
+code_len = 2206759
+function = 0x12e6f9
+function_len = 9693
+blake3 = "65bcab8591553d9aad14bda8e3e2c96ed5caf569f2551ab87e3ace087752ea20"
+edits = [{ at = 0x12fd8a, from = "f6c25b9f3d19", to = "f6c29aa44af9" }]
+
+[[row]]
+fix = "fix_mission_mixups"
+script = 0x73e0c081
+code_len = 2206759
+function = 0x130cd6
+function_len = 8956
+blake3 = "72df57a6622f0e33939bbf0f532889138baac17e9373580ce3c3b4a72aa5c318"
+edits = [{ at = 0x132683, from = "f6c25b9f3d19", to = "f6c29aa44af9" }]
+
+[[row]]
+fix = "fix_mission_mixups"
+script = 0x92f98e3a
+code_len = 22330
+function = 0x15b2
+function_len = 660
+blake3 = "007ddbf87f5ba565de81aad27e23b910b054d74ce869887f01f8bbe33459c7b5"
+edits = [{ at = 0x1822, from = "fb3c515e", to = "fb3ced5e" }]
+
+[[row]]
+fix = "fix_mission_mixups"
+script = 0xefa57afc
+code_len = 88819
+function = 0xd3d2
+function_len = 439
+blake3 = "40682e70680e142635ab3345951d7c21b3fe2060d4933f5c5eaabb4c18072287"
+edits = [{ at = 0xd559, from = "fb3ce15e", to = "fb3c7d5e" }]
+
+[[row]]
+fix = "fix_mission_mixups"
+script = 0x713fd424
+code_len = 89842
+function = 0x12e85
+function_len = 2775
+blake3 = "49718996ec029eb7e5e971678ee1517591a20a7d02b628dcec4aed8d8eb4f763"
+edits = [{ at = 0x13031, from = "fb3cedbb", to = "fb3c79bb" }]
+
+[[row]]
+fix = "fix_mission_mixups"
+script = 0x21734ac6
+code_len = 336368
+function = 0xc616
+function_len = 337
+blake3 = "13fda454bfe41ccd2049fdfd326c1ef5b47e1d634e729aeed9f3bfea501f2598"
+edits = [{ at = 0xc75b, from = "b2c9c15e", to = "b2c9adbb" }]
+
+[[row]]
+fix = "fix_minigame_controls"
+script = 0xc8a2cac4
+code_len = 691246
+function = 0x350e5
+function_len = 1194
+blake3 = "b41db5e53285607a34811e71d34b1738c4c17d62b3bc9943f7647d1cd8b27f30"
+edits = [{ at = 0x352d7, from = "f6c2fe5be41b", to = "f6c22d29336c" }]
+
+[[row]]
+fix = "fix_minigame_controls"
+script = 0xc8a2cac4
+code_len = 691246
+function = 0x52210
+function_len = 625
+blake3 = "cf06fed17126830b496c24c2dbc2085661391fd5fcba5788ee9bcd19cb11baf6"
+edits = [{ at = 0x52249, from = "f6c2fe5be41b", to = "f6c22d29336c" }]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0x91b50d5d
+code_len = 335885
+function = 0xa391
+function_len = 1672
+blake3 = "d4683f6de1ccbc3329a67b19dc15841c39728bfb48c836a8c0c0b543c6a532d1"
+edits = [
+    { at = 0xa444, from = "5714", to = "9498" },
+    { at = 0xa6dd, from = "5714", to = "9498" },
+]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0x3e3771a3
+code_len = 376138
+function = 0x12141
+function_len = 1724
+blake3 = "a5fe5bcaa1efba4d674f6b377e40e78178d5f654a5294bc970d1398595230903"
+edits = [{ at = 0x124fe, from = "9498", to = "d11c" }]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0x5424ac9d
+code_len = 19825
+function = 0x1dc2
+function_len = 404
+blake3 = "2a97ac219e8baf2d5df89a25cadd38366bbc8e4ad46d04c90f36bec31f911504"
+edits = [{ at = 0x1dcb, from = "0ea1", to = "4b25" }]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0x7915dfdf
+code_len = 195132
+function = 0x25323
+function_len = 14904
+blake3 = "efb8c27e23d4e115a6a499ac044fd38e50feb7cfb949723d034cb25bb14d56cb"
+edits = [{ at = 0x2680f, from = "9498", to = "d11c" }]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0x7f9be28b
+code_len = 115760
+function = 0x17dba
+function_len = 751
+blake3 = "177000ba5f96a18df4bd0e382c3ad2606e90d12a83be47cf4a33713befcbf045"
+edits = [{ at = 0x17e26, from = "4b25", to = "88a9" }]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0x8035bc3a
+code_len = 384823
+function = 0x3b8d
+function_len = 11827
+blake3 = "ed24c380b25d844bee218a3c5061823303581b00b02af09ed1769b7a00e0042f"
+edits = [{ at = 0x3be8, from = "88a9", to = "c52d" }]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0x8035bc3a
+code_len = 384823
+function = 0x20b74
+function_len = 3413
+blake3 = "69e6cbe329002ccaa3b87e1af8ee4e1a9e804e9a4853eb9417fb63787849b495"
+edits = [
+    { at = 0x20d37, from = "5714", to = "9498" },
+    { at = 0x20e64, from = "5714", to = "9498" },
+]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0xee3186af
+code_len = 490414
+function = 0xb0eb
+function_len = 664
+blake3 = "3beb1641a1e53e2fb824472e85a15264a6bfabf034cb9d4ef0330d0750b03b39"
+edits = [{ at = 0xb176, from = "9498", to = "d11c" }]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0xee3186af
+code_len = 490414
+function = 0x1bc40
+function_len = 664
+blake3 = "af99be2b5e39b2d8c0327091c66ca4412b98f3b9846b30eb8c7d3878bccccb32"
+edits = [{ at = 0x1bccb, from = "9498", to = "d11c" }]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0xba6a14dc
+code_len = 32861
+function = 0x2898
+function_len = 172
+blake3 = "1d9393dcf3ea84f62b89d6eeec6e0ce300684a1736629e24553450da695b908b"
+edits = [{ at = 0x28c9, from = "5714", to = "9498" }]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0x54e02ca3
+code_len = 248721
+function = 0x17ae4
+function_len = 290
+blake3 = "4ef2409f29aacaf3590f3d100a43b31116144c4518e81aa39ea365abac565e74"
+edits = [{ at = 0x17b1e, from = "5714", to = "9498" }]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0x17ca1d94
+code_len = 3071533
+function = 0x23d73b
+function_len = 1617
+blake3 = "04323cde03263928b484091f2e4a0d9165da01ed950443e4fe66bb9caaf1684a"
+edits = [
+    { at = 0x23d966, from = "25e3", to = "0000" },
+    { at = 0x23d9b6, from = "25e3", to = "0000" },
+]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0x17ca1d94
+code_len = 3071533
+function = 0x25facb
+function_len = 957
+blake3 = "d0929d134a8892ce25db2c5a0833b3624daf2c54dddd8cad2d149d6f1cdcfcf3"
+edits = [
+    { at = 0x25fbc4, from = "25e3", to = "0000" },
+    { at = 0x25fd51, from = "25e3", to = "0000" },
+]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0x0e8e47d1
+code_len = 4507087
+function = 0x41301d
+function_len = 1343
+blake3 = "136fe1b2b62274ae1f754a3751327979dff70fae2e898fa4c7d344f67ad767a9"
+edits = [{ at = 0x4131c3, from = "25e3", to = "0000" }]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0x0b496285
+code_len = 269558
+function = 0x1140c
+function_len = 1390
+blake3 = "00b2c2f579a4f5d3219fc1fc24b6003bbc43b647b61b01c41861bf5736f0144b"
+edits = [{ at = 0x118cd, from = "25e3", to = "0000" }]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0x36e7f7bd
+code_len = 362725
+function = 0x2c5d5
+function_len = 920
+blake3 = "4ce6fd2b3957ab124fc90eac3f532b11263c0adc5f839e268c2f90ec7a5824a4"
+edits = [{ at = 0x2c93b, from = "25e3", to = "0000" }]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0x50d5cf7b
+code_len = 587434
+function = 0x1e82d
+function_len = 581
+blake3 = "cba68426d810bb6a9e475f0fadf2f295549264cffd707d9bdb0b541e11ae1b4b"
+edits = [{ at = 0x1e9e2, from = "25e3", to = "0000" }]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0x530a87aa
+code_len = 586151
+function = 0x801e0
+function_len = 1024
+blake3 = "5d3438d8730673b6029fb9dcc97a15790c5758fa8d97498cdd2116b275e37189"
+edits = [{ at = 0x8058c, from = "25e3", to = "0000" }]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0x5cbda7ae
+code_len = 152835
+function = 0x19761
+function_len = 3526
+blake3 = "ecee669d4710c3e9f185492535a803b88f3fe73670564ef5ab321d205966a6e3"
+edits = [{ at = 0x199aa, from = "25e3", to = "0000" }]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0x66ed5774
+code_len = 414940
+function = 0x3a39
+function_len = 730
+blake3 = "b27e2bc11d74a86616471f5e11bd0364e6b64c2e47155d2de2125c2657fd3923"
+edits = [{ at = 0x3c1c, from = "25e3", to = "0000" }]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0x71bd9cf7
+code_len = 499925
+function = 0x588d
+function_len = 592
+blake3 = "49ae24d709eb73562a5df37448efc90a964ee0f830e7dd8a8d49c36ff426d687"
+edits = [{ at = 0x5928, from = "25e3", to = "0000" }]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0x71bd9cf7
+code_len = 499925
+function = 0x24d09
+function_len = 3079
+blake3 = "397ec122d48a4ad6982175a30e0e04332122fc284629b08052f5806b411ccaa6"
+edits = [{ at = 0x25649, from = "25e3", to = "0000" }]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0x87478ab6
+code_len = 399589
+function = 0x34378
+function_len = 280
+blake3 = "a4670ba8e6216407d3ff2e334229793eca352717a4187f211d4bea725feefdbd"
+edits = [{ at = 0x34404, from = "25e3", to = "0000" }]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0x87478ab6
+code_len = 399589
+function = 0x34518
+function_len = 70
+blake3 = "344ca08dae6fcfc59324a10ed6a79108ee74805ebb04e7913b0b937dc3afe684"
+edits = [{ at = 0x34526, from = "25e3", to = "0000" }]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0x99a94129
+code_len = 780424
+function = 0x6bd6b
+function_len = 1778
+blake3 = "b1ae16a45befd8e97a49281c7437da86650ff415921d3de597b760190e302868"
+edits = [{ at = 0x6c3b4, from = "25e3", to = "0000" }]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0xa38f3719
+code_len = 638284
+function = 0x10082
+function_len = 458
+blake3 = "faaeea2c8477852dfa2de9daff7baea192a31bd9b2cd00e025b5115770727eac"
+edits = [{ at = 0x101f2, from = "25e3", to = "0000" }]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0xb87825f4
+code_len = 381901
+function = 0x19407
+function_len = 640
+blake3 = "7df19e5ba8d08d5659518ec095ae5bf59e2649acc507e1d080bb51d93ae43499"
+edits = [{ at = 0x1964e, from = "25e3", to = "0000" }]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0xb87825f4
+code_len = 381901
+function = 0x1c108
+function_len = 373
+blake3 = "776bb245736ee3f7f10c6d34828115e1adcf19b2be009b05b17d39a64e14200e"
+edits = [{ at = 0x1c23c, from = "25e3", to = "0000" }]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0xb87825f4
+code_len = 381901
+function = 0x1c27d
+function_len = 1309
+blake3 = "01f03fa875a256c11884f71dc13a673ad6aae5262a5695088ac35dff0bb2c762"
+edits = [{ at = 0x1c759, from = "25e3", to = "0000" }]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0xb87825f4
+code_len = 381901
+function = 0x1c79a
+function_len = 1671
+blake3 = "03ea4f2cf4887cdb51bd5f77fdc4c9bb873195488938a1036273d4917fb66d0c"
+edits = [{ at = 0x1cdda, from = "25e3", to = "0000" }]
+
+[[row]]
+fix = "fix_full_picks"
+script = 0xe4553628
+code_len = 73444
+function = 0x6951
+function_len = 551
+blake3 = "6d52cb556a3c79da8368fafc4f5465cf8c307a75176355c6f8968d08bb91ffb5"
+edits = [{ at = 0x6b3d, from = "25e3", to = "0000" }]
+
+[[row]]
+fix = "fix_mission_mixups"
+script = 0x91aeeebb
+code_len = 339119
+function = 0x44a8a
+function_len = 7056
+blake3 = "7f9d852f586cd062b48d189f9e4ac47b35fe23643932f121530b885d25f55ee0"
+edits = [{ at = 0x465b8, from = "f6c285944f13", to = "f6c2859487f6" }]
+
+[[row]]
+fix = "fix_stuck_moments"
+script = 0xcf4876ea
+code_len = 449215
+function = 0x5438c
+function_len = 2888
+blake3 = "ee74f3b72cc5ebd5332c66bba83364fc4022b771cec91f64c468cd2be36c4b5d"
+edits = [{ at = 0x546e9, from = "dd0b", to = "1a90" }]
+
+[[row]]
+fix = "fix_stuck_moments"
+script = 0x0e8e47d1
+code_len = 4507087
+function = 0x3e8bd
+function_len = 242
+blake3 = "86386647681cf52a5bed76baf26ba8a45c8a44f7cdb73720e8120927b051f4e0"
+edits = [{ at = 0x3e901, from = "dd0b", to = "1a90" }]
+
+[[row]]
+fix = "fix_sleep_scene"
+script = 0x08d17348
+code_len = 10298695
+function = 0x4f662b
+function_len = 925
+blake3 = "bf6fb061b43469c22f42cbc90e0f1675a38c612e8841625cf0c4f4ebae1676fe"
+edits = [{ at = 0x4f6754, from = "1a90", to = "5714" }]
+
+[[row]]
+fix = "fix_soft_triggers"
+script = 0x3b13d5cd
+code_len = 163466
+function = 0xd377
+function_len = 294
+blake3 = "37fa297c7b06cca2fdac6134458543135aa9015b33084d6b8adb64ea316a8bb2"
+edits = [
+    { at = 0xd3a6, from = "e3219094a7b6", to = "e3217294a7b6" },
+    { at = 0xd3cd, from = "89821da0874f1a90513b3094a7b693bf5714513b0394a7b669196e5714", to = "2c951694a7b619b7f6c2bbaa196d9b87ad94a7b619b78de62758538de6" },
+]
+
+[[row]]
+fix = "fix_hideout_remark"
+script = 0x719ec040
+code_len = 19095
+function = 0x37d4
+function_len = 4299
+blake3 = "0f980f0d055cb2cf7892baf5b87f8f03a7e92ef23705446025eed519bc6ed901"
+edits = [{ at = 0x3f41, from = "1a90", to = "5714" }]
+
+[[row]]
+fix = "fix_middle_lift"
+script = 0x9e9018e1
+code_len = 182945
+function = 0x17f45
+function_len = 4369
+blake3 = "16f4c138128fcc7e54d98e7dc4e25689a5c3cb0010b62e1b9386edd04fc3faf4"
+edits = [
+    { at = 0x18888, from = "fb3c955e", to = "fb3c715e" },
+    { at = 0x1888c, from = "f6c2af7dfdcf", to = "f6c2805fe1df" },
+]
+
+[[row]]
+fix = "fix_third_mood"
+script = 0x0e8e47d1
+code_len = 4507087
+function = 0x77446
+function_len = 365
+blake3 = "627f7c5ccde08c2fb17e51325d05adb99db8312e52639999b6c31d686382ae27"
+edits = [{ at = 0x77569, from = "5714", to = "9498" }]
+
+[[row]]
+fix = "fix_water_level"
+script = 0x17ca1d94
+code_len = 3071533
+function = 0xcde34
+function_len = 177
+blake3 = "72c8c33b15037352b4b46e274843b90985fce6bf06a2da80f3c47b1bcbdb4fd1"
+edits = [{ at = 0xcde69, from = "5714", to = "9498" }]
+
+[[row]]
+fix = "fix_moved_furniture"
+script = 0xe01162b1
+code_len = 120026
+function = 0x12dc9
+function_len = 4365
+blake3 = "9912f59aa43acb53b01de07847c1043c4faec7ab8ab834b83314eb96bb73450c"
+edits = [
+    { at = 0x13b8d, from = "f6c28f1345be", to = "f6c2939fe622" },
+    { at = 0x13dbd, from = "f6c28f1345be", to = "f6c2939fe622" },
+]
+
+[[row]]
+fix = "fix_tv_call"
+script = 0x08d17348
+code_len = 10298695
+function = 0x988ef6
+function_len = 108
+blake3 = "eee3f6aab39dae7694bbec423502b1392856b8ebe1256a495528c044a44ce23b"
+edits = [{ at = 0x988efe, from = "454c6e94a7b6", to = "513b3094a7b6" }]
+
+[[row]]
+fix = "fix_wanted_limit"
+script = 0x0b496285
+code_len = 269558
+function = 0x1914d
+function_len = 208
+blake3 = "2d75e164719793be8583a836becafda73e78280206cde10d8f93af020eef3ced"
+edits = [{ at = 0x1915e, from = "4b25", to = "0ea1" }]
+
+[[row]]
+fix = "fix_wanted_limit"
+script = 0x0b496285
+code_len = 269558
+function = 0x1bfdc
+function_len = 510
+blake3 = "522f0417006fcdede919b3bf1e7363fc318d05400c995194a3dcdb3962da7ae3"
+edits = [{ at = 0x1bff0, from = "4b25", to = "0ea1" }]
+
+[[row]]
+fix = "fix_wanted_limit"
+script = 0x0b496285
+code_len = 269558
+function = 0x324ac
+function_len = 2353
+blake3 = "0edc45242de7c1b3643da0b2e8e328ec2bb8b3501912ea86df1b145829a6a667"
+edits = [
+    { at = 0x32799, from = "4b25", to = "0ea1" },
+    { at = 0x32ab7, from = "4b25", to = "0ea1" },
+]
+
+[[row]]
+fix = "fix_wanted_limit"
+script = 0x0b496285
+code_len = 269558
+function = 0x32ddd
+function_len = 423
+blake3 = "2e2c79dcbb7ddfe64df4f5f9d37309cae137362d87e9b76b84c71a711556ddf5"
+edits = [{ at = 0x32e67, from = "4b25", to = "0ea1" }]
+
+[[row]]
+fix = "fix_wanted_limit"
+script = 0x0b496285
+code_len = 269558
+function = 0x35969
+function_len = 3365
+blake3 = "2cadf8630a1a930be231167f2fa7ef4181f1c3e4b44fbf41777db35ab300aca5"
+edits = [{ at = 0x35cc8, from = "4b25", to = "0ea1" }]
+
+[[row]]
+fix = "fix_wanted_limit"
+script = 0xedfb7f73
+code_len = 327182
+function = 0x1e23
+function_len = 306
+blake3 = "ceac984d6e62b3713a5dc0ff7d9fd2b853c8004c1ac17bfbe5b00ac14e7396fd"
+edits = [{ at = 0x1e3b, from = "4b25", to = "0ea1" }]
+
+[[row]]
+fix = "fix_wanted_limit"
+script = 0xedfb7f73
+code_len = 327182
+function = 0x35f55
+function_len = 2084
+blake3 = "a4e2e93a7fe512887d7cea114f23d3faebe46c86a4af0cc617c0cfd755c41e0d"
+edits = [{ at = 0x363d7, from = "4b25", to = "0ea1" }]
+
+[[row]]
+fix = "fix_wanted_limit"
+script = 0xedfb7f73
+code_len = 327182
+function = 0x45608
+function_len = 2653
+blake3 = "1d8b345162a3f8b06d6ef5e5f8d3531226527c80530c82b5d10ecd0c647e8bd8"
+edits = [{ at = 0x45a1b, from = "4b25", to = "0ea1" }]
+
+[[row]]
+fix = "fix_wanted_limit"
+script = 0xedfb7f73
+code_len = 327182
+function = 0x4c656
+function_len = 3504
+blake3 = "f5289853b121ec8c695a375d232f133e745aca6ff4fb638466057cc221a150e1"
+edits = [{ at = 0x4ce45, from = "4b25", to = "0ea1" }]
+
+[[row]]
+fix = "fix_wanted_limit"
+script = 0x713fd424
+code_len = 89842
+function = 0xdae4
+function_len = 813
+blake3 = "760eb4ee8c2fee33d3ee84562ee3c80cb7b3a1d122f2c066a570b9309f6078d3"
+edits = [{ at = 0xdb1a, from = "4b25", to = "0ea1" }]
+
+[[row]]
+fix = "fix_wanted_limit"
+script = 0x4fa9b1f3
+code_len = 209666
+function = 0x161a
+function_len = 327
+blake3 = "1f85f0896a87c043d5b9e9ea6c8269e764cd05e98942e280db16dc2b131a74a9"
+edits = [{ at = 0x161d, from = "4b25", to = "0ea1" }]
+
+[[row]]
+fix = "fix_wanted_limit"
+script = 0x4fa9b1f3
+code_len = 209666
+function = 0x318b1
+function_len = 3760
+blake3 = "bb37d180263ce336df9de12ea53723c98810bfc2c8edde87c676ddc73c73a7c9"
+edits = [{ at = 0x31a30, from = "4b25", to = "0ea1" }]
+
+[[row]]
+fix = "fix_wanted_limit"
+script = 0xb5ddd565
+code_len = 348978
+function = 0x3b566
+function_len = 1711
+blake3 = "cbc73fa6ddefdbfb47c2af054b9a87848441ae5d8c6a2eff0e97aac857471eec"
+edits = [{ at = 0x3b981, from = "4b25", to = "0ea1" }]
+
+[[row]]
+fix = "fix_wanted_limit"
+script = 0x99a94129
+code_len = 780424
+function = 0xa4881
+function_len = 3389
+blake3 = "2de1b822bee519f321f11a3944264c0be91c298c4968f4837479ce4a54451078"
+edits = [{ at = 0xa505f, from = "4b25", to = "0ea1" }]
+
+[[row]]
+fix = "fix_wanted_limit"
+script = 0xcf622c02
+code_len = 175527
+function = 0x1e11b
+function_len = 292
+blake3 = "611c28f8a7d141ee154aa1f9152d9d472a67f9d62fefd6ba840583099ce2d49f"
+edits = [{ at = 0x1e136, from = "4b25", to = "0ea1" }]
+
+[[row]]
+fix = "fix_wanted_limit"
+script = 0x974213cc
+code_len = 669879
+function = 0x67e5c
+function_len = 1899
+blake3 = "2c4ae37f1db455c065bdaa36f540f38fb2ad81ecd7c61674521a9b247b9a169c"
+edits = [{ at = 0x67ea8, from = "4b25", to = "0ea1" }]
+
+[[row]]
+fix = "fix_hideout_talks"
+script = 0x719ec040
+code_len = 19095
+function = 0x37d4
+function_len = 4299
+blake3 = "0f980f0d055cb2cf7892baf5b87f8f03a7e92ef23705446025eed519bc6ed901"
+edits = [{ at = 0x3a3e, from = "5714", to = "1a90" }]
+
+[[row]]
+fix = "fix_hideout_talks"
+script = 0x83ed64dd
+code_len = 18160
+function = 0x341d
+function_len = 4235
+blake3 = "f84b525381c2285baffd09596547577dd84a65a3aed2936ff66fd60fd51c071d"
+edits = [{ at = 0x3686, from = "5714", to = "1a90" }]
+
+[[row]]
+fix = "fix_hideout_talks"
+script = 0x217ef147
+code_len = 18245
+function = 0x2ffe
+function_len = 4330
+blake3 = "b18f01cf2312143be753e771541df99663b0a5b7d03991141ea3ffbb53916965"
+edits = [{ at = 0x32c1, from = "5714", to = "1a90" }]
+
+[[row]]
+fix = "fix_hideout_talks"
+script = 0xac68011a
+code_len = 18300
+function = 0x37f3
+function_len = 3977
+blake3 = "f9acf3861dbfff27b32b2a17287e61a5d32270120b856e210031099a2dd47afa"
+edits = [{ at = 0x3a11, from = "5714", to = "1a90" }]
+
+[[row]]
+fix = "fix_hideout_talks"
+script = 0xf0399f7a
+code_len = 15593
+function = 0x263c
+function_len = 4375
+blake3 = "cca0f4ec9f19d7387fe5167c340fbc53f7598859c82123e9f56861e6dc880a20"
+edits = [{ at = 0x27bb, from = "5714", to = "1a90" }]
+
+[[row]]
+fix = "fix_hideout_talks"
+script = 0xfd270058
+code_len = 10925
+function = 0x1af1
+function_len = 4028
+blake3 = "84a467a1af24a3e512e4f6cb4d80af0247d51e779c9cf6712425b4b77fde8c40"
+edits = [{ at = 0x1c20, from = "5714", to = "1a90" }]
+
+[[row]]
+fix = "fix_second_group"
+script = 0x83742d90
+code_len = 360666
+function = 0xfee0
+function_len = 258
+blake3 = "60c744195c7186a90a4fca8097a5af053fa40756f7b2bb6deae55b4df5e51524"
+edits = [{ at = 0xff7e, from = "fb3c915e", to = "fb3c2d5e" }]
+
+[[row]]
+fix = "fix_own_dispute"
+script = 0x33cd097c
+code_len = 555973
+function = 0x27bca
+function_len = 879
+blake3 = "ff36ab6e96d18e2fea96fcd34da2a8c0f93e9deb5ffc1993609fa05c4a6ff8c5"
+edits = [{ at = 0x27f14, from = "754571f1f7b6", to = "7545115ef7b6" }]
+
+[[row]]
+fix = "fix_own_dispute"
+script = 0x33cd097c
+code_len = 555973
+function = 0x283a5
+function_len = 842
+blake3 = "fbeeaad6b41c3a1cb152ffe4f77080baa61a743cfe58449b190da3a48775e9a5"
+edits = [{ at = 0x286ca, from = "754571f1f7b6", to = "7545c1f1f7b6" }]

@@ -1,0 +1,1341 @@
+# Constants of the scripts that count updates, and the slots that follow the frame time.
+
+[[slot]]
+number = 0
+rule = "count"
+constant = 10.0
+
+[[slot]]
+number = 1
+rule = "count"
+constant = 100.0
+
+[[slot]]
+number = 2
+rule = "count"
+constant = 50.0
+
+[[slot]]
+number = 3
+rule = "step"
+constant = 0.001
+
+[[slot]]
+number = 4
+rule = "step"
+constant = 0.002
+
+[[slot]]
+number = 5
+rule = "step"
+constant = 0.0025
+
+[[slot]]
+number = 6
+rule = "step"
+constant = 0.003
+
+[[slot]]
+number = 7
+rule = "step"
+constant = 0.0035
+
+[[slot]]
+number = 8
+rule = "step"
+constant = 0.004
+
+[[slot]]
+number = 9
+rule = "count"
+constant = 40.0
+
+[[slot]]
+number = 10
+rule = "mark"
+constant = 20.0
+
+[[slot]]
+number = 11
+rule = "count"
+constant = 35.0
+
+[[slot]]
+number = 12
+rule = "mark"
+constant = 100.0
+
+[[slot]]
+number = 13
+rule = "mark"
+constant = 200.0
+
+[[slot]]
+number = 14
+rule = "mark"
+constant = 300.0
+
+[[slot]]
+number = 15
+rule = "count"
+constant = 300.0
+
+[[slot]]
+number = 16
+rule = "count"
+constant = 500.0
+
+[[slot]]
+number = 17
+rule = "count"
+constant = 180.0
+
+[[slot]]
+number = 18
+rule = "count"
+constant = 120.0
+
+[[slot]]
+number = 19
+rule = "count"
+constant = 80.0
+
+[[slot]]
+number = 20
+rule = "count"
+constant = 20.0
+
+[[slot]]
+number = 21
+rule = "mark"
+constant = 45.0
+
+[[slot]]
+number = 22
+rule = "mark"
+constant = 15.0
+
+[[slot]]
+number = 23
+rule = "count"
+constant = 15.0
+
+[[slot]]
+number = 24
+rule = "count"
+constant = 21.0
+
+[[slot]]
+number = 25
+rule = "count"
+constant = 30.0
+
+[[slot]]
+number = 26
+rule = "step"
+constant = 0.03
+
+[[slot]]
+number = 27
+rule = "power"
+constant = 0.8
+
+[[slot]]
+number = 28
+rule = "share"
+constant = 0.125
+
+[[slot]]
+number = 29
+rule = "share"
+constant = 0.025
+
+[[slot]]
+number = 30
+rule = "share"
+constant = 0.0125
+
+[[slot]]
+number = 31
+rule = "share"
+constant = 0.0325
+
+[[slot]]
+number = 32
+rule = "share"
+constant = 0.1
+
+[[slot]]
+number = 33
+rule = "step"
+constant = 0.3
+
+[[slot]]
+number = 34
+rule = "step"
+constant = 0.025
+
+[[slot]]
+number = 35
+rule = "share"
+constant = 0.05
+
+[[slot]]
+number = 36
+rule = "share"
+constant = 0.15
+
+[[slot]]
+number = 37
+rule = "share"
+constant = 0.2
+
+[[slot]]
+number = 38
+rule = "share"
+constant = 0.25
+
+[[slot]]
+number = 39
+rule = "step"
+constant = 0.05
+
+[[slot]]
+number = 40
+rule = "power"
+constant = 1.1
+
+[[slot]]
+number = 41
+rule = "share"
+constant = 0.32
+
+[[slot]]
+number = 42
+rule = "share"
+constant = 0.4
+
+[[slot]]
+number = 43
+rule = "step"
+constant = 0.1
+
+[[slot]]
+number = 44
+rule = "step"
+constant = 0.15
+
+[[slot]]
+number = 45
+rule = "step"
+constant = 0.25
+
+[[slot]]
+number = 46
+rule = "step"
+constant = 0.01
+
+[[slot]]
+number = 47
+rule = "share"
+constant = 0.0005
+
+[[slot]]
+number = 48
+rule = "share"
+constant = 0.01
+
+[[slot]]
+number = 49
+rule = "step"
+constant = 0.015
+
+[[slot]]
+number = 50
+rule = "step"
+constant = 0.08
+
+[[slot]]
+number = 51
+rule = "step"
+constant = 0.75
+
+[[slot]]
+number = 52
+rule = "step"
+constant = 5.0
+
+[[slot]]
+number = 53
+rule = "count"
+constant = 200.0
+
+[[slot]]
+number = 54
+rule = "span"
+constant = 6500.0
+
+[[row]]
+fix = "fix_script_time"
+script = 0xcf4876ea
+code_len = 449215
+function = 0x3c51d
+function_len = 1934
+blake3 = "bab68eb0c22a6942ea1b949ede7892dcd9dc862675ed827ced992fccc0f8df8c"
+edits = [
+    { at = 0x3cb32, from = "b93e77", to = "e85e85", slot = 0 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xab0000a4
+code_len = 48617
+function = 0x8d3f
+function_len = 6716
+blake3 = "69421e51eb9d199f8d1d1ce8a6a563b808e6493d6006a81d0ae584d1fa43b2fb"
+edits = [
+    { at = 0x92ec, from = "b93ef1", to = "e85ee0", slot = 1 },
+    { at = 0x9300, from = "b93ef1", to = "e85ee0", slot = 1 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x4dfbab10
+code_len = 30918
+function = 0x2167
+function_len = 1608
+blake3 = "d728fc6f4b29a4e82427efc27e1d8e9cbdbe334bbebd42334981b3334fbfea84"
+edits = [
+    { at = 0x2731, from = "b93e3f", to = "e85e4f", slot = 2 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x974213cc
+code_len = 669879
+function = 0x1e4
+function_len = 1440
+blake3 = "f7c8b4ab456f1591ec8fc22804eb47610ead73e178c840cd7b2afdd877014bc8"
+edits = [
+    { at = 0x3e5, from = "f6c24e8e0854", to = "ef4daa94a7b6", slot = 3 },
+    { at = 0x491, from = "f6c24e8e88f1", to = "ef4d1194a7b6", slot = 4 },
+    { at = 0x53d, from = "f6c2774768f1", to = "ef4d7c94a7b6", slot = 5 },
+    { at = 0x5e9, from = "f6c2fbb373f1", to = "ef4ddb94a7b6", slot = 6 },
+    { at = 0x695, from = "f6c28f747ef1", to = "ef4d4694a7b6", slot = 7 },
+    { at = 0x73e, from = "f6c24e8e08f1", to = "ef4dad94a7b6", slot = 8 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x704bf457
+code_len = 48297
+function = 0xa092
+function_len = 1299
+blake3 = "3caf42ab0f09e48bb77c0c975f9d04dde0f9a36afc61f136283abf46903612e2"
+edits = [
+    { at = 0xa46d, from = "b93ef1", to = "e85e39", slot = 12 },
+    { at = 0xa478, from = "b93e6d", to = "e85ea4", slot = 13 },
+    { at = 0xa483, from = "f6c2d9f1a7b6", to = "ef4d0394a7b6", slot = 14 },
+    { at = 0xa582, from = "f6c2d9f1a7b6", to = "ef4d6e94a7b6", slot = 15 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xc7f64ce1
+code_len = 90460
+function = 0x10a87
+function_len = 4246
+blake3 = "264f700a195761edd13c15ba11374a78a0e716f8f223e1b3d31871a987031d4b"
+edits = [
+    { at = 0x11314, from = "f6c2c1f1a7b6", to = "ef4dd594a7b6", slot = 16 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x17ca1d94
+code_len = 3071533
+function = 0x1b3092
+function_len = 331
+blake3 = "174c7c637a4502384da0d1168a3e3b7ad1a8192ee1e8b7a8287f460ad4e5d027"
+edits = [
+    { at = 0x1b3113, from = "b93e81", to = "e85e30", slot = 17 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x17ca1d94
+code_len = 3071533
+function = 0x25043a
+function_len = 696
+blake3 = "a60883e8a513f1929add0e4eb8e6e418c6c9f22b4891d39ca3867ceb98fe75e6"
+edits = [
+    { at = 0x2504bb, from = "b93e81", to = "e85e30", slot = 17 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xee3186af
+code_len = 490414
+function = 0x20595
+function_len = 750
+blake3 = "178df3e7c36a758c107de7a0dd1652ecb5a6d1bec79d953555dfbbec6b8a38eb"
+edits = [
+    { at = 0x20804, from = "b93e3f", to = "e85e4f", slot = 2 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x238addf2
+code_len = 49113
+function = 0x8ba2
+function_len = 743
+blake3 = "89384782fd0486857a6eb3cf308b5cf5edd3be525bc5c14f0d4b0b46770b39bf"
+edits = [
+    { at = 0x8e55, from = "b93e44", to = "e85ecc", slot = 21 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xae520239
+code_len = 96175
+function = 0x15520
+function_len = 230
+blake3 = "92cc739f8807eec649431553372329064de49c4e98dfd876ceecd91f324acfd3"
+edits = [
+    { at = 0x155c0, from = "b93e6e", to = "e85e2b", slot = 22 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x6c653e50
+code_len = 803698
+function = 0x9e0bb
+function_len = 150
+blake3 = "1cbeb1dd0c14d0b64359561e1f76db75528a2d76c1c3f7acb059d734b2e2bf08"
+edits = [
+    { at = 0x9e0e1, from = "b93e77", to = "e85e85", slot = 0 },
+    { at = 0x9e0f7, from = "b93e77", to = "e85e85", slot = 0 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x359b4f78
+code_len = 406401
+function = 0x4302a
+function_len = 297
+blake3 = "15f1c087ab8554b9245ae5c04a05c1d0fc7b45fe6f9f11f32156b8d46b48ebd3"
+edits = [
+    { at = 0x4310e, from = "b93e6e", to = "e85e96", slot = 23 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x359b4f78
+code_len = 406401
+function = 0x61ab7
+function_len = 2314
+blake3 = "e8e98c25de70cbe6cc1623fc1b8740c737310e3f661708970c3fd98f5371c68d"
+edits = [
+    { at = 0x61f34, from = "b93ecc", to = "e85efd", slot = 24 },
+    { at = 0x61f91, from = "b93e53", to = "e85e58", slot = 25 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x0fd9b621
+code_len = 36207
+function = 0x57a0
+function_len = 815
+blake3 = "8e1fec9ec92d42fbd941bfca1d8dc108682dc95cad9b666a3d60d48fd6e70053"
+edits = [
+    { at = 0x5859, from = "f6c2ee1e0e1a", to = "ef4dc794a7b6", slot = 26 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x0fd9b621
+code_len = 36207
+function = 0x5acf
+function_len = 751
+blake3 = "63d406316f4824b1c59f48c247134ee3e7d863300b4a08e70478411ad8a4c43d"
+edits = [
+    { at = 0x5b88, from = "f6c2ee1e0e1a", to = "ef4dc794a7b6", slot = 26 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xcf4876ea
+code_len = 449215
+function = 0x2b77e
+function_len = 702
+blake3 = "09ed53f526e03f6e8dd7903aaec249088a54f81dda70e983f49467c0cadd24f7"
+edits = [
+    { at = 0x2b936, from = "f6c264e85b6d", to = "ef4d2294a7b6", slot = 27 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x73e0c081
+code_len = 2206759
+function = 0x6fedb
+function_len = 3255
+blake3 = "94f0860fb50bab24b320df533197ace2abd539553b60030672afa37e1c5f4c57"
+edits = [
+    { at = 0x709a8, from = "f6c28594a7c0", to = "ef4d8994a7b6", slot = 28 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x73e0c081
+code_len = 2206759
+function = 0x64ce9
+function_len = 644
+blake3 = "40fb893fcfa342ea32192a5fcb99d5263d659f29014497eef32b353625976717"
+edits = [
+    { at = 0x64f4d, from = "f6c264e8db1a", to = "ef4df494a7b6", slot = 29 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x73e0c081
+code_len = 2206759
+function = 0x64f6d
+function_len = 389
+blake3 = "4a028e4c57fb6a89f16a4cdfcceda2df25c363892527e56942a41918554a29ad"
+edits = [
+    { at = 0x650d2, from = "f6c264e8db1a", to = "ef4df494a7b6", slot = 29 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x7937ee84
+code_len = 809342
+function = 0x2f327
+function_len = 371
+blake3 = "bdbf8121c7399371e2a4e4b10ace3757ade6f7db90b829da0914fba776655082"
+edits = [
+    { at = 0x2f473, from = "f6c264e8db1a", to = "ef4df494a7b6", slot = 29 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x7937ee84
+code_len = 809342
+function = 0x30053
+function_len = 766
+blake3 = "65ca42fec90e5554d5777bf9240738759090a83c3cbc61df4bc0ab7602742a6b"
+edits = [
+    { at = 0x3032a, from = "f6c264e8db1a", to = "ef4df494a7b6", slot = 29 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x7937ee84
+code_len = 809342
+function = 0x30351
+function_len = 393
+blake3 = "502ed77bfc67169ba0019b8a3129a9a4064af9dde357c09b627f70389f43333a"
+edits = [
+    { at = 0x304ba, from = "f6c264e8db1a", to = "ef4df494a7b6", slot = 29 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xe991e78d
+code_len = 444732
+function = 0x1fccd
+function_len = 1080
+blake3 = "eb9bff8bd7e6cf0b62386e13720631c692220a1ebb9d8d63de357bd40ada7310"
+edits = [
+    { at = 0x1fe51, from = "f6c264e8db1a", to = "ef4df494a7b6", slot = 29 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xe991e78d
+code_len = 444732
+function = 0x44061
+function_len = 1497
+blake3 = "347f1bc1fb030fdfd6aff98fe996637dced732eae35ff9ba133e886c4bb5cfb6"
+edits = [
+    { at = 0x44386, from = "f6c264e8db1a", to = "ef4df494a7b6", slot = 29 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xe991e78d
+code_len = 444732
+function = 0x500c2
+function_len = 357
+blake3 = "851e09ea62e3099cb625c84f31094c9f12314eae3a2bd78126dd0cc3388491a7"
+edits = [
+    { at = 0x50207, from = "f6c264e8db1a", to = "ef4df494a7b6", slot = 29 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xe991e78d
+code_len = 444732
+function = 0x50227
+function_len = 386
+blake3 = "5c1ac70b183017c65b226c2c88279e860cdcc0ecafa66cc6eb010c8c0e9c0180"
+edits = [
+    { at = 0x50389, from = "f6c264e8db1a", to = "ef4df494a7b6", slot = 29 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xb4a14a2f
+code_len = 339698
+function = 0x8456
+function_len = 1051
+blake3 = "fd6a0aceb526c5320f93eb36550c8607b999d4314b356a6dccf8229cd4b1650a"
+edits = [
+    { at = 0x8678, from = "f6c28594a7c0", to = "ef4d8994a7b6", slot = 28 },
+    { at = 0x8730, from = "f6c264e85b1a", to = "ef4d5394a7b6", slot = 30 },
+    { at = 0x874a, from = "f6c21d425ea7", to = "ef4dbe94a7b6", slot = 31 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xb4a14a2f
+code_len = 339698
+function = 0xc680
+function_len = 1066
+blake3 = "a829d01ca1e5b6e4d2643f8e7041273eff8455a6b80fb5d5f17e1cf40e144789"
+edits = [
+    { at = 0xca7a, from = "f6c264e8db1a", to = "ef4df494a7b6", slot = 29 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xb4a14a2f
+code_len = 339698
+function = 0x33fda
+function_len = 502
+blake3 = "9dbe45cb33a786432e81f007dfc5b9e3d8e0c7b418e4030a28ae30871e0f37b1"
+edits = [
+    { at = 0x341a9, from = "f6c264e8db1a", to = "ef4df494a7b6", slot = 29 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xfedf9406
+code_len = 231593
+function = 0x38e8
+function_len = 1820
+blake3 = "e7c2f9a7b6cdd4e64f7bedfb05eb3783ebaca4b015c3273daf3fdddd868a5886"
+edits = [
+    { at = 0x3b2e, from = "f6c264e8dba7", to = "ef4d2594a7b6", slot = 32 },
+    { at = 0x3bd1, from = "f6c247c9fac0", to = "ef4d8094a7b6", slot = 33 },
+    { at = 0x3c38, from = "f6c247c9fac0", to = "ef4d8094a7b6", slot = 33 },
+    { at = 0x3ed8, from = "f6c247c9fac0", to = "ef4d8094a7b6", slot = 33 },
+    { at = 0x3f3c, from = "f6c247c9fac0", to = "ef4d8094a7b6", slot = 33 },
+    { at = 0x3f62, from = "f6c2ee1e0e1a", to = "ef4dc794a7b6", slot = 26 },
+    { at = 0x3f88, from = "f6c264e8db1a", to = "ef4def94a7b6", slot = 34 },
+    { at = 0x3fe6, from = "f6c264e8dba7", to = "ef4d2594a7b6", slot = 32 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xfedf9406
+code_len = 231593
+function = 0x2e7e4
+function_len = 4585
+blake3 = "25bf6cee74457253279f7ef4e624895fec569611bbc73b9b8c9d516f14f0188f"
+edits = [
+    { at = 0x2eeb2, from = "f6c264e8dba7", to = "ef4d2594a7b6", slot = 32 },
+    { at = 0x2eecb, from = "f6c264e8db1a", to = "ef4df494a7b6", slot = 29 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xd8fde5e2
+code_len = 390094
+function = 0x18edf
+function_len = 2117
+blake3 = "78108f1f75c08dfd64aa44124534dc87e5d33731dbcd7c5466cdcb4a5e048e70"
+edits = [
+    { at = 0x1965f, from = "f6c264e85ba7", to = "ef4d4a94a7b6", slot = 35 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xd8fde5e2
+code_len = 390094
+function = 0x31041
+function_len = 1392
+blake3 = "f4213e075795d68c526fa53b6a292934f9c82aca05bf33c6b1ae2a11d856c2fc"
+edits = [
+    { at = 0x31417, from = "f6c264e85ba7", to = "ef4d4a94a7b6", slot = 35 },
+    { at = 0x314b1, from = "f6c264e85ba7", to = "ef4d4a94a7b6", slot = 35 },
+    { at = 0x3152b, from = "f6c264e85ba7", to = "ef4d4a94a7b6", slot = 35 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xd8fde5e2
+code_len = 390094
+function = 0x4d5d7
+function_len = 1405
+blake3 = "139f9cd4fa81869537d8e1df8f9ee668ac0819b5f1382884941a91700e7ad338"
+edits = [
+    { at = 0x4daa3, from = "f6c247c97ac0", to = "ef4db194a7b6", slot = 36 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xd5eff4b9
+code_len = 41548
+function = 0x3d08
+function_len = 346
+blake3 = "37d8e05c5cf0f0bfe7dc4f9d223f2f2f890cffe82cafcdf2258bc4ec216c454b"
+edits = [
+    { at = 0x3e49, from = "f6c264e8dba7", to = "ef4d2594a7b6", slot = 32 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xd5eff4b9
+code_len = 41548
+function = 0x3e62
+function_len = 260
+blake3 = "d6973508a9065bfe11e00d7d9af040af0be89a99b9cfec65eac91ebd739cb96a"
+edits = [
+    { at = 0x3f50, from = "f6c264e8dba7", to = "ef4d2594a7b6", slot = 32 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x232799fc
+code_len = 105385
+function = 0x5aa
+function_len = 183
+blake3 = "f6792b0ed3102d511f536b96f80d1af9c222ba4b95aac88fec656638f696c47e"
+edits = [
+    { at = 0x5d6, from = "f6c264e85bc0", to = "ef4d1c94a7b6", slot = 37 },
+    { at = 0x60a, from = "f6c264e85bc0", to = "ef4d1c94a7b6", slot = 37 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x0b496285
+code_len = 269558
+function = 0x33382
+function_len = 4980
+blake3 = "4f13b19979b17ed36a81ee54bc98e54df01a3e729b65d44b277efa5ecd055407"
+edits = [
+    { at = 0x33d6a, from = "f6c2859427c0", to = "ef4d7b94a7b6", slot = 38 },
+    { at = 0x33d80, from = "f6c2859427c0", to = "ef4d7b94a7b6", slot = 38 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x22b017c9
+code_len = 221046
+function = 0x1fabe
+function_len = 2796
+blake3 = "e1b86d8a1c75887babb678f1fa39bc1294123275b62d44e37f51b84afd5ef6d5"
+edits = [
+    { at = 0x2037f, from = "f6c264e85ba7", to = "ef4d4a94a7b6", slot = 35 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xd8ead8ed
+code_len = 122538
+function = 0x9606
+function_len = 654
+blake3 = "937e9271e746ce528a0dd13bb350bd7fff6cf5ee5de12ecd98840103b43dcdcd"
+edits = [
+    { at = 0x96ba, from = "f6c264e89b6d", to = "ef4d4d94a7b6", slot = 40 },
+    { at = 0x974b, from = "f6c264e89b6d", to = "ef4d4d94a7b6", slot = 40 },
+    { at = 0x983e, from = "f6c264e89b6d", to = "ef4d4d94a7b6", slot = 40 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xd8ead8ed
+code_len = 122538
+function = 0xf4a1
+function_len = 261
+blake3 = "4211ba85a3ea5cb958b48781799c9f9707f182d2d21b02e14a7c200cce7ba6fc"
+edits = [
+    { at = 0xf519, from = "f6c264e85ba7", to = "ef4de694a7b6", slot = 39 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x91247c37
+code_len = 424291
+function = 0x73af
+function_len = 441
+blake3 = "4163787fc33d5da000fc9e245515160237cd4769d892efc7e60b331ce1840bde"
+edits = [
+    { at = 0x742d, from = "f6c264e85ba7", to = "ef4de694a7b6", slot = 39 },
+    { at = 0x7433, from = "f6c247c97ac0", to = "ef4dd994a7b6", slot = 44 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xc734c960
+code_len = 808312
+function = 0x3683d
+function_len = 1148
+blake3 = "99cdb6454f2e97ab7aadaf57eb839021f89e9c3d589c0b9a882a0f012772c20c"
+edits = [
+    { at = 0x36a93, from = "f6c264e85ba7", to = "ef4de694a7b6", slot = 39 },
+    { at = 0x36a99, from = "f6c247c97ac0", to = "ef4dd994a7b6", slot = 44 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xc734c960
+code_len = 808312
+function = 0x3931b
+function_len = 507
+blake3 = "e1b0ab2a180c4b128ffcf3075994e9a12385d666609d55aea18dfbd801b284b6"
+edits = [
+    { at = 0x39400, from = "f6c2859427c0", to = "ef4d4494a7b6", slot = 45 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x1ad09e00
+code_len = 484431
+function = 0x5a68
+function_len = 507
+blake3 = "228c02ea54a5d7c4a9a639e6ebe7d3eb31a3fd04029ebb2908047f30f0c873cd"
+edits = [
+    { at = 0x5b4d, from = "f6c27747681a", to = "ef4da394a7b6", slot = 46 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xa65f57a9
+code_len = 246778
+function = 0x299e2
+function_len = 3375
+blake3 = "5066fb503be7e0ce0b686e017b213a251313ed04c7409435c3cd2f5d31ccc3f2"
+edits = [
+    { at = 0x2a1ef, from = "f6c24e8e8854", to = "ef4d0e94a7b6", slot = 47 },
+    { at = 0x2a207, from = "f6c264e8dba7", to = "ef4d2594a7b6", slot = 32 },
+    { at = 0x2a22c, from = "f6c27747681a", to = "ef4d7594a7b6", slot = 48 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x1cce7d2b
+code_len = 103431
+function = 0x8cee
+function_len = 865
+blake3 = "34aee36f1ea7cc3ace3d93054815e77f29e4ce8a3029d39e78d78a0e8c4977f0"
+edits = [
+    { at = 0x8ee8, from = "f6c27747e8a7", to = "ef4d3f94a7b6", slot = 50 },
+    { at = 0x9027, from = "f6c27747681a", to = "ef4da394a7b6", slot = 46 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x21193d88
+code_len = 356153
+function = 0x4bb7d
+function_len = 150
+blake3 = "242317375c8a27aeee16fb95d459b9933b638a13c6ff8ef80bcb245dd27e4dcc"
+edits = [
+    { at = 0x4bba3, from = "b93e77", to = "e85e85", slot = 0 },
+    { at = 0x4bbb9, from = "b93e77", to = "e85e85", slot = 0 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xa21d5243
+code_len = 502927
+function = 0x6441b
+function_len = 150
+blake3 = "7de4d0cd25a6ab776845c979a4676d8fe8745e819e813efdb0c29288ea75ec76"
+edits = [
+    { at = 0x64441, from = "b93e77", to = "e85e85", slot = 0 },
+    { at = 0x64457, from = "b93e77", to = "e85e85", slot = 0 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xc8a2cac4
+code_len = 691246
+function = 0x8bca3
+function_len = 150
+blake3 = "ec279ce73fd1c45d3492d02469d7e18c940a7c1de1b84a3a18da333e2dfdad75"
+edits = [
+    { at = 0x8bcc9, from = "b93e77", to = "e85e85", slot = 0 },
+    { at = 0x8bcdf, from = "b93e77", to = "e85e85", slot = 0 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xca7a0f25
+code_len = 16344
+function = 0xc26
+function_len = 219
+blake3 = "f717a8954bc4031bd72752b3b5797efd2c5da8c249594ce7bc916fdaec0e77fb"
+edits = [
+    { at = 0xc51, from = "f6c27747681a", to = "ef4d7594a7b6", slot = 48 },
+    { at = 0xcb4, from = "f6c27747681a", to = "ef4d7594a7b6", slot = 48 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x774bf99e
+code_len = 109459
+function = 0x2749
+function_len = 323
+blake3 = "3df7be06af97ca6b8d4b829da77a0a4830a661a9e9f803e72fa4a2d17965fd56"
+edits = [
+    { at = 0x277d, from = "f6c27747681a", to = "ef4d7594a7b6", slot = 48 },
+    { at = 0x2800, from = "f6c27747681a", to = "ef4d7594a7b6", slot = 48 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xfb6941c8
+code_len = 254879
+function = 0x10731
+function_len = 286
+blake3 = "d43933c4857a427a155d158c25947df965d144127220bfc3087fc6d98c2fcece"
+edits = [
+    { at = 0x10765, from = "f6c27747681a", to = "ef4d7594a7b6", slot = 48 },
+    { at = 0x107e8, from = "f6c27747681a", to = "ef4d7594a7b6", slot = 48 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x05dfeea1
+code_len = 258253
+function = 0x6f31
+function_len = 286
+blake3 = "b490b30ff3e364fdc3213f27f9e4c2084ab774181fa46c4bc28392b7b55396e7"
+edits = [
+    { at = 0x6f65, from = "f6c27747681a", to = "ef4d7594a7b6", slot = 48 },
+    { at = 0x6fe8, from = "f6c27747681a", to = "ef4d7594a7b6", slot = 48 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x05dfeea1
+code_len = 258253
+function = 0x214cb
+function_len = 6027
+blake3 = "f65aace66ee1df1f4e51dafb532850b6ebc9de225c2b303ad678af003c4a2c56"
+edits = [
+    { at = 0x221a8, from = "f6c27747681a", to = "ef4d7594a7b6", slot = 48 },
+    { at = 0x221cc, from = "f6c27747681a", to = "ef4d7594a7b6", slot = 48 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xfedf9406
+code_len = 231593
+function = 0x341d6
+function_len = 1399
+blake3 = "f980ed019d86c587c9e0655fc023592972846cfbd42e8ce8e5379e0daefa7814"
+edits = [
+    { at = 0x34634, from = "f6c27747681a", to = "ef4d7594a7b6", slot = 48 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xfedf9406
+code_len = 231593
+function = 0x34d67
+function_len = 3865
+blake3 = "7b519100151641b979504e0a38e44c5f361b30c16ec9df6154b4eb169efd5882"
+edits = [
+    { at = 0x356b7, from = "f6c264e8dba7", to = "ef4d2594a7b6", slot = 32 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x73e0c081
+code_len = 2206759
+function = 0x90eff
+function_len = 540
+blake3 = "cae4288c5824783375102ba9b61930c7640f239a4833d622b949728879d2b900"
+edits = [
+    { at = 0x910e0, from = "f6c2859427c0", to = "ef4d7b94a7b6", slot = 38 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x80b5a349
+code_len = 139013
+function = 0x1e148
+function_len = 5175
+blake3 = "cdb19144b9fa85718ccf4312eb3a12e1fb434e8edf95c1776573ed4fc817ad37"
+edits = [
+    { at = 0x1f287, from = "f6c264e85bc0", to = "ef4d1c94a7b6", slot = 37 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x557d0eb1
+code_len = 189832
+function = 0x13619
+function_len = 3723
+blake3 = "f16cfbc5cac120b24cabaaec7d07065e92eab16f1c569af8b599f6d249edfcba"
+edits = [
+    { at = 0x13bd8, from = "f6c2859427c0", to = "ef4d7b94a7b6", slot = 38 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x584fb364
+code_len = 64442
+function = 0x781f
+function_len = 1355
+blake3 = "4f7ae2bd3a37b5939220a749f94866692678d31f445596c26e787a1eedb773fc"
+edits = [
+    { at = 0x7b69, from = "f6c2ee1e8e1a", to = "ef4dd094a7b6", slot = 49 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x0d200fdc
+code_len = 178128
+function = 0x16512
+function_len = 1488
+blake3 = "3cee6aabe7c652d74a27d6e7418406baadd7a1f4debe5ec06031ddda2c17a167"
+edits = [
+    { at = 0x1695e, from = "f6c264e8db1a", to = "ef4def94a7b6", slot = 34 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xb5ddd565
+code_len = 348978
+function = 0x21abf
+function_len = 611
+blake3 = "74011da23d7b2ecb5078d893e5c7f291e6024e2e8c8546d52cacc8b4d8c79f2e"
+edits = [
+    { at = 0x21c74, from = "f6c28594e76d", to = "ef4d9a94a7b6", slot = 51 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x8035bc3a
+code_len = 384823
+function = 0x13df9
+function_len = 438
+blake3 = "0cbd14e283db0eff08fb63460e98e2fc98dbe17b6c3fdf24b778b01958376de5"
+edits = [
+    { at = 0x13eb7, from = "f6c2859487f6", to = "ef4d0194a7b6", slot = 52 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xe991e78d
+code_len = 444732
+function = 0x18472
+function_len = 878
+blake3 = "a3b08a822795d22319c50ffe38389fa7657a159bede458ab9a1dbb1d6f25da00"
+edits = [
+    { at = 0x18711, from = "f6c28534b08f", to = "ef4dcb94a7b6", slot = 54 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xb63fe7d7
+code_len = 163298
+function = 0x1ae48
+function_len = 1038
+blake3 = "6b914e03bfb700bb849fdacd6bc39b3317ad57d98b398ee31624a6b9fab560f2"
+edits = [
+    { at = 0x1b218, from = "4cfe15", to = "bcc915", field = "share" },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0xb63fe7d7
+code_len = 163298
+function = 0x13a94
+function_len = 178
+blake3 = "d53ef3f092749909e8dbb0584330ed551497bc30a571d7f4fe31b8497fba4093"
+edits = [
+    { at = 0x13b0d, from = "4cfe3d", to = "bcc998", field = "step" },
+    { at = 0x13b37, from = "4cfe3d", to = "bcc998", field = "step" },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x1b8bd131
+code_len = 717556
+function = 0x6b511
+function_len = 212
+blake3 = "658c619bbbddf014fcfd6fd9498e02829ea78c879da2848a5d4a8e2dd1f9b56c"
+edits = [
+    { at = 0x6b525, from = "f6c264e85ba7", to = "ef4de694a7b6", slot = 39 },
+    { at = 0x6b533, from = "f6c264e85ba7", to = "ef4de694a7b6", slot = 39 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x9edaab12
+code_len = 2350285
+function = 0x19382b
+function_len = 1025
+blake3 = "477356050555a6a8bb21b693dda44e307cfa718b51f281831509b8776e8d6220"
+edits = [
+    { at = 0x193a8a, from = "f6c264e85ba7", to = "ef4d4a94a7b6", slot = 35 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x9edaab12
+code_len = 2350285
+function = 0x1ef941
+function_len = 834
+blake3 = "33b55402771b7ef0b44ffa9112d3f879f697a7879528def245e2a206ff66fb6f"
+edits = [
+    { at = 0x1efa2e, from = "f6c264e8dba7", to = "ef4d2594a7b6", slot = 32 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x9edaab12
+code_len = 2350285
+function = 0x911aa
+function_len = 799
+blake3 = "6ab29eaf02b2febd575eaaac861b9621a2b7d5f8e0d912c797e9be1de8bfa3be"
+edits = [
+    { at = 0x91439, from = "f6c247c97ac0", to = "ef4db194a7b6", slot = 36 },
+]
+
+[[row]]
+fix = "fix_script_time"
+script = 0x9edaab12
+code_len = 2350285
+function = 0x911aa
+function_len = 799
+blake3 = "6ab29eaf02b2febd575eaaac861b9621a2b7d5f8e0d912c797e9be1de8bfa3be"
+edits = [
+    { at = 0x91227, from = "f6c2859427c0", to = "ef4d7b94a7b6", slot = 38 },
+]
+
+[[row]]
+fix = "fix_unsure_timing"
+script = 0xab0000a4
+code_len = 48617
+function = 0x2e66
+function_len = 167
+blake3 = "e46d67784cb63d27ac85b19034b41c16c3118bbdb102e2b012abf825313199ee"
+edits = [
+    { at = 0x2e9f, from = "b93ef1", to = "e85ee0", slot = 1 },
+    { at = 0x2eb3, from = "b93ef1", to = "e85ee0", slot = 1 },
+]
+
+[[row]]
+fix = "fix_unsure_timing"
+script = 0xab0000a4
+code_len = 48617
+function = 0xafa5
+function_len = 767
+blake3 = "7cd78b5350c045b817db1d302fa186e83a486a6b55a0b8d20aaa77670f436071"
+edits = [
+    { at = 0xb01a, from = "b93ef1", to = "e85ee0", slot = 1 },
+    { at = 0xb031, from = "b93ef1", to = "e85ee0", slot = 1 },
+]
+
+[[row]]
+fix = "fix_unsure_timing"
+script = 0x0e8e47d1
+code_len = 4507087
+function = 0x3e8bd
+function_len = 242
+blake3 = "86386647681cf52a5bed76baf26ba8a45c8a44f7cdb73720e8120927b051f4e0"
+edits = [
+    { at = 0x3e8eb, from = "b93e4d", to = "e85e08", slot = 9 },
+]
+
+[[row]]
+fix = "fix_unsure_timing"
+script = 0x0c55e763
+code_len = 29362
+function = 0x1572
+function_len = 558
+blake3 = "f5cd2a7cdcd39c3dcd896efa95a5ab6c318ae7d7501375c5d4f1ad1ed90663f5"
+edits = [
+    { at = 0x15c0, from = "b93e61", to = "e85e77", slot = 10 },
+    { at = 0x1771, from = "b93e4a", to = "e85ed2", slot = 11 },
+]
+
+[[row]]
+fix = "fix_unsure_timing"
+script = 0x0c55e763
+code_len = 29362
+function = 0x1009
+function_len = 1385
+blake3 = "410140a54fbcf3c7ede495edbb6b5d04efaad67aa307bfb6fcb84bbcf60806d4"
+edits = [
+    { at = 0x11b6, from = "b93e77", to = "e85e85", slot = 0 },
+]
+
+[[row]]
+fix = "fix_unsure_timing"
+script = 0x91b50d5d
+code_len = 335885
+function = 0x38c5a
+function_len = 2842
+blake3 = "32368f0a7c810a7c30726c96ebd32687cb205e0c4bc47e33a9659590764a3515"
+edits = [
+    { at = 0x38da7, from = "b93edd", to = "e85e9f", slot = 18 },
+]
+
+[[row]]
+fix = "fix_unsure_timing"
+script = 0x8e304ce4
+code_len = 73518
+function = 0x108f0
+function_len = 2119
+blake3 = "623c96256e4cc302f42570ebb78284ecf6a65dd19b18c0592298f223ee7b5951"
+edits = [
+    { at = 0x10e99, from = "b93e15", to = "e85efa", slot = 19 },
+]
+
+[[row]]
+fix = "fix_unsure_timing"
+script = 0xa29b7e66
+code_len = 140031
+function = 0x8c1f
+function_len = 565
+blake3 = "da35a8561faf36ca83dc3ef941d09404eb347c26534ae6074bf5b0c4a426becf"
+edits = [
+    { at = 0x8d80, from = "b93e61", to = "e85e61", slot = 20 },
+]
+
+[[row]]
+fix = "fix_unsure_timing"
+script = 0x73e0c081
+code_len = 2206759
+function = 0x64ab3
+function_len = 566
+blake3 = "52b4b13cdef5e4ae565939592a4bf4040591b640bffee2bfcec6e52318db2d66"
+edits = [
+    { at = 0x64cc9, from = "f6c264e8db1a", to = "ef4df494a7b6", slot = 29 },
+]
+
+[[row]]
+fix = "fix_unsure_timing"
+script = 0xa21d5243
+code_len = 502927
+function = 0x332bb
+function_len = 504
+blake3 = "0a71095fc0929e4e6a62b53edc36f5a03f086a186bc7fe084d98e77c6e808d76"
+edits = [
+    { at = 0x332c9, from = "f6c264e85ba7", to = "ef4d4a94a7b6", slot = 35 },
+]
+
+[[row]]
+fix = "fix_unsure_timing"
+script = 0x9edaab12
+code_len = 2350285
+function = 0x90ed0
+function_len = 730
+blake3 = "0f9d5ca34c62fa8dce89975e7b06257c50a67d8aa2e93c6c229789588d20b35c"
+edits = [
+    { at = 0x91115, from = "f6c27747e8c0", to = "ef4da894a7b6", slot = 41 },
+]
+
+[[row]]
+fix = "fix_unsure_timing"
+script = 0x9edaab12
+code_len = 2350285
+function = 0x124d6e
+function_len = 1018
+blake3 = "e115ed13448438c08c70843192ceecf3074cef85150d143ed63b7f7ffd30c1c2"
+edits = [
+    { at = 0x124f02, from = "f6c264e8dbc0", to = "ef4d1794a7b6", slot = 42 },
+]
+
+[[row]]
+fix = "fix_unsure_timing"
+script = 0x2fc90815
+code_len = 569020
+function = 0x2974f
+function_len = 788
+blake3 = "311ce677ed1a7ac1793fc42e1fd45032abae8a9632eee0f95f4df83d5e5e1d1c"
+edits = [
+    { at = 0x2975b, from = "f6c264e8dba7", to = "ef4d7294a7b6", slot = 43 },
+    { at = 0x29785, from = "f6c264e8dba7", to = "ef4d7294a7b6", slot = 43 },
+    { at = 0x297af, from = "f6c264e8dba7", to = "ef4d7294a7b6", slot = 43 },
+]
+
+[[row]]
+fix = "fix_unsure_timing"
+script = 0x9edaab12
+code_len = 2350285
+function = 0x9dae6
+function_len = 367
+blake3 = "2bd05e2aa8af5a8fc5893a45fc64d8487a54ab6d6931e879d121b8712e5e039d"
+edits = [
+    { at = 0x9dc2e, from = "f6c264e85bc0", to = "ef4d1c94a7b6", slot = 37 },
+]
+
+[[row]]
+fix = "fix_unsure_timing"
+script = 0xc3607fd5
+code_len = 651056
+function = 0x3c88a
+function_len = 251
+blake3 = "576deeaaf3d5e2a49594edef79a3886450076d60b89e4dc99b710dd7d097370d"
+edits = [
+    { at = 0x3c95d, from = "f6c264e8dba7", to = "ef4d2594a7b6", slot = 32 },
+]
+
+[[row]]
+fix = "fix_unsure_timing"
+script = 0x08d17348
+code_len = 10298695
+function = 0x1eb13f
+function_len = 332
+blake3 = "570a97748044870850916a985c01596874b49bcb4cb5612c1d89ce76a638a7f4"
+edits = [
+    { at = 0x1eb1a5, from = "f6c247c97ac0", to = "ef4db194a7b6", slot = 36 },
+    { at = 0x1eb1cc, from = "f6c247c97ac0", to = "ef4db194a7b6", slot = 36 },
+    { at = 0x1eb1f3, from = "f6c247c97ac0", to = "ef4db194a7b6", slot = 36 },
+]
+
+[[row]]
+fix = "fix_unsure_timing"
+script = 0x08d17348
+code_len = 10298695
+function = 0x1dd433
+function_len = 118
+blake3 = "3a4863e2335ec145a367c7fded90d17ee1e7d3bfa58c3a204ad50320fbf67ecd"
+edits = [
+    { at = 0x1dd491, from = "b93e6d", to = "e85e6c", slot = 53 },
+]
+
+[[row]]
+fix = "fix_unsure_timing"
+script = 0x9edaab12
+code_len = 2350285
+function = 0x1243a7
+function_len = 244
+blake3 = "65de7f2c284ad7d01828c889f39e852abd005663b87a05affcae95b73b56bf28"
+edits = [
+    { at = 0x1243b4, from = "b78c70087a08fb3c11f119b74a894a89f5e97a087a08fb3c61f1563b0c2ce43761f1b78c6419a0874ff6c247c97a6d9b87d594a7b693bff6c2859427ed4a89326e7a087a08fb3c11f193bf0c2ce43711f1", to = "7a087a08fb3c61f1b78c7a08fb3c11f119b74a894a89003de43761f1b78c6419a0874ff6c247c97a6d9b877794a7b693bf7008326e7a087a08fb3c11f193bf19b74a89f6c2859417134a890c2ce43711f1" },
+]
+
+[[row]]
+fix = "fix_tiring_prompt"
+script = 0xd8ead8ed
+code_len = 122538
+function = 0x9606
+function_len = 654
+blake3 = "937e9271e746ce528a0dd13bb350bd7fff6cf5ee5de12ecd98840103b43dcdcd"
+edits = [
+    { at = 0x9649, from = "e321c5f1a7b6", to = "e32103f1a7b6" },
+    { at = 0x9789, from = "5062", to = "7a08" },
+    { at = 0x978b, from = "7a087a08fb3c", to = "ef4de694a7b6", slot = 39 },
+    { at = 0x9791, from = "01bbf6c22397e2a7", to = "e43751bb50625062" },
+    { at = 0x9862, from = "7a087a08fb3c01bb", to = "2c952ca23c2d5062" },
+]

@@ -6,6 +6,8 @@ license.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 blake3 = "1.8.7"
+serde.workspace = true
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
 thiserror.workspace = true
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",

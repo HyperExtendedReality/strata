@@ -9,7 +9,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-const TITLE_HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+pub(crate) const TITLE_HASH: &str =
+    "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 const FAULT_RVA: usize = 0x3de5cea;
 const DISPATCH_RVA: usize = 0x3de5e47;
 const FAULT_CODE: [u8; 9] = [0x49, 0x8b, 0x3f, 0x48, 0x89, 0xf9, 0xc5, 0xf8, 0x77];
@@ -42,7 +43,7 @@ fn matches_image(base: usize) -> bool {
         && base.checked_add(DISPATCH_RVA).and_then(read) == Some(DISPATCH_CODE)
 }
 
-fn read<const N: usize>(address: usize) -> Option<[u8; N]> {
+pub(crate) fn read<const N: usize>(address: usize) -> Option<[u8; N]> {
     let mut bytes = [0; N];
     let mut copied = 0;
     // SAFETY: the OS checks the source range. The destination is a live N-byte array.
@@ -58,7 +59,7 @@ fn read<const N: usize>(address: usize) -> Option<[u8; N]> {
     (ok != 0 && copied == N).then_some(bytes)
 }
 
-fn word(base: usize, offset: usize) -> Option<usize> {
+pub(crate) fn word(base: usize, offset: usize) -> Option<usize> {
     Some(usize::from_le_bytes(read(base.checked_add(offset)?)?))
 }
 

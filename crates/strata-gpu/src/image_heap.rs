@@ -348,6 +348,11 @@ mod tests {
             runner.destroy_image(i);
         }
         runner.wait_in_flight().unwrap();
+        // Those kept for the next image of their size hold their places.
+        let spares = runner.image_spares.lock().unwrap().drain_all();
+        for i in spares {
+            runner.destroy_image_raw(i);
+        }
         runner.trim_image_heap();
         assert!(runner.heap().blocks.len() <= before);
     }

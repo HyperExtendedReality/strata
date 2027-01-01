@@ -19,3 +19,7 @@ launcher/src-tauri/target/
 /bink-*.spv
 /hang_guard*.txt
 *.orig
+
+# What a measured run writes.
+/bench-probe*/
+__pycache__/

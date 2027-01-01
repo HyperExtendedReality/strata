@@ -383,7 +383,7 @@ mod tests {
 shader "
                 )
                 .count(),
-            61
+            65
         );
         let detile = SLANG_BUILD_MANIFEST
             .split(
@@ -500,11 +500,16 @@ shader ",
         let laid = reflect_push_constant_layout(TRI_GATHER_SPV).expect("tri_gather push constants");
         assert_eq!(laid, (48, vec![0, 8, 16, 24, 32, 36, 40, 44]));
 
-        // tri_select.slang: 4x u64 + float4 + 4x u32 + u64 + 2x u32 = 80B (virtual_geometry.rs)
+        // tri_select.slang: 4x u64 + float4 + 4x u32 + u64 + 2x u32 + u64 + 4x u32 = 104B (virtual_geometry.rs)
         let laid = reflect_push_constant_layout(TRI_SELECT_SPV).expect("tri_select push constants");
         assert_eq!(
             laid,
-            (80, vec![0, 8, 16, 24, 32, 48, 52, 56, 60, 64, 72, 76])
+            (
+                104,
+                vec![
+                    0, 8, 16, 24, 32, 48, 52, 56, 60, 64, 72, 76, 80, 88, 92, 96, 100
+                ]
+            )
         );
 
         // clamp_dispatch_indirect.slang: 3x u64 + 6x u32 + 3x u64 + 4x u32 = 88B (gpu_clamp_indirect, mesh_stream.rs)

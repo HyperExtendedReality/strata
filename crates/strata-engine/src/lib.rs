@@ -7,11 +7,13 @@
 #![cfg(all(windows, target_arch = "x86_64"))]
 #![allow(dead_code, clippy::missing_safety_doc)]
 
+mod anim_opt;
 mod buffer_kinds;
 mod callhook;
 mod detour;
 mod frame_batch_take;
 mod global_tables;
+mod guards;
 mod host;
 mod image;
 mod job_futex;
@@ -22,16 +24,20 @@ mod near;
 mod node_lock;
 mod node_wait;
 mod parachute_guard;
+mod phone_exposure;
 mod poolfix;
 mod poolfull;
 mod recguard;
 mod record_room;
 mod repairguard;
+mod script_fixes;
 mod script_guard;
+mod script_null;
 mod sites;
 mod small;
 mod spin_fixes;
 mod thread_policy;
+mod title_faults;
 mod title_opt;
 mod vehfree;
 mod vehlock;
@@ -83,6 +89,9 @@ pub unsafe fn install(hash: &str, base: usize, size: usize) -> Option<u32> {
     if !off("STRATA_SCRIPT_GUARD") {
         script_guard::enable_script_guard(hash, base);
     }
+    if !off("STRATA_FIX_SCRIPT_NULL") {
+        script_null::arm(hash, base);
+    }
     // The order counts: some compare bytes that later ones replace.
     watchdog_lock::install(hash, base);
     node_lock::install(hash, base);
@@ -115,6 +124,14 @@ pub unsafe fn install(hash: &str, base: usize, size: usize) -> Option<u32> {
     }
     spin_fixes::spin_fixes(hash, base);
     title_opt::install(hash, base, &info);
+    // SAFETY: the caller's promise.
+    unsafe {
+        anim_opt::install(hash, base, size);
+        phone_exposure::install(hash, base, size);
+        title_faults::install(hash, base);
+        guards::install(base, size);
+        script_fixes::install(hash, base);
+    }
     Some(log::WARNED.load(std::sync::atomic::Ordering::Relaxed))
 }
 
@@ -135,7 +152,9 @@ pub unsafe fn recover(record: *const std::ffi::c_void, context: *mut std::ffi::c
     };
     match fault.ExceptionCode {
         EXCEPTION_ACCESS_VIOLATION => {
-            parachute_guard::recover(fault, ctx) || script_guard::recover(fault, ctx)
+            parachute_guard::recover(fault, ctx)
+                || script_guard::recover(fault, ctx)
+                || script_null::recover(fault, ctx)
         }
         EXCEPTION_BREAKPOINT => frame_batch_take::recover(fault, ctx),
         _ => false,
@@ -150,6 +169,37 @@ mod tests {
     };
 
     static LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    /// Moves the image's pointers to where the copy lies, as the loader does.
+    ///
+    /// # Safety
+    /// `base` is the laid out copy of the file `raw`.
+    unsafe fn relocate(base: *mut u8, raw: &[u8]) {
+        let word = |at: usize| u32::from_le_bytes(raw[at..at + 4].try_into().unwrap()) as usize;
+        let header = word(0x3C) + 24;
+        let preferred = u64::from_le_bytes(raw[header + 24..header + 32].try_into().unwrap());
+        let moved = (base as u64).wrapping_sub(preferred);
+        let (table, size) = (word(header + 112 + 5 * 8), word(header + 112 + 5 * 8 + 4));
+        let mut at = 0;
+        // SAFETY: the table and every place it names lie in the image.
+        unsafe {
+            while at < size {
+                let block = base.add(table + at);
+                let (page, len) = (
+                    block.cast::<u32>().read() as usize,
+                    block.add(4).cast::<u32>().read() as usize,
+                );
+                for entry in (8..len).step_by(2) {
+                    let entry = block.add(entry).cast::<u16>().read();
+                    if entry >> 12 == 10 {
+                        let place = base.add(page + usize::from(entry & 0xFFF)).cast::<u64>();
+                        place.write_unaligned(place.read_unaligned().wrapping_add(moved));
+                    }
+                }
+                at += len;
+            }
+        }
+    }
 
     /// Every change against the file it is for, laid out as the loader lays
     /// it out: each must find its bytes.
@@ -180,6 +230,7 @@ mod tests {
                     len,
                 );
             }
+            relocate(base, &raw);
             base as usize
         };
         set_host(Host {

@@ -286,6 +286,98 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_TITLE_WATCHDOG`: `lock-retry`: a lock whose wait does not move backs off.
 - `STRATA_SCRIPT_GUARD`: A script that reads a field of no object gets zero (default on).
 - `STRATA_PARACHUTE_GUARD`: One call of one mission goes on without its object (default on).
+- `STRATA_FIX_RAIN_FOG`: Ground fog no longer jumps for one frame in rain (default on).
+- `STRATA_FIX_SLOW_FRAMES`: Several slow frames in a row do not end the game (cards short of memory) (default on).
+- `STRATA_FIX_EARLY_START`: Work that starts before its memory is set up waits for it, does not end the game (default on).
+- `STRATA_FIX_MENU_IDLE`: A file that is not in the game's tables has no type, does not end the game (seen in the main menu) (default on).
+- `STRATA_FIX_REFLECTION_RESET`: Changing a setting with ray tracing at Ultra frees its reflection buffers once, not twice (default on).
+- `STRATA_FIX_EXPOSURE_WAIT`: The picture's brightness is measured after the last measure is cleared, not while (possible flicker) (default on).
+- `STRATA_FIX_DETAIL_POINTS`: A list of points of an object is cut to what the game has room to read (possible crash after a pause or at high fps) (default on).
+- `STRATA_FIX_BROKEN_HALVES`: When an object breaks in two, a part fixed to a piece that is gone is left behind, does not end the game (default on).
+- `STRATA_FIX_MISSING_PART`: A deadly hit on something the game is just taking away is left out, does not end the game (default on).
+- `STRATA_FIX_RESET_PASS`: Changing the picture's size or quality before the map is set up skips the map's part, does not end the game (default on).
+- `STRATA_FIX_SCRIPT_END`: When you load a save or leave, the scripts' last objects are cleared too (possible end of the game at that moment) (default on).
+- `STRATA_FIX_LATE_UNSUBSCRIBE`: Two threads can no longer clash over a list of listeners that is just being taken down (possible crash, rare) (default on).
+- `STRATA_FIX_SAVE_WAIT`: Saving, photos and screen captures wait three seconds for memory at any frame rate, not 100 frames (a save could fail at high fps) (default on).
+- `STRATA_FIX_PROBE_GRID`: Indirect light set lower after Ultra gets its own coarser probe grid at once; it kept the one of Ultra until a restart (lower fps) (default on).
+- `STRATA_FIX_PROBE_QUEUES`: A person's queue of shape tests ends when it is empty itself, not when all queues are (possible crash in crowds) (default on).
+- `STRATA_FIX_UNDERWATER_GLASS`: Glass drawn after the water shows what is behind it, not black (default on).
+- `STRATA_FIX_HAIR_SUN_SHADOW`: Ray-traced sun shadows fall from hair also when the lamps' ray-traced shadows are off (default on).
+- `STRATA_FIX_SHADOW_EFFECT`: After a change of settings the shadows are drawn with their new effect, not with the one just freed (possible crash) (default on).
+- `STRATA_FIX_EMPTY_REQUEST`: A script's request to a person ends when its event has just gone, does not end the game (default on).
+- `STRATA_FIX_NO_MODEL_KEY`: An object that has no model is passed over when models are loaded, does not end the game (default on).
+- `STRATA_FIX_FULL_REFLECTIONS`: With global illumination at Ultra, reflections are filtered over the whole picture, not a part of it, and those on water get their last pass (dots on metal and wet ground) (default on).
+- `STRATA_FIX_TREE_GAP`: With trees at High or Ultra, the flat stand-ins of far trees start where the full trees end; between the two there was nothing (default on).
+- `STRATA_FIX_RESET_ORDER`: A change of settings that makes the picture's memory again waits until no frame is being prepared (possible crash after a change in the menu) (default on).
+- `STRATA_FIX_ROPE_STEP`: Ropes fall and swing at the same speed at any frame rate; at 60 fps they went twice as fast, at 120 four times (default on).
+- `STRATA_FIX_SHARED_LAMP_MAPS`: With many lamps in view, two of them no longer draw their shadows into the same map (a lamp goes dark, or its shadow is gone or wrong) (default on).
+- `STRATA_FIX_HALF_PLACED`: When a script moves you elsewhere, the clearing of the world passes over what is only half placed in it (possible crash at that moment) (default on).
+- `STRATA_FIX_SLOW_TIMERS`: The game's countdowns in milliseconds last as long at any frame rate; they ran about 4 % slow at 120 fps and 14 % at 144 (default on).
+- `STRATA_FIX_MANY_DOORS`: With more than 256 doors and windows near you, all of them are looked at; the game went over the first 256 again and again (possible freeze) (default on).
+- `STRATA_FIX_VIEW_EDGES`: Objects at the very edge of the screen no longer go missing for a frame while the camera moves; the game put that edge a few pixels too far in, at times forty (default on).
+- `STRATA_FIX_PART_LIST`: An object put in its place while the list of its parts is being made no longer reads a list that is not there yet (possible crash) (default on).
+- `STRATA_FIX_WATER_STEP`: The waves that people, cars and boats make in shallow water run at the same speed at any frame rate; at 60 fps they went up to twice as fast, at 120 up to four times. The foam behind them lasts as long as at 30 fps. The breakers of the sea are not part of it (default on).
+- `STRATA_FIX_DROP_FADE`: The drops that rain leaves on wet cars, streets and people are there as long at any frame rate; at 60 fps they were gone in half the time, at 120 in a quarter Opt-in: it changes nothing at 30 frames a second or less, and needs the matching shader change (default off; `1` turns it on).
+- `STRATA_FIX_PHOTO_FLASH`: A photo of the phone is taken once its white flash has faded, at any frame rate (above some 50 fps it kept a white veil) (default on).
+- `STRATA_FIX_LIGHT_CACHE`: Indirect light set higher than Low without a restart also gets its far levels, and starts without what the memory held before (default on).
+- `STRATA_FIX_FIRST_MOVE`: With ray tracing, the shadow on a thing that has just appeared is smooth at once; it could stay grainy until the thing moved (default on).
+- `STRATA_FIX_STUNT_JUMPS`: Stunt jumps no longer stay off after one mission when you leave its car at the wrong moment (default on).
+- `STRATA_FIX_LOST_LINES`: Spoken lines that never came are heard, and a few no longer repeat without end (default on).
+- `STRATA_FIX_MISSION_MIXUPS`: In missions, orders meant for one person, car or lift no longer go to another (default on).
+- `STRATA_FIX_MINIGAME_CONTROLS`: The twin-stick arcade shooter also aims and fires straight up and down (default on).
+- `STRATA_FIX_FULL_PICKS`: Random picks of a line, a place or a move also give the last one of their list (default on).
+- `STRATA_FIX_STUCK_MOMENTS`: Trains run again after one mission, and a partner you call comes (default on).
+- `STRATA_FIX_SLEEP_SCENE`: Going to sleep shows its other scene, the one with the alarm, half the time Off at first: this may be intended by the game (default off; `1` turns it on).
+- `STRATA_FIX_SOFT_TRIGGERS`: Meditation takes both triggers pressed to nine tenths, not only fully Off at first: this may be intended by the game (default off; `1` turns it on).
+- `STRATA_FIX_HIDEOUT_REMARK`: At one more hideout a general remark is heard half the time Off at first: the usual reminder can then follow right after the remark (default off; `1` turns it on).
+- `STRATA_FIX_MIDDLE_LIFT`: In one mission the middle lift waits when you leave your companion in it, not the lift beside it Off at first: the lift may then stay open for good and stop the mission (default off; `1` turns it on).
+- `STRATA_FIX_THIRD_MOOD`: In story talks a third mood can come also when the two leads are not on good terms Off at first: this looks intended by the game, which keeps it for good terms (default off; `1` turns it on).
+- `STRATA_FIX_WATER_LEVEL`: A water level chosen at random can also be the normal one, not only low or high Off at first: this may be intended by the game (default off; `1` turns it on).
+- `STRATA_FIX_MOVED_FURNITURE`: When the furniture of the safehouse is moved, the old set goes at once, not at the end of that step Off at first: another set, which the map itself may hold, would then stay (default off; `1` turns it on).
+- `STRATA_FIX_TV_CALL`: The television goes on as soon as a phone call ends Off at first: the game already does this when the phone closes (default off; `1` turns it on).
+- `STRATA_FIX_WANTED_LIMIT`: After eight missions the wanted level stops at five stars again, not at six Off at first: this may be intended by the game (default off; `1` turns it on).
+- `STRATA_FIX_HIDEOUT_TALKS`: At six hideouts the talk starts half the time; as shipped it never does Off at first: this may be intended by the game (default off; `1` turns it on).
+- `STRATA_FIX_SECOND_GROUP`: In one encounter the player is set against a second group too, not twice against the first Off at first: this may be intended by the game (default off; `1` turns it on).
+- `STRATA_FIX_OWN_DISPUTE`: In one encounter with cars the second and third person end by their own dispute, not the first one's Off at first: this may be intended by the game (default off; `1` turns it on).
+- `STRATA_FIX_WEATHER`: Weather stuck by a script is let go and the season follows the story. WARNING: saves made while this is on keep the new season; switching it off does not undo that. Keep a copy of your saves first (default off; `1` turns it on).
+- `STRATA_FIX_DRY_RAIN`: Shows falling drops in rainy weather that has none (changes the look) (default on).
+- `STRATA_FIX_SCRIPT_TIME`: Button prompts, waits and reactions in missions take as long at a high frame rate as at 30 fps (default on).
+- `STRATA_FIX_UNSURE_TIMING`: Some more waits and steps of scripts last as long at a high frame rate as at 30 fps Off at first: these places may not run once in every frame, and would then be too slow (default off; `1` turns it on).
+- `STRATA_FIX_TIRING_PROMPT`: In one fight challenge each button prompt starts as easy as the first Off at first: this may be intended by the game (default off; `1` turns it on).
+- `STRATA_FIX_LEG_BOUND`: The steps and crouches of a person whose physics were just taken away do not end the game (default on).
+- `STRATA_FIX_SOFT_BODIES`: Hair and cloth do not collide with a body whose tables are already given back (default on).
+- `STRATA_FIX_PAIR_LOOKUP`: Fast things are not tested against a physics object that was deleted meanwhile (default on).
+- `STRATA_FIX_ENTITY_LOOKUP`: The search for an entity in a full table ends (default on).
+- `STRATA_FIX_SCENE_QUEUE`: Room for 1,048,576 visible things a frame in place of 47,500, past which the title overwrote its own data (default on).
+- `STRATA_FIX_JOB_OVERFLOW`: A full pool of background jobs takes further ones from memory of Strata's (default on).
+- `STRATA_FIX_TASK_DELETE`: Tasks of people are deleted at once by one thread at a time (default on).
+- `STRATA_FIX_WORLD_CLEAR`: The step that clears the world waits for those that still read it (default on).
+- `STRATA_FIX_WHEEL_GROUND`: A wheel whose ground is gone stands on still ground (default on).
+- `STRATA_FIX_JUNCTION`: A vehicle goes on without the junction it drove towards, if that is no longer loaded (default on).
+- `STRATA_FIX_VEHICLE_SEARCH`: The search for a vehicle passes over one whose model is gone (default on).
+- `STRATA_FIX_ENTITY_PARTS`: A part an entity does not have is not read (default on).
+- `STRATA_FIX_INTERIOR_BOUNDS`: An interior that is not filled in yet has no extent (default on).
+- `STRATA_FIX_PAGE_ANIMATION`: A menu page that moved to another screen forgets its last animation (default on).
+- `STRATA_FIX_ENTRY_TYPE`: An entry that is in none of an archive's tables has no size (default on).
+- `STRATA_FIX_VEHICLE_CONTACTS`: What a vehicle's wheels touch is given back once (default on).
+- `STRATA_FIX_SOUND_FLAGS`: Two reads of a sound's flags work on every processor (default on).
+- `STRATA_FIX_JOB_ROOM`: Four times the places for jobs, at most 2,000 (default on).
+- `STRATA_FIX_OBJECT_ROOM`: Twice the places for the world's full objects and half as many again for those known by name (default on).
+- `STRATA_FIX_RELEASE_LISTS`: Room for 262,144 records given back in a frame in place of 40,000 (default on).
+- `STRATA_FIX_STEADY_PLACES`: Places the scripts name now and then are not loaded and given up again in turn (default on).
+- `STRATA_FIX_FADE_IN`: What is loaded in front of the camera fades in and does not pop in (default on).
+- `STRATA_FIX_AIM_RANGE`: Aiming does not have the title draw things much farther away for a moment (default on).
+- `STRATA_FIX_RAY_STEPS`: Things on a shelf do not count as moving in the ray-traced scene (default on).
+- `STRATA_FIX_EVENT_POOL`: The title's 40 events and 16 locks are each given to one user at a time, and a full pool is waited for (default on).
+- `STRATA_FIX_SOUND_OUTPUT`: Where Windows refuses spatial sound, the title is set up in stereo and not silent (default on).
+- `STRATA_FIX_SCRIPT_NULL`: A script's call on a missing object, or a read of a missing list, answers 0 where the script tests the answer (default on).
+- `STRATA_ANIM_LPT_PRIO`: The jobs behind an animation run before others that wait (default on; `0` disables).
+- `STRATA_ANIM_CLIP_DEVIRT`: Whether an animation clip is active is asked with fewer reads (default on; `0` disables).
+- `STRATA_PHONE_EXPOSURE`: Opening or closing the phone does not start the picture's brightness anew (default on; `0` disables).
+- `STRATA_BVH_SPATIAL_SPLITS`: `1`: long triangles of static ray-tracing geometry may lie in several boxes of the tree (default off).
+- `STRATA_BVH_COMPACT_NODES`: `1`: 64-byte tree nodes with half-precision boxes (default off).
+- `STRATA_RT_OMM`: `1`: rays pass see-through triangles by opacity micromaps (default off).
+- `STRATA_VG_HIZ`: With `STRATA_VIRTUAL_GEOMETRY`, small triangles behind what was already drawn are left out (default on; `0` disables).
 - `STRATA_DATA_DIR`: Folder for `stalls.log`, the vehicle pool's report.
 - `STRATA_TITLE_OPT_TEST_IMAGE`, `STRATA_PRIORITY_SCAN_TEST_IMAGE`, `STRATA_RT_COLLECTOR_TEST_IMAGE`: The title's executable, for the tests marked as ignored.
 
