@@ -252,6 +252,11 @@ pub fn note_ray_tracing(on: bool) {
     }
 }
 
+/// What [`note_ray_tracing`] said last.
+pub(crate) fn traces_rays() -> bool {
+    RAY_TRACING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static CACHED_ENV: std::sync::RwLock<Option<CachedCacheEnv>> = std::sync::RwLock::new(None);
 
 #[cfg(test)]

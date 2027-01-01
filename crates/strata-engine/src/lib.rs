@@ -39,6 +39,7 @@ mod spin_fixes;
 mod thread_policy;
 mod title_faults;
 mod title_opt;
+mod update_speed;
 mod vehfree;
 mod vehlock;
 mod view_guard;
@@ -47,6 +48,7 @@ mod watchdog_table;
 mod water_order;
 
 pub use host::{Host, set as set_host};
+pub use update_speed::set_rays;
 
 /// BLAKE3 of the build the addresses are for.
 pub const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
@@ -131,6 +133,7 @@ pub unsafe fn install(hash: &str, base: usize, size: usize) -> Option<u32> {
         title_faults::install(hash, base);
         guards::install(base, size);
         script_fixes::install(hash, base);
+        update_speed::install(hash, base);
     }
     Some(log::WARNED.load(std::sync::atomic::Ordering::Relaxed))
 }
@@ -174,7 +177,7 @@ mod tests {
     ///
     /// # Safety
     /// `base` is the laid out copy of the file `raw`.
-    unsafe fn relocate(base: *mut u8, raw: &[u8]) {
+    pub(crate) unsafe fn relocate(base: *mut u8, raw: &[u8]) {
         let word = |at: usize| u32::from_le_bytes(raw[at..at + 4].try_into().unwrap()) as usize;
         let header = word(0x3C) + 24;
         let preferred = u64::from_le_bytes(raw[header + 24..header + 32].try_into().unwrap());

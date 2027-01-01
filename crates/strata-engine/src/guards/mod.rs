@@ -6,9 +6,12 @@
 
 mod answers;
 mod entity_lookup;
+mod half_gone;
 mod job_overflow;
 mod leg_bound;
+mod loading_draw;
 mod missing;
+mod model_slots;
 mod pair_lookup;
 mod rooms;
 mod scene_queue;
@@ -123,7 +126,7 @@ unsafe fn put(base: usize, guard: &Guard) -> Result<()> {
 /// `base` is the title's image of `size` bytes, the build the places are
 /// for, and none of its code has run.
 pub(crate) unsafe fn install(base: usize, size: usize) {
-    let guards: [(&str, &dyn Fn() -> Option<Guard>); 26] = [
+    let guards: [(&str, &dyn Fn() -> Option<Guard>); 29] = [
         ("STRATA_FIX_LEG_BOUND", &|| Some(leg_bound::guard(base))),
         ("STRATA_FIX_SOFT_BODIES", &|| Some(soft_bodies::guard(base))),
         ("STRATA_FIX_PAIR_LOOKUP", &|| Some(pair_lookup::guard(base))),
@@ -161,6 +164,11 @@ pub(crate) unsafe fn install(base: usize, size: usize) {
         ("STRATA_FIX_AIM_RANGE", &|| Some(streaming::aim_range(base))),
         ("STRATA_FIX_RAY_STEPS", &|| Some(streaming::ray_steps(base))),
         ("STRATA_FIX_EVENT_POOL", &|| Some(small_pools::guard(base))),
+        ("STRATA_FIX_HALF_GONE", &|| Some(half_gone::guard(base))),
+        ("STRATA_FIX_MODEL_SLOTS", &|| Some(model_slots::guard(base))),
+        ("STRATA_FIX_LOADING_DRAW", &|| {
+            Some(loading_draw::guard(base))
+        }),
         ("STRATA_FIX_SOUND_OUTPUT", &|| {
             Some(sound_output::guard(base))
         }),

@@ -9,6 +9,10 @@
 //!
 //! That one call repeats as the others do, [`MOST`] times at the most.
 //!
+//! Answers that were still on their way to a script hold on to objects too, and
+//! nothing takes them out as a session ends. The title's own function that hands
+//! them on runs first: with every script gone it lets go of each.
+//!
 //! GPL-3.0-or-later.
 
 use std::sync::Once;
@@ -21,11 +25,18 @@ use super::{acted, own};
 /// The title's `u8 collect()`.
 pub(super) static COLLECT: AtomicUsize = AtomicUsize::new(0);
 
+/// The title's `void hand_on()`: the answers waiting for a script.
+pub(super) static CALLBACKS: AtomicUsize = AtomicUsize::new(0);
+
 /// Objects that make new ones at their end must not hold the end up for ever.
 pub(super) const MOST: u32 = 64;
 
 /// In place of the title's one collection; it does not look at the answer.
 pub(super) extern "system" fn collect() -> u8 {
+    // SAFETY: the title's function, no argument; its scripts were ended just
+    // before, on this thread.
+    let hand_on: extern "system" fn() = unsafe { std::mem::transmute(own(&CALLBACKS)) };
+    hand_on();
     // SAFETY: the title's function, no argument, where the title calls it.
     let once: extern "system" fn() -> u8 = unsafe { std::mem::transmute(own(&COLLECT)) };
     if until_none(|| once() != 0) > 1 {

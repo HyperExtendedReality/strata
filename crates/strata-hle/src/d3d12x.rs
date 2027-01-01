@@ -1713,6 +1713,16 @@ impl D3D12CommandQueueX {
                 Some(s1)
             });
         let _ = strata_gpu::gpu_times::PROGRAM_NAME.set(crate::cull_first::name_of_spirv);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            // Asked for only: where the title rests it may not send the empty
+            // top-level structure either, and the few passes that trace without
+            // ray tracing would walk what the memory held.
+            let rests = !strata_gpu::raytracing::enabled()
+                && crate::d3d12_rt::bvh_input_skip_enabled()
+                && crate::envx::var("STRATA_FIX_RAY_SCENE").is_ok_and(|v| v.trim() == "1");
+            strata_engine::set_rays(!rests);
+        }
         let ambient_config =
             gpu_runner
                 .as_ref()

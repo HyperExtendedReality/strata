@@ -267,7 +267,10 @@ impl Places {
                 reset_pass::AT,
                 [self.at("reset_pass_target")?, self.at("reset_pass_effect")?]
             ),
-            Fix::ScriptEnd => store(&script_end::COLLECT, self.at("script_collect")?),
+            Fix::ScriptEnd => {
+                store(&script_end::CALLBACKS, self.at("script_callbacks")?);
+                store(&script_end::COLLECT, self.at("script_collect")?);
+            }
             Fix::SaveWait => store(&save_wait::COUNTER, self.save_wait()?),
             Fix::NoModelKey => store(&model_key::KNOWN, self.at("no_model_key")?),
             Fix::PhotoFlash => {

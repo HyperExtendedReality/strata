@@ -299,6 +299,7 @@ pub fn compile_rdna2_with_decoded(
     } else {
         opts
     };
+    let group_bytes = title_fixes::group_bytes(words);
     let words = &*title_fixes::fixed(words);
     let water_rewritten = water_tile::rewrite_water_tile_slots_words(words);
     let sun_rewritten =
@@ -496,6 +497,9 @@ pub fn compile_rdna2_with_decoded(
     module.stage_config.declared_lds_dwords = opts
         .compute_inputs
         .map_or(0, |c| (c.rsrc2 >> 15 & 0x1ff) * 128);
+    if let Some(bytes) = group_bytes {
+        module.stage_config.declared_lds_dwords = bytes / 4;
+    }
     module.stage_config.group_pack_factor = if opts.group_pack_factor > 0 {
         opts.group_pack_factor
     } else {

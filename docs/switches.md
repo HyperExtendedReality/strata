@@ -296,7 +296,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_FIX_BROKEN_HALVES`: When an object breaks in two, a part fixed to a piece that is gone is left behind, does not end the game (default on).
 - `STRATA_FIX_MISSING_PART`: A deadly hit on something the game is just taking away is left out, does not end the game (default on).
 - `STRATA_FIX_RESET_PASS`: Changing the picture's size or quality before the map is set up skips the map's part, does not end the game (default on).
-- `STRATA_FIX_SCRIPT_END`: When you load a save or leave, the scripts' last objects are cleared too (possible end of the game at that moment) (default on).
+- `STRATA_FIX_SCRIPT_END`: When you load a save or leave, the answers scripts still wait for are given out first and their last objects are cleared too (possible end of the game at that moment) (default on).
 - `STRATA_FIX_LATE_UNSUBSCRIBE`: Two threads can no longer clash over a list of listeners that is just being taken down (possible crash, rare) (default on).
 - `STRATA_FIX_SAVE_WAIT`: Saving, photos and screen captures wait three seconds for memory at any frame rate, not 100 frames (a save could fail at high fps) (default on).
 - `STRATA_FIX_PROBE_GRID`: Indirect light set lower after Ultra gets its own coarser probe grid at once; it kept the one of Ultra until a restart (lower fps) (default on).
@@ -371,6 +371,20 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_FIX_EVENT_POOL`: The title's 40 events and 16 locks are each given to one user at a time, and a full pool is waited for (default on).
 - `STRATA_FIX_SOUND_OUTPUT`: Where Windows refuses spatial sound, the title is set up in stereo and not silent (default on).
 - `STRATA_FIX_SCRIPT_NULL`: A script's call on a missing object, or a read of a missing list, answers 0 where the script tests the answer (default on).
+- `STRATA_FIX_HALF_GONE`: Things fixed to an object that broke in two stay where they are when one of the halves is gone (default on).
+- `STRATA_FIX_MODEL_SLOTS`: As the world loads, one thread at a time changes a slot of a model pool (possible crash while loading on processors with many cores) (default on).
+- `STRATA_FIX_LOADING_DRAW`: The loading screen is first drawn when the title has made the pools a draw takes its records from (default on).
+- `STRATA_FIX_RAY_SCENE`: `1`: the scene for the rays is not gone through while nothing traces any, about half a millisecond a frame (default off: not yet tried in the game, and the passes that trace without ray tracing may then find no structure).
+- `STRATA_FAST_GRAPH_FINISH`: The end of a job in a graph of jobs skips a second look at its priority (default on, as all of the loops below; each does the same as the title's).
+- `STRATA_FAST_DIRECTION_WEIGHTS`: The choice of three direction weights goes through its table faster.
+- `STRATA_FAST_HIDING_TRIANGLES`: Triangles that hide things are tested for their front before the call; a filter of the mixer's takes four samples at a time.
+- `STRATA_FAST_VISIBLE_RECORDS`: The flags of visible things are fetched three records ahead.
+- `STRATA_FAST_SCENE_WORKERS`: Two inner steps of the scene's workers.
+- `STRATA_FAST_OBJECT_STREAMING`: Two steps of the jobs that stream objects.
+- `STRATA_FAST_WORLD_RECORDS`: The sort of the world's records, and its bounds.
+- `STRATA_FAST_LAMP_STORES`: Two loops over batches and lamps store plainly on AMD processors from Zen to Zen 4, which are slow to store through a mask.
+- `STRATA_FAST_RESIDENCY_BITS`: The bit that says a thing is needed is read first and locked only when it is clear.
+- `STRATA_FAST_RECORD_HINT`: The records before drawing are fetched one ahead.
 - `STRATA_ANIM_LPT_PRIO`: The jobs behind an animation run before others that wait (default on; `0` disables).
 - `STRATA_ANIM_CLIP_DEVIRT`: Whether an animation clip is active is asked with fewer reads (default on; `0` disables).
 - `STRATA_PHONE_EXPOSURE`: Opening or closing the phone does not start the picture's brightness anew (default on; `0` disables).
@@ -937,7 +951,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_SHADER_DUMP_NAMES`: Comma-separated substrings matching shader container names to dump to `%LOCALAPPDATA%\strata\shader-<hash>.bin`.
 - `STRATA_SLANGC_NO_CACHE`: Bypass the build-time per-shader `slangc` SPIR-V content-hash cache in `OUT_DIR/.slang_cache` (`1`).
 - `STRATA_SUN_TILE_PACK`: Enable exact RDNA2 bytecode patch for `SUN_TILE_PACK` overflow shaders (default on; `0`/`off`/`false` disables).
-- `STRATA_TITLE_FIXES`: Fixes for single title programs, by their code (fog tiles, tiled cascade shadow classes, water transmission, tessellated meshlet records) (default on; `0` disables).
+- `STRATA_TITLE_FIXES`: Fixes for single title programs, by their code (fog tiles, tiled cascade shadow classes, water transmission, tessellated meshlet records, the visibility heap's clean-up that never ended, light probe rays, more than 16 traced lamps a tile, the interface's alpha, the ped's cut-out tint, and with ray tracing reflections at the picture's size) (default on; `0` disables).
 - `STRATA_DENORMALS`: Title threads flush denormal floats to zero as on the console (default); `keep` leaves the host mode.
 - `STRATA_WATCH_WRITES`: Hex address range `<lo>-<hi>` logging copies or fills whose destination overlaps `[lo, hi)` (first 400).
 - `STRATA_PAIR_GROUPS`: `0` runs every 32-thread wave32 group in its own 64-lane wave (half empty), not two to a wave.

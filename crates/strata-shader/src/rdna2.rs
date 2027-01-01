@@ -2796,6 +2796,7 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
             });
         };
 
+        let inst = far_jump(&out, &inst, words.len()).unwrap_or(inst);
         if let Some(t) = branch_target(&inst) {
             max_target = max_target.max(t);
         }
@@ -2821,6 +2822,41 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
     }
 
     Ok(out)
+}
+
+/// The jump further than a branch reaches (32,767 dwords), which the title's
+/// largest programs are full of: `s_getpc_b64 s[n:n+1]`, a literal added to or
+/// taken from s(n), the carry into s(n+1), `s_setpc_b64 s[n:n+1]`. It is a plain
+/// branch. Every other `s_setpc_b64` stays as it is (a fetch program's return).
+fn far_jump(before: &[DecodedInst], inst: &Inst, len_dw: usize) -> Option<Inst> {
+    let Inst::SSetPc { src, link: None } = *inst else {
+        return None;
+    };
+    let [.., pc, low, high] = before else {
+        return None;
+    };
+    let Inst::SGetPc { dst, next_byte } = pc.inst else {
+        return None;
+    };
+    let (own, own_high) = (Operand::Sgpr(src), Operand::Sgpr(src.checked_add(1)?));
+    let (to, carry) = match low.inst {
+        Inst::SAddU32 {
+            dst: d,
+            src0,
+            src1: Operand::Literal(by),
+        } if d == src && src0 == own => (next_byte.wrapping_add(by), SaluOp::AddcU32),
+        Inst::SSubU32 {
+            dst: d,
+            src0,
+            src1: Operand::Literal(by),
+        } if d == src && src0 == own => (next_byte.wrapping_sub(by), SaluOp::SubbU32),
+        _ => return None,
+    };
+    let carried = matches!(high.inst, Inst::Salu { op, dst: d, src0, src1: Operand::InlineInt(0) }
+        if op == carry && d == src + 1 && src0 == own_high);
+    let target_dw = to as usize / 4;
+    (dst == src && carried && to % 4 == 0 && target_dw < len_dw)
+        .then_some(Inst::SBranch { target_dw })
 }
 
 pub fn branch_target(inst: &Inst) -> Option<usize> {
@@ -3541,6 +3577,39 @@ mod tests {
 
     /// The 16-bit float compares are not where their low four bits say:
     /// `0xc8..` are the ordered ones, false on a NaN.
+    #[test]
+    fn a_far_jump_is_a_branch() {
+        let jump = |low: u32, by: u32, high: u32, ret: u32| {
+            let words = [
+                0xbf80_0000, // s_nop
+                0xbf82_0001, // s_branch to the jump
+                0xbf81_0000, // s_endpgm: where the jump goes back to
+                0xbe8c_1f00, // s_getpc_b64 s[12:13]: byte 16
+                low,         // s_add_u32 / s_sub_u32 s12, s12, by
+                by,
+                high, // s_addc_u32 / s_subb_u32 s13, s13, 0
+                ret,  // s_setpc_b64
+                0xbf80_0000,
+                0xbf81_0000, // byte 36
+            ];
+            let all = decode_program(&words).unwrap();
+            let at = all.iter().find(|d| d.pc == 7).unwrap();
+            at.inst.clone()
+        };
+        let back = jump(0x808c_ff0c, 8, 0x828d_800d, 0xbe80_200c);
+        assert!(matches!(back, Inst::SBranch { target_dw: 2 }), "{back:?}");
+        let on = jump(0x800c_ff0c, 20, 0x820d_800d, 0xbe80_200c);
+        assert!(matches!(on, Inst::SBranch { target_dw: 9 }), "{on:?}");
+        // another pair, the wrong carry, out of the program: left as they were
+        for other in [
+            jump(0x800c_ff0c, 20, 0x820d_800d, 0xbe80_2004),
+            jump(0x800c_ff0c, 20, 0x828d_800d, 0xbe80_200c),
+            jump(0x800c_ff0c, 4000, 0x820d_800d, 0xbe80_200c),
+        ] {
+            assert!(matches!(other, Inst::SSetPc { .. }), "{other:?}");
+        }
+    }
+
     #[test]
     fn half_compares_keep_what_they_say_of_a_nan() {
         let op = |code: u32| {
