@@ -3177,16 +3177,18 @@ unsafe extern "win64" fn cl_copy_texture_region(
             return;
         }
     }
-    record(
-        this,
-        ThinCommand::CopyTexture(Box::new(TextureCopy {
-            dst: ds,
-            dst_origin,
-            src: ss,
-            src_origin: origin,
-            extent,
-        })),
-    );
+    let mut copy = TextureCopy {
+        dst: ds,
+        dst_origin,
+        src: ss,
+        src_origin: origin,
+        extent,
+    };
+    crate::hair_tables::early(&mut copy, |bytes, align| {
+        let mut own = cl(this).upload.lock().unwrap_or_else(|e| e.into_inner());
+        own.take(bytes, align)
+    });
+    record(this, ThinCommand::CopyTexture(Box::new(copy)));
 }
 
 unsafe extern "win64" fn cl_copy_resource(this: *mut c_void, dst: *mut c_void, src: *mut c_void) {
@@ -6253,6 +6255,7 @@ fn translate_compute_pso(b: &Backend, key: PipelineKey, cs: &[u8], root: Option<
             Ok(mut e) => {
                 e.user_data_remap = crate::d3d12x::build_user_data_remap(&[cs]);
                 crate::hang_guard::note_spirv(key.0, e.spirv_hash);
+                crate::hair_tables::made(cs, e.spirv_hash);
                 b.pipelines
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())

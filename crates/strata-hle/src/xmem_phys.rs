@@ -1395,6 +1395,39 @@ mod tests {
         assert_eq!(tbl.region_count(), 2);
     }
 
+    /// The title's graphics regions with a tail behind them
+    /// (`STRATA_FIX_CONSTANT_HEAP`): the last region takes the whole rest, so the
+    /// tail is split off before it, and its chunks one by one later.
+    #[test]
+    fn regions_and_the_chunks_of_a_tail_take_their_places() {
+        const SPLIT: u32 = MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER;
+        const TAKE: u32 = MEM_RESERVE | MEM_REPLACE_PLACEHOLDER;
+        let (base, chunk) = (0x4000_0000usize, 64 * XMEM_PAGE_BYTES);
+        let regions = [3, 5, 7, 11, 13].map(|n| n * XMEM_PAGE_BYTES);
+        let size: usize = regions.iter().sum();
+        let mut tbl = PlaceholderTable::new();
+        let flags = MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
+        tbl.reserve_placeholder(base, size + 2 * chunk, flags, PAGE_NOACCESS)
+            .expect("reserve");
+        let mut at = base;
+        for len in &regions[..4] {
+            assert_eq!(tbl.free_placeholder(at, *len, SPLIT), Ok(true));
+            at += len;
+        }
+        assert!(tbl.replace_placeholder(at, regions[4], TAKE).is_err());
+        let tail = at + regions[4];
+        assert_eq!(tbl.free_placeholder(tail, 2 * chunk, SPLIT), Ok(true));
+        at = base;
+        for len in regions {
+            assert_eq!(tbl.replace_placeholder(at, len, TAKE), Ok(at));
+            at += len;
+        }
+        assert_eq!(tbl.free_placeholder(tail, chunk, SPLIT), Ok(true));
+        for at in [tail, tail + chunk] {
+            assert_eq!(tbl.replace_placeholder(at, chunk, TAKE), Ok(at));
+        }
+    }
+
     #[test]
     fn xmem_allocation_hooks_register_and_invoke() {
         unsafe extern "C" fn fake_alloc(size: usize, _attrs: u64) -> *mut c_void {

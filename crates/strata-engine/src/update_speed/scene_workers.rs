@@ -63,7 +63,6 @@ const DECODE_ONCE: [u8; 39] = [
 /// The verified retail image at `base` is idle until installation finishes.
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     if !super::enabled(SWITCH)
-        || false
         || !is_x86_feature_detected!("avx2")
         || !is_x86_feature_detected!("fma")
     {

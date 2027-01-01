@@ -369,7 +369,10 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_FIX_AIM_RANGE`: Aiming does not have the title draw things much farther away for a moment (default on).
 - `STRATA_FIX_RAY_STEPS`: Things on a shelf do not count as moving in the ray-traced scene (default on).
 - `STRATA_FIX_EVENT_POOL`: The title's 40 events and 16 locks are each given to one user at a time, and a full pool is waited for (default on).
-- `STRATA_FIX_SOUND_OUTPUT`: Where Windows refuses spatial sound, the title is set up in stereo and not silent (default on).
+- `STRATA_FIX_SOUND_OUTPUT`: Where Windows refuses spatial sound, the title is set up in stereo and not silent; where the default output cannot be opened at all, the other active outputs are tried. Headphones are told from the output itself (default on).
+- `STRATA_SOUND_HEADPHONES`: `1` or `0`: the title takes the output for headphones or for speakers, whatever Windows says of it (default: what Windows says).
+- `STRATA_FIX_BATCH_LIST`: The list of the batches a frame's visible things come in stays within its 5,500 places; a batch beyond them is not drawn in that frame (default on).
+- `STRATA_FIX_CONSTANT_HEAP`: Things that come in while the 18 MiB heap for shader constants is full get room in an overflow of up to 256 MiB, 4 MiB at a time. Until then it is address space only (default on).
 - `STRATA_FIX_SCRIPT_NULL`: A script's call on a missing object, or a read of a missing list, answers 0 where the script tests the answer (default on).
 - `STRATA_FIX_HALF_GONE`: Things fixed to an object that broke in two stay where they are when one of the halves is gone (default on).
 - `STRATA_FIX_MODEL_SLOTS`: As the world loads, one thread at a time changes a slot of a model pool (possible crash while loading on processors with many cores) (default on).
@@ -951,7 +954,8 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_SHADER_DUMP_NAMES`: Comma-separated substrings matching shader container names to dump to `%LOCALAPPDATA%\strata\shader-<hash>.bin`.
 - `STRATA_SLANGC_NO_CACHE`: Bypass the build-time per-shader `slangc` SPIR-V content-hash cache in `OUT_DIR/.slang_cache` (`1`).
 - `STRATA_SUN_TILE_PACK`: Enable exact RDNA2 bytecode patch for `SUN_TILE_PACK` overflow shaders (default on; `0`/`off`/`false` disables).
-- `STRATA_TITLE_FIXES`: Fixes for single title programs, by their code (fog tiles, tiled cascade shadow classes, water transmission, tessellated meshlet records, the visibility heap's clean-up that never ended, light probe rays, more than 16 traced lamps a tile, the interface's alpha, the ped's cut-out tint, and with ray tracing reflections at the picture's size) (default on; `0` disables).
+- `STRATA_HAIR_TABLES`: The hair's three small tables of colours and widths are copied from what they hold when the copy is recorded, so a later frame's rows cannot get in (default on; `0` disables).
+- `STRATA_TITLE_FIXES`: Fixes for single title programs, by their code (fog tiles, tiled cascade shadow classes, water transmission, tessellated meshlet records, the visibility heap's clean-up that never ended, light probe rays, more than 16 traced lamps a tile, the interface's alpha, the ped's cut-out tint, lamps near the picture's lower edge, fades that step where nothing changes, and with ray tracing reflections at the picture's size) (default on; `0` disables).
 - `STRATA_DENORMALS`: Title threads flush denormal floats to zero as on the console (default); `keep` leaves the host mode.
 - `STRATA_WATCH_WRITES`: Hex address range `<lo>-<hi>` logging copies or fills whose destination overlaps `[lo, hi)` (first 400).
 - `STRATA_PAIR_GROUPS`: `0` runs every 32-thread wave32 group in its own 64-lane wave (half empty), not two to a wave.

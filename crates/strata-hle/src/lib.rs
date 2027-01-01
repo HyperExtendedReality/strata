@@ -54,6 +54,7 @@ pub mod gdk_save;
 pub mod gdk_services;
 pub mod gdk_table;
 pub mod glass_ssr;
+mod hair_tables;
 pub mod hang_guard;
 pub mod hid_pad;
 pub mod hooks;

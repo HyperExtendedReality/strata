@@ -5,6 +5,8 @@
 //! GPL-3.0-or-later.
 
 mod answers;
+mod batch_list;
+mod constant_heap;
 mod entity_lookup;
 mod half_gone;
 mod job_overflow;
@@ -17,6 +19,7 @@ mod rooms;
 mod scene_queue;
 mod small_pools;
 mod soft_bodies;
+mod sound_devices;
 mod sound_output;
 mod steady_places;
 mod streaming;
@@ -126,7 +129,7 @@ unsafe fn put(base: usize, guard: &Guard) -> Result<()> {
 /// `base` is the title's image of `size` bytes, the build the places are
 /// for, and none of its code has run.
 pub(crate) unsafe fn install(base: usize, size: usize) {
-    let guards: [(&str, &dyn Fn() -> Option<Guard>); 29] = [
+    let guards: [(&str, &dyn Fn() -> Option<Guard>); 31] = [
         ("STRATA_FIX_LEG_BOUND", &|| Some(leg_bound::guard(base))),
         ("STRATA_FIX_SOFT_BODIES", &|| Some(soft_bodies::guard(base))),
         ("STRATA_FIX_PAIR_LOOKUP", &|| Some(pair_lookup::guard(base))),
@@ -171,6 +174,10 @@ pub(crate) unsafe fn install(base: usize, size: usize) {
         }),
         ("STRATA_FIX_SOUND_OUTPUT", &|| {
             Some(sound_output::guard(base))
+        }),
+        ("STRATA_FIX_BATCH_LIST", &|| Some(batch_list::guard(base))),
+        ("STRATA_FIX_CONSTANT_HEAP", &|| {
+            Some(constant_heap::guard(base))
         }),
     ];
     let mut placed = 0;

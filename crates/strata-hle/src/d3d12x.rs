@@ -9786,6 +9786,13 @@ impl D3D12CommandQueueX {
         if !direct_groups_ok(groups, Some(("spirv words", entry.spirv.len()))) {
             return false;
         }
+        crate::hair_tables::used(entry.spirv_hash, sgprs, |at| {
+            let mem = TitleMemory {
+                uma: self.uma.as_deref(),
+                runner: Some(runner),
+            };
+            mem.dwords(at, 2)
+        });
         let push = sgprs_to_bytes(sgprs);
         entry.note_stores(
             sgprs,
@@ -10408,6 +10415,7 @@ impl D3D12CommandQueueX {
             uma: self.uma.as_deref(),
             runner: Some(runner),
         };
+        crate::hair_tables::used(entry.spirv_hash, sgprs, |at| mem.dwords(at, 2));
         entry.note_stores(sgprs, &mem);
         if entry.images.is_empty() {
             if self.defer_image_write_back

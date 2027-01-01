@@ -28,7 +28,8 @@
 //!   one picture over another: here it is laid over by one minus that alpha;
 //! - the ped's cut-out tint waits for earlier waves over the same pixels by a
 //!   number no host has: nothing to wait for;
-//! - reflections at the picture's size ([`FULL_REFLECTIONS`]).
+//! - reflections at the picture's size ([`FULL_REFLECTIONS`]);
+//! - programs that need more room than they have (`title_inserts`).
 
 use std::borrow::Cow;
 
@@ -317,6 +318,11 @@ pub fn fixed(words: &[u32]) -> Cow<'_, [u32]> {
         return Cow::Owned(out);
     }
     let Some(fix) = fix_of(words).filter(|_| enabled()) else {
+        if enabled()
+            && let Some(longer) = crate::title_inserts::fixed(words)
+        {
+            return Cow::Owned(longer);
+        }
         return Cow::Borrowed(words);
     };
     let mut out = words.to_vec();
@@ -393,6 +399,7 @@ pub fn cache_salt(words: &[u32]) -> u64 {
     let words_fix = match fix_of(words) {
         Some(_) if enabled() => 0x7f1e_f1c5_0000_0001,
         None if enabled() && ordered_wait(words).is_some() => 0x7f1e_f1c5_0000_0002,
+        None if enabled() && crate::title_inserts::listed(words) => 0x7f1e_f1c5_0000_0003,
         _ => 0,
     };
     match cube_array_sample(words) {

@@ -60,6 +60,7 @@ pub mod tessellation;
 #[doc(hidden)]
 pub mod test_kernels;
 pub mod title_fixes;
+mod title_inserts;
 pub(crate) mod trips;
 pub mod vendor_fixes;
 pub mod water_tile;
