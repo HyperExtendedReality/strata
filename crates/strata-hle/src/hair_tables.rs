@@ -25,6 +25,9 @@ const TABLES: usize = 3;
 const MOST_BYTES: u64 = 256 << 10;
 /// The user SGPR with the descriptor table of root parameter 0.
 const TABLE_SGPR: usize = 4;
+/// The high half of every table's address: these programs clear the register
+/// behind [`TABLE_SGPR`] before they load, and their loads then take this one.
+const HIGH_SGPR: usize = 31;
 
 /// A program that reads tables: the first 8 bytes of its container's BLAKE3, and
 /// each table with its texture's place in the descriptor table, in bytes.
@@ -95,6 +98,10 @@ impl Tables {
     }
 }
 
+fn table_of(sgprs: &[u32; 32]) -> u64 {
+    u64::from(sgprs[TABLE_SGPR]) | u64::from(sgprs[HIGH_SGPR]) << 32
+}
+
 fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var("STRATA_HAIR_TABLES").is_ok_and(|v| v.trim() == "0"))
@@ -112,7 +119,7 @@ pub(crate) fn made(container: &[u8], spirv: u64) {
 /// title's memory.
 #[inline]
 pub(crate) fn used(spirv: u64, sgprs: &[u32; 32], read: impl Fn(u64) -> Option<Vec<u32>>) {
-    TABLES_NOW.used(spirv, u64::from(sgprs[TABLE_SGPR]), read);
+    TABLES_NOW.used(spirv, table_of(sgprs), read);
 }
 
 /// Before `copy` is recorded: one that fills a table gets a source of its own, in
@@ -183,6 +190,14 @@ mod tests {
         let mut part = copy(0x12_3400, 0x1000, 128);
         part.src_origin = [1, 0, 0];
         assert_eq!(t.source(&part), None);
+    }
+
+    /// Run G348: with the low half alone no table was ever found.
+    #[test]
+    fn a_descriptor_table_may_lie_above_4_gib() {
+        let mut sgprs = [7; 32];
+        (sgprs[TABLE_SGPR], sgprs[HIGH_SGPR]) = (0x6118_0000, 0x10);
+        assert_eq!(table_of(&sgprs), 0x10_6118_0000);
     }
 
     #[test]
