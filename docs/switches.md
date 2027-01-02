@@ -376,6 +376,7 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_FIX_AIM_RANGE`: Aiming does not have the title draw things much farther away for a moment (default on).
 - `STRATA_FIX_RAY_STEPS`: Things on a shelf do not count as moving in the ray-traced scene (default on).
 - `STRATA_FIX_EVENT_POOL`: The title's 40 events and 16 locks are each given to one user at a time, and a full pool is waited for (default on).
+- `STRATA_FIX_FILE_STREAMS`: Each open file of the title gets a stream of its own instead of one of 16, past which a file counted as missing (default on).
 - `STRATA_FIX_SOUND_OUTPUT`: Where Windows refuses spatial sound, the title is set up in stereo and not silent; where the default output cannot be opened at all, the other active outputs are tried. Headphones are told from the output itself (default on).
 - `STRATA_SOUND_HEADPHONES`: `1` or `0`: the title takes the output for headphones or for speakers, whatever Windows says of it (default: what Windows says).
 - `STRATA_FIX_BATCH_LIST`: The list of the batches a frame's visible things come in stays within its 5,500 places; a batch beyond them is not drawn in that frame (default on).

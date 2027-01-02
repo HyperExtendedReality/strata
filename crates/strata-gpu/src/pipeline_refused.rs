@@ -901,7 +901,9 @@ pub mod driver_crash {
     /// A compute compile still running after this long is taken for a hung
     /// driver compiler (run 101: amdvlk sat on `0x79824a49c6ea0ffe` for over
     /// three minutes, twice at once, while the title waited on its work).
-    pub const HUNG_COMPILE: std::time::Duration = std::time::Duration::from_secs(90);
+    /// Compiles that did end have taken 161 s with every core busy (run G235), and
+    /// a run that ends first leaves them refused for good (run G349, after 98 s).
+    pub const HUNG_COMPILE: std::time::Duration = std::time::Duration::from_secs(240);
 
     /// Starts (once) a thread that records every compute compile in flight
     /// for longer than [`HUNG_COMPILE`] in the list: the thread stuck in the

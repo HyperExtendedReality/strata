@@ -1160,6 +1160,7 @@ fn decode_atomic_op(op: u32) -> Result<AtomicOp, DecodeError> {
 
 pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
     let mut out = Vec::new();
+    let mut far_jumps = Vec::new();
     let mut pc = 0usize;
     let mut max_target = 0usize;
 
@@ -2796,7 +2797,11 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
             });
         };
 
-        let inst = far_jump(&out, &inst, words.len()).unwrap_or(inst);
+        let far = far_jump(&out, &inst, words.len());
+        if far.is_some() {
+            far_jumps.push(out.len());
+        }
+        let inst = far.unwrap_or(inst);
         if let Some(t) = branch_target(&inst) {
             max_target = max_target.max(t);
         }
@@ -2821,7 +2826,29 @@ pub fn decode_program(words: &[u32]) -> Result<Vec<DecodedInst>, DecodeError> {
         }
     }
 
+    for i in far_jumps {
+        if let Inst::SBranch { target_dw } = out[i].inst
+            && let Some(behind) = far_landing(&out, target_dw)
+        {
+            out[i].inst = Inst::SBranch { target_dw: behind };
+        }
+    }
     Ok(out)
+}
+
+/// Where a far jump back to `to` goes. The title's compiler placed the last one of
+/// four programs (the traced sun shadows) a word or two short: not behind the
+/// `s_cbranch_execz` and `s_branch` that led to the code it comes from, as every
+/// other, but on one of the two, which lead there again without end.
+fn far_landing(program: &[DecodedInst], to: usize) -> Option<usize> {
+    let at = program.binary_search_by_key(&to, |i| i.pc).ok()?;
+    let skip = |i: usize| match (&program.get(i)?.inst, &program.get(i + 1)?.inst) {
+        (&Inst::SCBranchExecz { target_dw: behind }, Inst::SBranch { .. }) => Some(behind),
+        _ => None,
+    };
+    skip(at)
+        .or_else(|| skip(at.checked_sub(1)?))
+        .filter(|&behind| behind > to && behind <= to + 3)
 }
 
 /// The jump further than a branch reaches (32,767 dwords), which the title's
@@ -3607,6 +3634,34 @@ mod tests {
             jump(0x800c_ff0c, 4000, 0x820d_800d, 0xbe80_200c),
         ] {
             assert!(matches!(other, Inst::SSetPc { .. }), "{other:?}");
+        }
+    }
+
+    /// Lanes with something to do go to 6, and from there back to 4, whichever of
+    /// the words before it the jump names.
+    #[test]
+    fn a_far_jump_back_goes_behind_the_branch_that_led_to_it() {
+        for (to, lands) in [(0, 0), (1, 4), (2, 4), (4, 4)] {
+            let words = [
+                0xbf80_0000, // s_nop
+                0xbf88_0002, // s_cbranch_execz 4
+                0xbf82_0003, // s_branch 6
+                0xbf80_0000, // s_nop
+                0xbf80_0000, // s_nop
+                0xbf81_0000, // s_endpgm
+                0xbe8c_1f00, // s_getpc_b64 s[12:13]: byte 28
+                0x808c_ff0c, // s_sub_u32 s12, s12, by
+                28 - 4 * to as u32,
+                0x828d_800d, // s_subb_u32 s13, s13, 0
+                0xbe80_200c, // s_setpc_b64 s[12:13]
+                0xbf81_0000,
+            ];
+            let all = decode_program(&words).unwrap();
+            let jump = &all.iter().find(|d| d.pc == 10).unwrap().inst;
+            assert!(
+                matches!(*jump, Inst::SBranch { target_dw } if target_dw == lands),
+                "{to}: {jump:?}"
+            );
         }
     }
 

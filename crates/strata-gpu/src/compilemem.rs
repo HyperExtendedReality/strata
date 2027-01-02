@@ -7,7 +7,7 @@
 //! available system commit minus the expected cost of in-flight compiles stays
 //! above the hard commit floor (default 4 GiB, `STRATA_COMMIT_FLOOR_MB`).
 //!
-//! Free physical memory is a soft throttle (default 1 GiB,
+//! Free physical memory is a soft throttle (default 4 GiB,
 //! `STRATA_MEMORY_FLOOR_MB`): below it, compiles serialize one at a time so
 //! loading still progresses without refusing compiles.
 //!
@@ -22,8 +22,10 @@ use std::time::{Duration, Instant};
 
 const MB: u64 = 1 << 20;
 
-/// Default soft floor of free physical memory (1 GiB).
-pub const DEFAULT_PHYSICAL_FLOOR_MB: u64 = 1024;
+/// Default soft floor of free physical memory (4 GiB): compiles already running
+/// go on growing below it, and the RAM watchdog ends the run at 0.75 GiB (run G349:
+/// eight compiles of a minute each took 14 GiB).
+pub const DEFAULT_PHYSICAL_FLOOR_MB: u64 = 4096;
 /// Default hard floor of remaining system commit (4 GiB).
 pub const DEFAULT_COMMIT_FLOOR_MB: u64 = 4096;
 
@@ -42,7 +44,7 @@ pub const WAIT_WORKER: Duration = Duration::from_secs(10);
 /// Maximum wait for a non-worker thread (e.g., draw thread) before deferring.
 pub const WAIT_OTHER: Duration = Duration::from_millis(1000);
 /// How long a background worker waits for other compiles to give their memory
-/// back while system commit is under the floor. Compiling regardless after
+/// back while system commit or free physical memory is under its floor. Compiling regardless after
 /// [`WAIT_WORKER`] is what let commit run out (runs G236 and G238).
 pub const WAIT_WORKER_COMMIT: Duration = Duration::from_secs(120);
 
@@ -440,7 +442,7 @@ impl CompileMemoryGuard {
                     CompileVerdict::Commit => running > 0,
                 };
                 if blocked {
-                    let limit = if verdict == CompileVerdict::Commit && timeout >= WAIT_WORKER {
+                    let limit = if timeout >= WAIT_WORKER {
                         timeout.max(WAIT_WORKER_COMMIT)
                     } else {
                         timeout

@@ -8,6 +8,7 @@ mod answers;
 mod batch_list;
 mod constant_heap;
 mod entity_lookup;
+mod file_streams;
 mod half_gone;
 mod job_overflow;
 mod leg_bound;
@@ -129,7 +130,7 @@ unsafe fn put(base: usize, guard: &Guard) -> Result<()> {
 /// `base` is the title's image of `size` bytes, the build the places are
 /// for, and none of its code has run.
 pub(crate) unsafe fn install(base: usize, size: usize) {
-    let guards: [(&str, &dyn Fn() -> Option<Guard>); 31] = [
+    let guards: [(&str, &dyn Fn() -> Option<Guard>); 32] = [
         ("STRATA_FIX_LEG_BOUND", &|| Some(leg_bound::guard(base))),
         ("STRATA_FIX_SOFT_BODIES", &|| Some(soft_bodies::guard(base))),
         ("STRATA_FIX_PAIR_LOOKUP", &|| Some(pair_lookup::guard(base))),
@@ -178,6 +179,9 @@ pub(crate) unsafe fn install(base: usize, size: usize) {
         ("STRATA_FIX_BATCH_LIST", &|| Some(batch_list::guard(base))),
         ("STRATA_FIX_CONSTANT_HEAP", &|| {
             Some(constant_heap::guard(base))
+        }),
+        ("STRATA_FIX_FILE_STREAMS", &|| {
+            Some(file_streams::guard(base))
         }),
     ];
     let mut placed = 0;
