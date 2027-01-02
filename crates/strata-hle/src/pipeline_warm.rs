@@ -214,6 +214,20 @@ const HUGE_BYTES_PER_WORD: u64 = 3400;
 /// Commit huge pipelines leave free: `compilemem`'s floor and 2 GB more.
 const HUGE_LEAVES_FREE: u64 = 6 << 30;
 
+/// Physical memory they leave free: promised memory is no measure of it. With
+/// 21 GB of it left four of 4 GB each started in the last 8 GB of the PC's
+/// (run G351, ended at 59 s).
+const HUGE_LEAVES_PHYSICAL: u64 = 3 << 30;
+
+/// Words of huge pipelines that may start beside the `running` ones, by the
+/// scarcer of promised and physical memory.
+fn room_for_huge(free: Option<(u64, u64)>, running: usize) -> usize {
+    let (commit, physical) = free.unzip();
+    // The same reckoning, from what physical memory may still give.
+    let physical = physical.map(|p| (p + HUGE_LEAVES_FREE).saturating_sub(HUGE_LEAVES_PHYSICAL));
+    huge_room(commit.min(physical), running)
+}
+
 /// Words of huge pipelines that may start beside the `running` ones. As much
 /// as memory has room for: a fixed budget of four left half the workers idle
 /// for 20 minutes with 19 GB free (run G239, 900 of them queued). Those
@@ -318,8 +332,9 @@ impl Queue {
             |i| self.jobs[i].used_huge,
             self.huge_running,
             || {
-                let free = strata_gpu::compilemem::system_memory_figures().map(|m| m.free_commit);
-                huge_room(free, self.huge_running)
+                let free = strata_gpu::compilemem::system_memory_figures()
+                    .map(|m| (m.free_commit, m.free_physical));
+                room_for_huge(free, self.huge_running)
             },
             || {
                 crate::phase_hold::in_world().then(|| {
@@ -792,6 +807,25 @@ mod tests {
             running += words;
         }
         assert!(27 * GB - running as u64 * HUGE_BYTES_PER_WORD >= 4 * GB);
+    }
+
+    #[test]
+    fn huge_jobs_need_physical_memory_as_well() {
+        const GB: u64 = 1 << 30;
+        let words = 1_230_000; // 4 GB in the driver
+        // Run G351: 21 GB promised, 8 GB there. One fits, a second does not.
+        assert!(room_for_huge(Some((21 * GB, 8 * GB)), 0) >= words);
+        assert!(room_for_huge(Some((21 * GB, 8 * GB)), words) < words);
+        // Plenty of it leaves promised memory as the limit, as before.
+        for commit in [8, 19, 27] {
+            let free = Some((commit * GB, 30 * GB));
+            assert_eq!(
+                room_for_huge(free, words),
+                huge_room(Some(commit * GB), words)
+            );
+        }
+        assert_eq!(room_for_huge(Some((21 * GB, 2 * GB)), 0), 0);
+        assert_eq!(room_for_huge(None, 0), huge_room(None, 0));
     }
 
     #[test]
