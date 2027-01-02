@@ -106,6 +106,14 @@ pub(crate) fn title_index() -> Option<u32> {
     (index != u32::MAX).then_some(index)
 }
 
+static REDIRECTED: std::sync::OnceLock<Vec<(u32, u8)>> = std::sync::OnceLock::new();
+
+/// Where the title's loads of the TLS array were redirected, in order, and the
+/// register each is for.
+pub(crate) fn redirected_loads() -> &'static [(u32, u8)] {
+    REDIRECTED.get().map_or(&[], Vec::as_slice)
+}
+
 impl TlsSetup {
     /// Reads the TLS directory of an image the Windows loader has mapped at
     /// `base`, redirects its index-0 TLS loads, and collects its callbacks.
@@ -514,6 +522,13 @@ unsafe fn redirect_gs_loads(
     if patched != total {
         return Err("not every TLS-array load of the image was redirected");
     }
+    let mut loads: Vec<(u32, u8)> = code_sections
+        .iter()
+        .zip(&sites)
+        .flat_map(|(&(va, _), sites)| sites.iter().map(move |&(at, reg)| ((va + at) as u32, reg)))
+        .collect();
+    loads.sort_unstable();
+    let _ = REDIRECTED.set(loads);
     Ok((page, patched, skipped))
 }
 

@@ -109,6 +109,10 @@ pub(crate) fn note_image(pe: &crate::pe::Pe64Info, hash: &blake3::Hash) {
 pub static ENGINE_LEFT_OUT: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(u32::MAX);
 
+/// How many parts of the native jobs were left to the title; `u32::MAX`: all.
+pub static JOBS_LEFT_OUT: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
+
 /// The changes to the title's job system, locks and pools
 /// (`strata-engine`), last: some replace code the fixes before compare.
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -124,6 +128,8 @@ fn engine(base: usize, size: usize) {
         buffer_gone: strata_gpu::card_only::give_back,
     });
     // SAFETY: the title's mapped image; none of its code has run.
+    unsafe { strata_jobs::before_engine_changes(hash, base) };
+    // SAFETY: as above.
     let placed = unsafe { strata_engine::install(hash, base, size) };
     ENGINE_LEFT_OUT.store(
         placed.unwrap_or(u32::MAX),
@@ -133,6 +139,25 @@ fn engine(base: usize, size: usize) {
         Some(0) => "engine changes placed (STRATA_ENGINE=0 leaves them out)".to_owned(),
         Some(n) => format!("engine changes placed but for {n}, named above"),
         None => "engine changes left out: another build, or STRATA_ENGINE=0".to_owned(),
+    });
+    // After the engine changes: a job whose title code one of them changed is left out.
+    // SAFETY: as above.
+    let jobs = crate::tls::title_index().and_then(|tls_index| unsafe {
+        let host = strata_jobs::Host {
+            say: crate::crash::log_line,
+            tls_index,
+            tls_loads: crate::tls::redirected_loads(),
+        };
+        strata_jobs::install(hash, base, host)
+    });
+    JOBS_LEFT_OUT.store(
+        jobs.unwrap_or(u32::MAX),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    say(&match jobs {
+        Some(0) => "native jobs placed (STRATA_JOBS=0 leaves them out)".to_owned(),
+        Some(n) => format!("native jobs placed but for {n}, named above"),
+        None => "native jobs left out: another build, or STRATA_JOBS=0".to_owned(),
     });
 }
 

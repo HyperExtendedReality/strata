@@ -13,6 +13,7 @@ strata-deflate = { path = "../strata-deflate" }
 strata-engine = { path = "../strata-engine" }
 strata-formats = { path = "../strata-formats" }
 strata-gpu = { path = "../strata-gpu" }
+strata-jobs = { path = "../strata-jobs" }
 strata-shader = { path = "../strata-shader" }
 strata-runtime-shaders = { path = "../strata-runtime-shaders" }
 

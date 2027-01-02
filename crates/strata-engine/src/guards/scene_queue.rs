@@ -17,6 +17,7 @@
 //! same amount plus `0x18`.
 
 use super::{Change, Guard};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// An instruction that holds the queue's place.
 struct Site {
@@ -358,7 +359,9 @@ fn patches(base: usize, new_base: usize) -> Option<Vec<(&'static Site, Vec<u8>)>
 /// free for the queue.
 pub(super) fn guard(base: usize, size: usize) -> Option<Guard> {
     let there = crate::near::near_block(base, size, BYTES).ok()? as usize;
-    let changes = patches(base, there)?
+    let changes = patches(base, there)?;
+    MOVED.store(there, Ordering::Relaxed);
+    let changes = changes
         .into_iter()
         .map(|(site, code)| Change::patch(site.at, site.bytes, code))
         .collect();
@@ -368,6 +371,51 @@ pub(super) fn guard(base: usize, size: usize) -> Option<Guard> {
         anchors: Vec::new(),
         changes,
     })
+}
+
+/// Where [`guard`] moves the queue; 0 until then.
+static MOVED: AtomicUsize = AtomicUsize::new(0);
+
+/// The queue's first entry, in the image at `base` or where it is now: the
+/// place the title's own code names.
+pub fn queue(base: usize) -> usize {
+    let there = MOVED.load(Ordering::Relaxed);
+    let site = &BASE[0];
+    // SAFETY: the mapped image; the site's instruction holds its displacement last.
+    let named = unsafe {
+        let at = base + site.at;
+        let field = (at + site.bytes.len() - 4) as *const i32;
+        (at + site.bytes.len()).wrapping_add_signed(field.read_unaligned() as isize)
+    };
+    if there != 0 && named == there {
+        there
+    } else {
+        base + QUEUE
+    }
+}
+
+/// Puts the title's own bytes into `code`, a copy of the image from `start`,
+/// wherever the move changed them.
+pub fn as_shipped(start: usize, code: &mut [u8]) {
+    if MOVED.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let sites = BASE
+        .iter()
+        .chain(&PLUS)
+        .chain(&PLUS_FIELD)
+        .chain(&MINUS)
+        .chain([&FIELD_READ, &ENTRY0])
+        .chain(&ADD);
+    for site in sites {
+        let held = site
+            .at
+            .checked_sub(start)
+            .and_then(|at| code.get_mut(at..at + site.bytes.len()));
+        if let Some(held) = held {
+            held.copy_from_slice(site.bytes);
+        }
+    }
 }
 
 #[cfg(test)]

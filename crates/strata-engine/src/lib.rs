@@ -48,6 +48,7 @@ mod watchdog_table;
 mod water_order;
 
 pub use host::{Host, set as set_host};
+pub use guards::scene_queue::{as_shipped as scene_queue_as_shipped, queue as scene_queue};
 pub use update_speed::set_rays;
 
 /// BLAKE3 of the build the addresses are for.

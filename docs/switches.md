@@ -241,6 +241,13 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_RECT_SKIP`: Discard NaN-marked `RECTLIST` primitives in the geometry shader with zero emitted vertices (default on; `0` disables).
 - `STRATA_PIPELINE_PACK`: Store compiled pipeline blobs in an append-only 2-file packfile (`blobs.data` + `blobs.index`) written asynchronously off the compile thread (default on; `0` uses loose files).
 
+## Native Jobs
+
+`crates/strata-jobs`: native code in place of the title's own worker jobs, in the one build it is written for and only where the title's code is what each job replaces. Read once at start.
+
+- `STRATA_JOBS`: `0` leaves every job to the title (default on).
+- `STRATA_JOBS_OFF`: Groups left to the title, by name and with commas between them: `lookup`, `simulation`, `body`, `batches`, `claims`, `idle_locks`, `waiters`, `draws`, `texture_table`, `instance_indices`, `coronas`, `light_volumes`, `chores`, `lone`, `alone`, `dependencies`, `visibility`, `scene`, `prepare`, `sweeps`, `herds`, `visible`, `single`, `decide`, `spheres`, `recycle`, `mixer` (sound), `ahead` (title data asked for before it is read). Default: none.
+
 ## Changes to the Title's Own Code
 
 `crates/strata-engine`: made only in the one build whose bytes they name, and only where the code is what each replaces. All read once at start.

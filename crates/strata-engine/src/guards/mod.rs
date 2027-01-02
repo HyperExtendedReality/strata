@@ -16,7 +16,7 @@ mod missing;
 mod model_slots;
 mod pair_lookup;
 mod rooms;
-mod scene_queue;
+pub mod scene_queue;
 mod small_pools;
 mod soft_bodies;
 mod sound_devices;
