@@ -21,6 +21,8 @@ fn format_of(name: &str) -> Option<vk::Format> {
     use vk::Format as F;
     Some(match name {
         "R32_SFLOAT" => F::R32_SFLOAT,
+        // The depth of it; the stencil of the same address is an `R32_SFLOAT`.
+        "D32_SFLOAT_S8_UINT" => F::D32_SFLOAT_S8_UINT,
         "R32G32B32A32_SFLOAT" => F::R32G32B32A32_SFLOAT,
         "R32G32_SFLOAT" => F::R32G32_SFLOAT,
         "R16G16B16A16_SFLOAT" => F::R16G16B16A16_SFLOAT,
@@ -197,7 +199,7 @@ fn a_compute_program_over_a_capture() {
             0,
         ]))
         .unwrap();
-    let mut images: BTreeMap<(u64, bool), (GpuImage, vk::Format, [u32; 3])> = BTreeMap::new();
+    let mut images: BTreeMap<(u64, bool, bool), (GpuImage, vk::Format, [u32; 3])> = BTreeMap::new();
     let mut stored = std::collections::BTreeSet::new();
     let mut bindings = ImageBindings::default();
     for (u, b) in uses.iter().zip(binds) {
@@ -219,9 +221,12 @@ fn a_compute_program_over_a_capture() {
         let address = (u64::from(word(0)) | u64::from(word(1) & 0xff) << 32) << 8;
         let writes = matches!(b, ImageBinding::Storage(_));
         let shared = (word(1) >> 20) & 0x1ff == 81;
+        // IMG_FORMAT 5 is the stencil plane; any other view there is of the depth.
+        let stencil = (word(1) >> 20) & 0x1ff == 5;
         let found = saved.get(&address).and_then(|v| {
             v.iter()
-                .find(|f| f.0 == vk::Format::R32_SFLOAT)
+                .find(|f| !stencil && f.0 == vk::Format::D32_SFLOAT_S8_UINT)
+                .or(v.iter().find(|f| f.0 == vk::Format::R32_SFLOAT))
                 .or(v.first())
         });
         let Some((format, [w, h, d], file)) = found else {
@@ -235,12 +240,13 @@ fn a_compute_program_over_a_capture() {
         ) {
             (true, false) => vk::Format::E5B9G9R9_UFLOAT_PACK32,
             (true, true) => vk::Format::R32_SFLOAT,
+            _ if *format == vk::Format::D32_SFLOAT_S8_UINT => vk::Format::R32_SFLOAT,
             _ => *format,
         };
         if writes {
-            stored.insert((address, true));
+            stored.insert((address, true, stencil));
         }
-        let (img, ..) = images.entry((address, writes)).or_insert_with(|| {
+        let (img, ..) = images.entry((address, writes, stencil)).or_insert_with(|| {
             let shape = match word(3) >> 28 {
                 10 => ImageShape::D3 { depth: *d },
                 11 => ImageShape::Cube { cubes: *d / 6 },
@@ -281,9 +287,16 @@ fn a_compute_program_over_a_capture() {
                     },
                 })
                 .unwrap();
-            runner
-                .upload_image(&img, &std::fs::read(file).unwrap())
-                .unwrap();
+            let mut texels = std::fs::read(file).unwrap();
+            if texels.len() == (*w * *h * *d) as usize * 8 && format == vk::Format::R32_SFLOAT {
+                // Depth and stencil beside each other.
+                texels = texels
+                    .chunks_exact(8)
+                    .flat_map(|t| &t[..4])
+                    .copied()
+                    .collect();
+            }
+            runner.upload_image(&img, &texels).unwrap();
             (img, format, [*w, *h, *d])
         });
         match b {

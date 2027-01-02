@@ -13,9 +13,15 @@
 //! - Drop fade. The drops on what is wet fade by a factor or by one step of 8
 //!   bits, whichever takes more, so at a factor of 1, which says that nothing
 //!   is to fade in this frame, a step went all the same.
+//! - Ray jobs. Traced lights and reflections sort the rays of each large tile into
+//!   eight bins and hand them on as jobs of up to 32 rays. Each lane took a tile
+//!   and wrote its jobs one by one, up to thousands, while the lanes without a
+//!   tile waited. Now the wave takes the tiles one behind the other and writes 64
+//!   jobs at once: the same words at the same places.
 //!
 //! GPL-3.0-or-later.
 
+use crate::alu::ValuOp;
 use crate::rdna2::{self, DecodedInst, Inst, Operand};
 
 /// One step of 8 bits less.
@@ -63,6 +69,9 @@ const LAMP_TILES: [(usize, u64); 35] = [
     (40512, 0x7e38_249b_5c30_404a),
     (40512, 0xd8c5_4a75_7681_df8a),
 ];
+
+/// `CS_GenerateRayBinOffsets`, of the lights and of the reflections.
+const RAY_JOBS: [(usize, u64); 2] = [(2304, 0x7f00_466b_bd98_d31e), (2240, 0xedbd_42bf_79d8_3ce8)];
 
 /// Scalar registers that none of these programs names: a pair, and one.
 const FREE: [u32; 2] = [100, 102];
@@ -170,20 +179,128 @@ fn drop_fade(p: &[DecodedInst]) -> Option<Vec<Insert>> {
     (out.len() == 4).then_some(out)
 }
 
+/// Each place where a bin's jobs are written: a loop in which a lane goes through
+/// its own. `v6` are its jobs, `v7` is the place of its first.
+fn ray_jobs(words: &[u32], p: &[DecodedInst]) -> Option<Vec<Insert>> {
+    const EXEC: u8 = 126;
+    const ALL: u32 = 0xc1;
+    /// Not named by the two programs.
+    const LANE: u32 = 28;
+    const LAST: u32 = 29;
+    let sop1 = |op: u32, to: u32, from: u32| 0xbe80_0000 | to << 16 | op << 8 | from;
+    let add_scalar = |to: u32, a: u32, b: u32| 0x8100_0000 | to << 16 | b << 8 | a;
+    let add = |to: u32, a: u32, v: u32| 0x4a00_0000 | to << 17 | v << 9 | a;
+    let mut out = Vec::new();
+    for (n, i) in p.iter().enumerate() {
+        // s_mov_b64 s[20:21], exec, and the same into s[22:23]
+        if words[i.pc] != sop1(4, 20, 126) || words.get(i.pc + 1) != Some(&sop1(4, 22, 126)) {
+            continue;
+        }
+        let end = p[n..].iter().take(24).position(|i| {
+            matches!(i.inst, Inst::SCBranchScc { on_one: true, target_dw } if target_dw > p[n].pc && target_dw < i.pc)
+        })? + n;
+        let of = |at: usize| &words[p[at].pc..p[at].pc + p[at].len_dw];
+        let (mut ray, mut word, mut store) = (None, None, None);
+        for at in n..end {
+            match p[at].inst {
+                // The first ray: of the job in the bin, of the bin, of the tile.
+                Inst::Valu {
+                    op: ValuOp::Add3U32,
+                    dst: 11,
+                    src: [Operand::Sgpr(24), Operand::Vgpr(19), Operand::Vgpr(v)],
+                    ..
+                } => ray = Some(u32::from(v)),
+                Inst::Valu {
+                    op: ValuOp::AndOrB32,
+                    dst: 11,
+                    src:
+                        [
+                            Operand::Vgpr(11),
+                            Operand::Literal(0x7ff_ffff),
+                            Operand::Vgpr(12),
+                        ],
+                    ..
+                } => word = Some(of(at)),
+                Inst::BufferStore {
+                    vdata: 11,
+                    vaddr: 15,
+                    ..
+                } => store = Some(of(at)),
+                _ => {}
+            }
+        }
+        let (ray, word, store) = (ray?, word?, store?);
+        let lane_of = |to: u32, v: u32| [0xd760_0000 | to, (256 + v) | LANE << 9];
+        let mut new = vec![
+            sop1(4, 20, EXEC.into()),
+            sop1(4, EXEC.into(), ALL),
+            // v1: the lane's number
+            0xd765_0001,
+            ALL | 0x80 << 9,
+            0xd766_0001,
+            ALL | (256 + 1) << 9,
+        ];
+        // The next tile: its jobs, the place of the first, its first ray, the last word.
+        let tile = new.len();
+        new.push(sop1(0x14, LANE, 20));
+        new.extend(
+            [(22, 6), (23, 7), (24, 19), (LAST, ray), (25, 10)]
+                .into_iter()
+                .flat_map(|(to, v)| lane_of(to, v)),
+        );
+        new.extend([
+            add_scalar(24, 24, LAST),
+            sop1(0x1c, 20, LANE),
+            add_scalar(LAST, 22, ALL),
+            sop1(3, 27, 0x80),
+        ]);
+        // 64 jobs.
+        let jobs = new.len();
+        new.extend([
+            add(15, 27, 1),
+            0x7da8_0000 | 15 << 9 | 22,       // v_cmpx_gt_u32 s22, v15
+            0x3400_0085 | 11 << 17 | 15 << 9, // v_lshlrev_b32 v11, 5, v15
+            add(11, 24, 11),
+            0x7d84_0000 | 15 << 9 | LAST, // v_cmp_eq_u32 vcc, last, v15
+            vop1(1, 14, 25),
+            0x0200_0080 | 12 << 17 | 14 << 9, // v_cndmask_b32 v12, 0, v14
+        ]);
+        new.extend(word);
+        new.extend([12, 13, 14].map(|v| vop1(1, v, 256 + 11)));
+        new.push(add(15, 23, 15));
+        new.extend(store);
+        new.extend([
+            sop1(4, EXEC.into(), ALL),
+            add_scalar(27, 27, 0xc0),
+            0xbf0a_0000 | 22 << 8 | 27, // s_cmp_lt_u32
+        ]);
+        let back =
+            |from: usize, to: usize| 0xbf85_0000 | u32::from((to as i16 - from as i16 - 1) as u16);
+        new.push(back(new.len(), jobs));
+        new.push(0xbf13_8014); // s_cmp_lg_u64 s[20:21], 0
+        new.push(back(new.len(), tile));
+        out.push((i.pc, new, true));
+        out.extend(p[n + 1..=end].iter().map(|i| (i.pc, vec![], true)));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// `words` with `inserts`, or `None` where a branch or an address cannot follow.
 fn insert(words: &[u32], p: &[DecodedInst], mut inserts: Vec<Insert>) -> Option<Vec<u32>> {
     inserts.sort_by_key(|i| i.0);
     let mut out = Vec::with_capacity(words.len() + 32);
     // Where a branch to each old dword goes, which is in front of what was put there.
     let mut moved = vec![usize::MAX; words.len() + 1];
+    let mut gone = vec![false; p.len()];
     let (mut own, mut left) = (Vec::with_capacity(p.len()), inserts.iter().peekable());
-    for i in p {
+    for (n, i) in p.iter().enumerate() {
         moved[i.pc] = out.len();
         let mut stays = true;
         while let Some((_, new, instead)) = left.next_if(|n| n.0 == i.pc) {
             out.extend(new);
             stays &= !instead;
         }
+        gone[n] = !stays;
         own.push(out.len());
         if stays {
             out.extend(&words[i.pc..i.pc + i.len_dw]);
@@ -194,7 +311,7 @@ fn insert(words: &[u32], p: &[DecodedInst], mut inserts: Vec<Insert>) -> Option<
     }
     let end = p.last()?;
     let data = matches!(end.inst, Inst::ConstData { .. }).then_some((end.pc, moved[end.pc]))?;
-    for (n, i) in p.iter().enumerate() {
+    for (n, i) in p.iter().enumerate().filter(|(n, _)| !gone[*n]) {
         if let Some(to) = rdna2::branch_target(&i.inst) {
             let to = *moved.get(to).filter(|&&t| t != usize::MAX)?;
             let by = i16::try_from(to as isize - own[n] as isize - 1).ok()?;
@@ -222,7 +339,7 @@ fn insert(words: &[u32], p: &[DecodedInst], mut inserts: Vec<Insert>) -> Option<
 
 fn which(words: &[u32]) -> Option<(usize, u64)> {
     let len = words.len() * 4;
-    let listed = || LAMP_TILES.iter().chain([&DROP_FADE]);
+    let listed = || LAMP_TILES.iter().chain([&DROP_FADE]).chain(&RAY_JOBS);
     if !listed().any(|k| k.0 == len) {
         return None;
     }
@@ -242,6 +359,8 @@ pub(crate) fn fixed(words: &[u32]) -> Option<Vec<u32>> {
     let p = rdna2::decode_program(words).ok()?;
     let inserts = if key == DROP_FADE {
         drop_fade(&p)
+    } else if RAY_JOBS.contains(&key) {
+        ray_jobs(words, &p)
     } else {
         lamp_tiles(&p)
     }?;
@@ -283,9 +402,53 @@ mod tests {
         assert_eq!(out.last(), Some(&7));
     }
 
+    /// A loop like the one in the title's programs: a lane writes its own jobs.
+    #[test]
+    fn the_wave_writes_the_jobs_of_a_lane() {
+        let words = [
+            0xbe94_047e, // s_mov_b64 s[20:21], exec
+            0xbe96_047e, // s_mov_b64 s[22:23], exec
+            0x8f18_851b, // s_lshl_b32 s24, s27, 5
+            0xd76d_000b, // v_add3_u32 v11, s24, v19, v4
+            0x0412_2618,
+            0x811b_811b, // s_add_i32 s27, s27, 1
+            0xd771_000b, // v_and_or_b32 v11, v11, 0x7ffffff, v12
+            0x0431_fe0b + 0x100,
+            0x07ff_ffff,
+            0xe01c_2000, // buffer_store_format_xyzw v[11:14], v15, s[4:7]
+            0x8001_0b0f,
+            0xbf85_fff6, // s_cbranch_scc1, back to the shift
+            0xbe92_047e, // s_mov_b64 s[18:19], exec
+            0xbf81_0000, // s_endpgm
+        ];
+        let p = rdna2::decode_program(&words).unwrap();
+        let made = ray_jobs(&words, &p).expect("the loop");
+        let gone: Vec<usize> = made.iter().filter(|i| i.2).map(|i| i.0).collect();
+        assert_eq!((gone.first(), gone.last()), (Some(&0), Some(&11)));
+        let new = rdna2::decode_program(&made[0].1).unwrap();
+        // Both loops go back to an instruction of the piece: 64 jobs, a tile.
+        let back: Vec<usize> = new
+            .iter()
+            .filter_map(|i| rdna2::branch_target(&i.inst))
+            .collect();
+        assert_eq!(back.len(), 2);
+        assert!(back[1] < back[0] && back.iter().all(|t| new.iter().any(|i| i.pc == *t)));
+        assert!(
+            new.iter()
+                .any(|i| matches!(i.inst, Inst::BufferStore { srsrc: 4, .. }))
+        );
+        assert!(
+            ray_jobs(
+                &[0xbf81_0000],
+                &rdna2::decode_program(&[0xbf81_0000]).unwrap()
+            )
+            .is_none()
+        );
+    }
+
     #[test]
     fn other_programs_of_the_same_length_stay() {
-        for (len, _) in LAMP_TILES.into_iter().chain([DROP_FADE]) {
+        for (len, _) in LAMP_TILES.into_iter().chain([DROP_FADE]).chain(RAY_JOBS) {
             assert!(fixed(&vec![0xbf80_0000; len / 4]).is_none());
         }
     }

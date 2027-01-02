@@ -13,6 +13,7 @@ pub mod coverage;
 pub mod descriptor;
 pub mod dx_compute;
 pub mod dxil;
+mod early_reads;
 pub(crate) mod envx;
 pub mod ext;
 pub mod fast_hash;
@@ -301,6 +302,7 @@ pub fn compile_rdna2_with_decoded(
         opts
     };
     let group_bytes = title_fixes::group_bytes(words);
+    let early_piece = early_reads::piece_of(words);
     let words = &*title_fixes::fixed(words);
     let water_rewritten = water_tile::rewrite_water_tile_slots_words(words);
     let sun_rewritten =
@@ -618,6 +620,9 @@ pub fn compile_rdna2_with_decoded(
 
     let opt_stats = opt::optimize(&mut module);
     __phase("optimize");
+    if let Some(piece) = early_piece {
+        early_reads::start(&mut module, piece);
+    }
     let half_views = ssa::analyze_halves_only(&module);
     __phase("halves");
     if rayquery::lifting_enabled() {

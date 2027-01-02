@@ -402,6 +402,10 @@ pub fn cache_salt(words: &[u32]) -> u64 {
         None if enabled() && crate::title_inserts::listed(words) => 0x7f1e_f1c5_0000_0003,
         _ => 0,
     };
+    let words_fix = match crate::early_reads::piece_of(words) {
+        Some(_) => words_fix ^ 0x7f1e_f1c5_0000_0004,
+        None => words_fix,
+    };
     match cube_array_sample(words) {
         Some(at) => words_fix ^ (0x7f1e_f1c5_0000_0100 + at as u64),
         None => words_fix,
