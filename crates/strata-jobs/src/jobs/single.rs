@@ -3,7 +3,7 @@ mod lanes;
 mod layers;
 mod modifiers;
 mod portals;
-mod returns;
+pub(super) mod returns;
 mod shown;
 mod steps;
 mod views;

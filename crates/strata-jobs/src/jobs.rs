@@ -117,6 +117,14 @@ pub fn alone_with_their_arguments() -> [(usize, usize); 4] {
     ]
 }
 
+/// See [`single::returns::alone`].
+///
+/// # Safety
+/// As there.
+pub unsafe fn return_records() {
+    unsafe { single::returns::alone() };
+}
+
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct Spheres {

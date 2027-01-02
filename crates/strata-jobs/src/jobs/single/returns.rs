@@ -8,14 +8,14 @@ const POOLS: usize = 0x8f2_3608;
 const LONE: usize = 56;
 const MIXED: List = List {
     counts: 0x8f7_1f48,
-    items: 0x8f2_3d38,
+    fill: Site(0xb_44b5, 0xb_44d3),
+    drain: Site(0x524_4dc6, 0x524_4de6),
 };
 const SAME: List = List {
     counts: 0x8fc_0168,
-    items: 0x8f7_1f58,
+    fill: Site(0xb_4485, 0xb_449a),
+    drain: Site(0x524_4ea3, 0x524_4ebd),
 };
-const SPAN: usize = 0x2_7108;
-const ROOM: usize = SPAN / 4;
 const AHEAD: usize = 12;
 
 const INDEX: u64 = 0x1_ffff;
@@ -23,9 +23,40 @@ const TURN: u64 = 0x3_fffe_0000;
 const STEP: u64 = 1 << 17;
 const FREE: u64 = 1 << 34;
 
+/// Where the title's code names a list: a `lea` of it and an `imul` by the bytes
+/// of one of its two frames, each seven bytes with the value last.
+struct Site(usize, usize);
+
+/// What a frame gives back. The lists are where the code that fills them says:
+/// the engine changes give them more room elsewhere. Read from where they came,
+/// they were empty, and the pool of draw records ran out (run G352).
 struct List {
     counts: usize,
-    items: usize,
+    fill: Site,
+    drain: Site,
+}
+
+/// A list's first entry, the bytes of a frame, and the entries one has room for.
+#[derive(Clone, Copy, PartialEq)]
+struct Found {
+    entries: usize,
+    span: usize,
+    room: usize,
+}
+
+impl Site {
+    unsafe fn read(&self) -> Found {
+        let &Site(lea, imul) = self;
+        unsafe {
+            let first = (base() + lea + 7).wrapping_add_signed(global::<i32>(lea + 3) as isize);
+            let span = global::<u32>(imul + 3) as usize;
+            Found {
+                entries: first + 8,
+                span,
+                room: span.saturating_sub(8) / 4,
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -107,19 +138,20 @@ unsafe fn drain() {
         let side = (!global::<u32>(SIDE) & 1) as usize;
         let count = |list: &List| global::<u32>(list.counts + side * 4) as usize;
         let (mixed, same) = (count(&MIXED), count(&SAME));
-        if mixed > ROOM || same > ROOM {
+        let (from_mixed, from_same) = (MIXED.fill.read(), SAME.fill.read());
+        if mixed > from_mixed.room || same > from_same.room {
             return;
         }
-        let entry = |list: &List, i: usize| global::<u32>(list.items + side * SPAN + i * 4);
+        let entry = |from: &Found, i: usize| read::<u32>(from.entries + side * from.span + i * 4);
         let mut chains = [EMPTY; 256];
         for i in 0..mixed {
             if i + AHEAD < mixed {
-                let later = entry(&MIXED, i + AHEAD);
+                let later = entry(&from_mixed, i + AHEAD);
                 let pool = Pool::at(later as u8 as usize);
                 fetch(pool.marks + (later >> 8) as usize);
                 fetch_owned(pool.item(later >> 8));
             }
-            let item = entry(&MIXED, i);
+            let item = entry(&from_mixed, i);
             let kind = item as u8 as usize;
             add(&mut chains[kind], &Pool::at(kind), item >> 8);
         }
@@ -127,11 +159,11 @@ unsafe fn drain() {
             let pool = Pool::at(LONE);
             for i in 0..same {
                 if i + AHEAD < same {
-                    let later = entry(&SAME, i + AHEAD);
+                    let later = entry(&from_same, i + AHEAD);
                     fetch(pool.marks + later as usize);
                     fetch_owned(pool.item(later));
                 }
-                add(&mut chains[LONE], &pool, entry(&SAME, i));
+                add(&mut chains[LONE], &pool, entry(&from_same, i));
             }
         }
         for (kind, chain) in chains
@@ -154,7 +186,20 @@ unsafe extern "win64" fn give_back() {
     }
 }
 
+/// The job by itself, for a test that fills the lists through the title's code.
+///
+/// # Safety
+/// The lists and the pools they name are in place, and nothing else uses them.
+pub(in crate::jobs) unsafe fn alone() {
+    unsafe { drain() };
+}
+
 pub(super) fn install() -> Result<(), ReplaceError> {
+    // SAFETY: inside the image's code.
+    if unsafe { [&MIXED, &SAME].map(|l| l.fill.read() != l.drain.read()) }.contains(&true) {
+        crate::log::warn!("pool returns: the title's lists are not where both ends say");
+        return Ok(());
+    }
     let calls = [call(
         "pool_returns",
         0x3d0_d54,

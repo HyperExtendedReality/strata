@@ -77,3 +77,13 @@ pub fn side_by_side() -> Vec<(usize, usize)> {
     all.extend(mixer::alone_with_their_arguments());
     all
 }
+
+/// For tests: gives back what the title's lists of a frame's records name.
+///
+/// # Safety
+/// Those lists and the pools they name are in place, and nothing else uses them.
+#[doc(hidden)]
+pub unsafe fn return_records() {
+    // SAFETY: the caller's promise.
+    unsafe { jobs::return_records() };
+}
