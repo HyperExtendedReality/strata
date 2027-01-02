@@ -5434,6 +5434,16 @@ fn build_ssa_lowered(
     })
 }
 
+/// Whether nothing that does anything stands between the loop's last branch
+/// at `latch` and `target`.
+fn ends_at(program: &[DecodedInst], latch: usize, target: usize) -> bool {
+    program
+        .iter()
+        .skip_while(|i| i.pc <= latch)
+        .take_while(|i| i.pc < target)
+        .all(|i| matches!(i.inst, Inst::SNop | Inst::SWaitcnt | Inst::SHint { .. }))
+}
+
 /// Where an image the shader picks from a table at run time is looked up:
 /// the table's base (static origin), the first entry's byte offset, and
 /// the SGPRs holding the picked descriptor.
@@ -5834,6 +5844,14 @@ fn build_ssa_once(
                 // open loop's latch exits directly to `open.merge_block`.
                 if let Some(open) = b.open_loops.last() {
                     if *target_dw > open.info.latch_pc {
+                        // Further on than the loop's end it goes over what
+                        // stands there, which the other ways out run.
+                        if !ends_at(program, open.info.latch_pc, *target_dw) {
+                            return Err(LowerError::UnsupportedBranch {
+                                pc: di.pc,
+                                target_dw: *target_dw,
+                            });
+                        }
                         let loop_merge = open.merge_block;
                         let header_pc = open.info.header_pc;
                         let phi_regs: BTreeSet<LoopReg> =

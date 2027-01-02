@@ -1320,6 +1320,67 @@ mod tests {
         }
     }
 
+    /// A branch out of a loop goes over the line behind it that only the loop's
+    /// own end comes to: a search's "not found" took what the last lanes found.
+    #[test]
+    fn a_way_out_of_a_loop_goes_over_what_stands_behind_it() {
+        let int = Operand::InlineInt;
+        let s4 = Operand::Sgpr(4);
+        let ask = |op, than| Inst::SCmp {
+            op,
+            ty: CmpType::U32,
+            src0: s4,
+            src1: int(than),
+        };
+        let go = |target_dw| Inst::SCBranchScc {
+            on_one: true,
+            target_dw,
+        };
+        let set = |to| Inst::SMovB32 {
+            dst: 4,
+            src0: int(to),
+        };
+        for (found, is) in [(3, 3), (30, 63)] {
+            let program: Vec<DecodedInst> = [
+                set(0),
+                Inst::Salu {
+                    op: crate::alu::SaluOp::AddI32,
+                    dst: 4,
+                    src0: s4,
+                    src1: int(1),
+                },
+                ask(CmpOp::Eq, found),
+                go(7),
+                ask(CmpOp::Lt, 10),
+                go(1),
+                set(63),
+                Inst::VMovB32 { dst: 4, src0: s4 },
+                Inst::GlobalStore {
+                    vdata: 4,
+                    count: 1,
+                    vaddr: 30,
+                    saddr: Some(0),
+                    offset: 0,
+                },
+                Inst::SEndpgm,
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(pc, inst)| DecodedInst {
+                pc,
+                len_dw: 1,
+                inst,
+            })
+            .collect();
+            let wave = crate::wave::analyze_wave_liveness(&program);
+            let m =
+                super::super::build_ssa_with(&program, &wave, [1, 1, 1], &BuildOptions::default())
+                    .unwrap();
+            let got: Vec<u32> = run(&m, 0).into_values().collect();
+            assert_eq!(got, [is]);
+        }
+    }
+
     /// `s_endpgm` in a stretch a forward branch may skip ends the program:
     /// only one of the two tails runs.
     #[test]

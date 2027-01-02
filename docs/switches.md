@@ -955,13 +955,14 @@ This document is enforced by `scripts/check_switches.py --check`. Every `STRATA_
 - `STRATA_SLANGC_NO_CACHE`: Bypass the build-time per-shader `slangc` SPIR-V content-hash cache in `OUT_DIR/.slang_cache` (`1`).
 - `STRATA_SUN_TILE_PACK`: Enable exact RDNA2 bytecode patch for `SUN_TILE_PACK` overflow shaders (default on; `0`/`off`/`false` disables).
 - `STRATA_HAIR_TABLES`: The hair's three small tables of colours and widths are copied from what they hold when the copy is recorded, so a later frame's rows cannot get in (default on; `0` disables).
-- `STRATA_TITLE_FIXES`: Fixes for single title programs, by their code (fog tiles, tiled cascade shadow classes, water transmission, tessellated meshlet records, the visibility heap's clean-up that never ended, light probe rays, more than 16 traced lamps a tile, the interface's alpha, the ped's cut-out tint, lamps near the picture's lower edge, fades that step where nothing changes, ray jobs written 64 at a time, and with ray tracing reflections at the picture's size) (default on; `0` disables).
+- `STRATA_TITLE_FIXES`: Fixes for single title programs, by their code (fog tiles, tiled cascade shadow classes, water transmission, tessellated meshlet records, the visibility heap's clean-up that never ended, light probe rays, more than 16 traced lamps a tile, the interface's alpha, the ped's cut-out tint, lamps near the picture's lower edge, fades that step where nothing changes, ray jobs written 64 at a time, the hair's search for its record, its far body shapes, disocclusion's two fills in one, and with ray tracing reflections at the picture's size) (default on; `0` disables).
 - `STRATA_EARLY_READS`: In two picture passes, the antialiasing to a larger picture and the one that lays hot air over the picture, texture reads whose places are known start together (default on; `0` disables).
 - `STRATA_DENORMALS`: Title threads flush denormal floats to zero as on the console (default); `keep` leaves the host mode.
 - `STRATA_WATCH_WRITES`: Hex address range `<lo>-<hi>` logging copies or fills whose destination overlaps `[lo, hi)` (first 400).
 - `STRATA_PAIR_GROUPS`: `0` runs every 32-thread wave32 group in its own 64-lane wave (half empty), not two to a wave.
 - `STRATA_SHADER_INFO`: `1` enables `VK_AMD_shader_info`, for the driver's registers and listing of a shader (`strata-gpu` example `driver_shader`, test `compute_capture`).
 - `STRATA_CS_TIMES`: In the `compute_capture` test, time the dispatch this many times on the card and print the best and median.
+- `STRATA_CS_USER`: Other user words for the program that the test over a capture runs (`n=word` or `n=@address`, hexadecimal, separated by commas).
 - `STRATA_IMAGE_SPARES_MB`: Capacity in MiB for the same-description idle `VkImage` recycling pool (`128` default; `0` disables).
 - `STRATA_TWIN_SAME`: Elide per-command-list depth-twin copies when the depth plane has not been modified in that command list (default on; `0` disables).
 - `STRATA_SAFE_RT_ALIAS`: Alias render targets only when their guest physical intervals overlap (default on when VRAM `<= 12 GiB`; `0`/`1` overrides).

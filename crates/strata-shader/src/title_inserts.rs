@@ -18,11 +18,13 @@
 //!   and wrote its jobs one by one, up to thousands, while the lanes without a
 //!   tile waited. Now the wave takes the tiles one behind the other and writes 64
 //!   jobs at once: the same words at the same places.
+//! - The hair's search and shapes, and one fill: `title_hair`.
 //!
 //! GPL-3.0-or-later.
 
 use crate::alu::ValuOp;
 use crate::rdna2::{self, DecodedInst, Inst, Operand};
+use crate::title_hair::{self, Link, ONE_FILL, SEARCH, SOLVES};
 
 /// One step of 8 bits less.
 const STEP: u32 = 0xbb80_8081;
@@ -286,17 +288,26 @@ fn ray_jobs(words: &[u32], p: &[DecodedInst]) -> Option<Vec<Insert>> {
 }
 
 /// `words` with `inserts`, or `None` where a branch or an address cannot follow.
-fn insert(words: &[u32], p: &[DecodedInst], mut inserts: Vec<Insert>) -> Option<Vec<u32>> {
+/// `links` are the branches of what is put in to instructions of the title's.
+fn insert(
+    words: &[u32],
+    p: &[DecodedInst],
+    mut inserts: Vec<Insert>,
+    links: &[Link],
+) -> Option<Vec<u32>> {
     inserts.sort_by_key(|i| i.0);
     let mut out = Vec::with_capacity(words.len() + 32);
     // Where a branch to each old dword goes, which is in front of what was put there.
     let mut moved = vec![usize::MAX; words.len() + 1];
     let mut gone = vec![false; p.len()];
+    let mut far = Vec::with_capacity(links.len());
     let (mut own, mut left) = (Vec::with_capacity(p.len()), inserts.iter().peekable());
     for (n, i) in p.iter().enumerate() {
         moved[i.pc] = out.len();
         let mut stays = true;
         while let Some((_, new, instead)) = left.next_if(|n| n.0 == i.pc) {
+            let here = links.iter().filter(|l| l.0 == i.pc);
+            far.extend(here.map(|l| (out.len() + l.1, l.2)));
             out.extend(new);
             stays &= !instead;
         }
@@ -313,9 +324,7 @@ fn insert(words: &[u32], p: &[DecodedInst], mut inserts: Vec<Insert>) -> Option<
     let data = matches!(end.inst, Inst::ConstData { .. }).then_some((end.pc, moved[end.pc]))?;
     for (n, i) in p.iter().enumerate().filter(|(n, _)| !gone[*n]) {
         if let Some(to) = rdna2::branch_target(&i.inst) {
-            let to = *moved.get(to).filter(|&&t| t != usize::MAX)?;
-            let by = i16::try_from(to as isize - own[n] as isize - 1).ok()?;
-            out[own[n]] = out[own[n]] & 0xffff_0000 | u32::from(by as u16);
+            far.push((own[n], to));
         }
         if let Inst::SGetPc { dst, .. } = i.inst {
             // Its low half plus the way to a table behind the code.
@@ -334,12 +343,24 @@ fn insert(words: &[u32], p: &[DecodedInst], mut inserts: Vec<Insert>) -> Option<
             out[own[n + 1 + k] + 1] = (data.1 * 4 + behind - (own[n] + 1) * 4) as u32;
         }
     }
+    for (at, to) in far {
+        let to = *moved.get(to).filter(|&&t| t != usize::MAX)?;
+        let by = i16::try_from(to as isize - at as isize - 1).ok()?;
+        out[at] = out[at] & 0xffff_0000 | u32::from(by as u16);
+    }
     Some(out)
 }
 
 fn which(words: &[u32]) -> Option<(usize, u64)> {
     let len = words.len() * 4;
-    let listed = || LAMP_TILES.iter().chain([&DROP_FADE]).chain(&RAY_JOBS);
+    let listed = || {
+        let hair = SOLVES.iter().map(|s| &s.key).chain([&SEARCH, &ONE_FILL]);
+        LAMP_TILES
+            .iter()
+            .chain([&DROP_FADE])
+            .chain(&RAY_JOBS)
+            .chain(hair)
+    };
     if !listed().any(|k| k.0 == len) {
         return None;
     }
@@ -357,6 +378,22 @@ pub(crate) fn listed(words: &[u32]) -> bool {
 pub(crate) fn fixed(words: &[u32]) -> Option<Vec<u32>> {
     let key = which(words)?;
     let p = rdna2::decode_program(words).ok()?;
+    let pieces = if key == SEARCH {
+        Some(title_hair::search())
+    } else if key == ONE_FILL {
+        Some(title_hair::one_fill(words))
+    } else {
+        SOLVES.iter().find(|s| s.key == key).map(title_hair::shapes)
+    };
+    if let Some((pieces, links)) = pieces {
+        let mut inserts = Vec::new();
+        for (at, new, gone) in pieces {
+            inserts.push((at, new, false));
+            let gone = p.iter().filter(|i| gone.contains(&i.pc));
+            inserts.extend(gone.map(|i| (i.pc, vec![], true)));
+        }
+        return insert(words, &p, inserts, &links);
+    }
     let inserts = if key == DROP_FADE {
         drop_fade(&p)
     } else if RAY_JOBS.contains(&key) {
@@ -364,7 +401,7 @@ pub(crate) fn fixed(words: &[u32]) -> Option<Vec<u32>> {
     } else {
         lamp_tiles(&p)
     }?;
-    insert(words, &p, inserts)
+    insert(words, &p, inserts, &[])
 }
 
 #[cfg(test)]
@@ -391,6 +428,7 @@ mod tests {
                 (4, vec![0xbf80_0000; 2], false),
                 (5, vec![0xbf80_0000; 3], true),
             ],
+            &[],
         )
         .unwrap();
         let q = rdna2::decode_program(&out).unwrap();

@@ -7,7 +7,8 @@
 //! stored images. `STRATA_CS_PATCH=pc:word,word..` (hexadecimal words)
 //! replaces dwords of the program, to end it early and look at a value
 //! (`<address>-<format>-<w>x<h>.bin`). `STRATA_CS_CARD=1` puts the buffers in
-//! the card's memory instead of the PC's.
+//! the card's memory instead of the PC's. `STRATA_CS_USER=n=word,n=@address`
+//! (hexadecimal) gives other user words.
 
 use ash::vk;
 use std::collections::BTreeMap;
@@ -55,6 +56,25 @@ fn texel_bytes(format: vk::Format) -> usize {
         vk::Format::R16_SFLOAT | vk::Format::R16_UNORM | vk::Format::R8G8_UNORM => 2,
         _ => 4,
     }
+}
+
+/// `STRATA_CS_USER=n=word,n=@address`: other user words (hexadecimal) than the
+/// capture's, or where an address of it is now.
+fn user_words() -> Vec<(usize, Result<u32, u64>)> {
+    let Ok(all) = std::env::var("STRATA_CS_USER") else {
+        return vec![];
+    };
+    all.split(',')
+        .filter(|one| !one.is_empty())
+        .map(|one| {
+            let (n, word) = one.split_once('=').unwrap();
+            let word = match word.strip_prefix('@') {
+                Some(at) => Err(u64::from_str_radix(at, 16).unwrap()),
+                None => Ok(u32::from_str_radix(word, 16).unwrap()),
+            };
+            (n.parse().unwrap(), word)
+        })
+        .collect()
 }
 
 #[test]
@@ -180,6 +200,12 @@ fn a_compute_program_over_a_capture() {
     }
     patch(&mut user[..4]);
     user[31] = (bda >> 32) as u32;
+    for (n, word) in user_words() {
+        user[n] = match word {
+            Ok(word) => word,
+            Err(at) => moved(at).unwrap() as u32,
+        };
+    }
     if let Some(card) = &on_card {
         runner
             .copy_buffer_regions(buffer.buffer, card.buffer, &[(0, 0, size)])
@@ -188,7 +214,10 @@ fn a_compute_program_over_a_capture() {
         runner.wait_in_flight().unwrap();
     }
 
-    let decoded = strata_shader::rdna2::decode_program(&program.words).unwrap();
+    // As the translator reads it: a fix may bring its images in another order.
+    let decoded =
+        strata_shader::rdna2::decode_program(&strata_shader::title_fixes::fixed(&program.words))
+            .unwrap();
     let uses = strata_shader::resource::trace_descriptors(&decoded);
     let binds = strata_shader::resource::planned_image_bindings(&decoded, &uses, 0, 0);
     let sampler = runner
